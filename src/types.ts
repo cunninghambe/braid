@@ -1,0 +1,351 @@
+/**
+ * Braid core contracts.
+ *
+ * This file is the interface boundary between subsystems. Modules depend on it;
+ * it depends on nothing. If you are implementing a subsystem, import from here
+ * and do not import across sibling subsystems (e.g. tools/ must not import
+ * engines/). Changing a type here affects every other module — propose the
+ * change rather than editing unilaterally.
+ */
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Engines
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type EngineId = "anthropic" | "openrouter";
+
+/** A model as written by the user: an alias ("flash") or explicit ref ("openrouter:deepseek/x"). */
+export type ModelSelector = string;
+
+/** A model after registry + catalog resolution — concrete and runnable. */
+export interface ResolvedModel {
+  /** Registry alias, e.g. "flash". Equals `id` for unregistered explicit refs. */
+  alias: string;
+  engine: EngineId;
+  /** Provider-native model id actually sent on the wire, post slug-resolution. */
+  id: string;
+  /** The id as written in config, before `track` resolution. Differs from `id` on drift. */
+  configuredId: string;
+  /** Extra request params merged into each call (reasoning, temperature, ...). */
+  params: Record<string, unknown>;
+  /** Capability card shown to coordinators in the model catalog. */
+  card?: string;
+  /** "coordinator" keeps a model out of the default worker pool. */
+  role?: "coordinator" | "worker";
+  domains?: string[];
+  excludedDomains?: string[];
+  /** Live metadata from the provider catalog; absent when offline/unknown. */
+  contextLength?: number;
+  pricing?: ModelPricing;
+  /** True when `track: "latest"` resolved to a different id than configured. */
+  drifted?: boolean;
+}
+
+export interface ModelPricing {
+  /** USD per input token (not per million). */
+  promptUsd: number;
+  /** USD per output token. */
+  completionUsd: number;
+  /** USD per cached-read input token, when the provider prices it separately. */
+  cachedInputUsd?: number;
+}
+
+export interface Engine {
+  readonly id: EngineId;
+  startSession(opts: SessionOpts): Promise<AgentSession>;
+}
+
+export interface SessionOpts {
+  model: ResolvedModel;
+  /** Fully assembled system context (see context/assemble.ts). Byte-stable per session. */
+  system: string;
+  /** Tools this session may call. Already intersected with parent grants. */
+  tools: ToolDefinition[];
+  permissions: PermissionEvaluator;
+  cwd: string;
+  /** 0 = coordinator, >0 = sub-agent. */
+  depth: number;
+  budget?: CostBudget;
+  /** Human-readable label for transcripts and UI, e.g. "test-writer". */
+  label?: string;
+  resumeFrom?: SessionRef;
+  abortSignal?: AbortSignal;
+}
+
+export interface SessionRef {
+  sessionId: string;
+  projectHash: string;
+  parentSessionId?: string;
+  /** Tool-call id in the parent that spawned this session. */
+  spawnedBy?: string;
+}
+
+export interface AgentSession {
+  readonly ref: SessionRef;
+  readonly model: ResolvedModel;
+  /** Drive one turn. Yields events until the model stops requesting tools. */
+  send(input: UserInput): AsyncIterable<AgentEvent>;
+  interrupt(): Promise<void>;
+  dispose(): Promise<void>;
+}
+
+export type UserInput =
+  | { type: "text"; text: string }
+  | { type: "blocks"; blocks: ContentBlock[] };
+
+export type ContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; mediaType: string; dataBase64: string };
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Events — the engine-agnostic stream
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type AgentEvent =
+  | { type: "text_delta"; text: string }
+  | { type: "thinking_delta"; text: string }
+  | { type: "tool_call"; id: string; name: string; input: unknown }
+  | { type: "tool_result"; id: string; name: string; output: string; isError: boolean }
+  | { type: "usage"; usage: TurnUsage }
+  | { type: "notice"; level: "info" | "warn"; message: string }
+  | { type: "done"; stopReason: StopReason; text: string }
+  | { type: "error"; error: HarnessError };
+
+export type StopReason =
+  | "end_turn"
+  | "max_tokens"
+  | "interrupted"
+  | "budget_exhausted"
+  | "refusal"
+  | "error";
+
+export interface TurnUsage {
+  tokensIn: number;
+  tokensOut: number;
+  /** Input tokens served from cache (subset of tokensIn where the provider reports it). */
+  tokensCached: number;
+  /** Undefined for subscription (Anthropic) sessions — flat-rate, no per-call price. */
+  costUsd?: number;
+}
+
+export interface HarnessError {
+  code:
+    | "model_unavailable"
+    | "auth"
+    | "rate_limit"
+    | "budget_exhausted"
+    | "refusal"
+    | "tool_failure"
+    | "protocol"
+    | "interrupted"
+    | "internal";
+  message: string;
+  /** Refusal category when code === "refusal" (e.g. "cyber"). */
+  category?: string;
+  retryable: boolean;
+  cause?: unknown;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tools
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface ToolDefinition {
+  /** Claude Code-compatible name: "Read", "Edit", or "mcp__server__tool". */
+  name: string;
+  description: string;
+  /** JSON Schema for inputs. Passed to function-calling verbatim. */
+  inputSchema: JsonSchema;
+  /** Read-only tools may run concurrently; others are serialized within a turn. */
+  readOnly?: boolean;
+}
+
+export type JsonSchema = Record<string, unknown>;
+
+export interface ToolContext {
+  cwd: string;
+  permissions: PermissionEvaluator;
+  abortSignal?: AbortSignal;
+  /** Present for Delegate; absent in leaf sessions. */
+  delegate?: DelegateFn;
+  sessionRef: SessionRef;
+}
+
+export interface ToolHandler {
+  definition: ToolDefinition;
+  /**
+   * Execute. Must not throw for expected failures — return {isError: true}
+   * so the model can recover. Throw only on programmer error.
+   */
+  run(input: unknown, ctx: ToolContext): Promise<ToolResult>;
+}
+
+export interface ToolResult {
+  /** Model-facing output. Framing must match Claude Code's for parity. */
+  output: string;
+  isError: boolean;
+  /** Not sent to the model; for transcripts and UI. */
+  meta?: Record<string, unknown>;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Permissions
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type PermissionVerdict = "allow" | "deny" | "ask";
+
+export interface PermissionDecision {
+  verdict: PermissionVerdict;
+  /** The matched rule, for logging: e.g. "Bash(git *)". */
+  rule?: string;
+  reason?: string;
+}
+
+export interface PermissionEvaluator {
+  /** Evaluate a concrete call. Never throws. */
+  check(toolName: string, input: unknown): PermissionDecision;
+  /** Narrow for a child session; can only remove permissions, never add. */
+  intersect(allowedTools: string[] | undefined): PermissionEvaluator;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Delegation
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface DelegateRequest {
+  /** Named agent from the registry, OR `model` for an ad-hoc child. */
+  agent?: string;
+  model?: ModelSelector;
+  /** Ad-hoc child system prompt. Ignored when `agent` is set. */
+  system?: string;
+  /** Requested tool names; intersected with the parent's grant. */
+  tools?: string[];
+  prompt: string;
+  background?: boolean;
+  label?: string;
+  expect?: { type: "json_schema"; schema: JsonSchema };
+}
+
+export interface DelegateResult {
+  ok: boolean;
+  /** Child's final text, or the validated object when `expect` was set. */
+  result: string | unknown;
+  model: string;
+  usage: TurnUsage;
+  sessionRef: SessionRef;
+  /** In-band annotation, e.g. budget rerouting or refusal guidance. */
+  note?: string;
+  error?: HarnessError;
+}
+
+export type DelegateFn = (req: DelegateRequest) => Promise<DelegateResult>;
+
+export interface CostBudget {
+  /** Hard ceiling in USD for this session subtree. Infinity for subscription. */
+  limitUsd: number;
+  spentUsd(): number;
+  remainingUsd(): number;
+  /** Record spend; returns false when the budget is now exhausted. */
+  charge(usd: number): boolean;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Skills, agents, MCP
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface SkillMeta {
+  /** Invocation name. Plugin skills are "plugin:name". */
+  name: string;
+  description: string;
+  /** Absolute path to SKILL.md. */
+  path: string;
+  source: "user" | "project" | "plugin" | "braid";
+  pluginName?: string;
+  allowedTools?: string[];
+}
+
+export interface AgentDefinition {
+  name: string;
+  description: string;
+  /** Registry alias, explicit ref, or "inherit". */
+  model?: ModelSelector;
+  /** Tool grant; undefined inherits the parent's. */
+  tools?: string[];
+  /** Body of the .md file — becomes the child's system prompt. */
+  systemPrompt: string;
+  source: "project" | "user" | "braid";
+  path: string;
+}
+
+export interface McpServerConfig {
+  name: string;
+  transport: "stdio" | "http" | "sse";
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  source: "global" | "project" | "braid";
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Usage ledger
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface UsageRecord {
+  ts: string;
+  sessionId: string;
+  parentSessionId?: string;
+  label?: string;
+  engine: EngineId;
+  model: string;
+  tokensIn: number;
+  tokensOut: number;
+  tokensCached: number;
+  /** Omitted for subscription usage — flat-rate, no dollar figure. */
+  costUsd?: number;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Config
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface BraidConfig {
+  models: Record<string, ModelConfigEntry>;
+  defaults: {
+    coordinator: string;
+    securityCoordinator?: string;
+    subagent: string;
+    securitySubagent?: string;
+    background: string;
+    meteredFallback?: Record<string, string>;
+  };
+  openrouter: {
+    apiKeyEnv: string;
+    maxCostPerSessionUsd: number;
+    maxCostPerDayUsd: number;
+    onBudgetExhausted: "fallback" | "pause" | "abort";
+    budgetGraceFraction: number;
+    catalogTtlHours: number;
+  };
+  delegation: {
+    maxDepth: number;
+    maxConcurrent: number;
+    pool: string[];
+    confirmAboveUsd: number;
+    allowUnregistered: boolean;
+  };
+  permissions: { sources: string[] };
+  mcp: { enabled: boolean; deferLoadingAbove: number };
+}
+
+export interface ModelConfigEntry {
+  engine: EngineId;
+  id: string;
+  track?: "pinned" | "latest";
+  params?: Record<string, unknown>;
+  card?: string;
+  role?: "coordinator" | "worker";
+  domains?: string[];
+  excludedDomains?: string[];
+}

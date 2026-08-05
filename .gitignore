@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.log
+.env
+.env.*
+!.env.example
+
+# Braid runtime state (never commit — contains transcripts and usage data)
+.braid-local/
+scratch/

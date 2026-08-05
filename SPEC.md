@@ -1,0 +1,544 @@
+# Braid — a single coding harness for Claude (subscription) + OpenRouter models
+
+**Status:** Draft v0.5 · 2026-08-05 (v0.2: coordinator-driven dynamic sub-agent selection, §6.7 · v0.3: prompt caching on by default, live model resolver + verified slugs, §6.3/§6.10 · v0.4: benchmark-grounded capability cards, corrected fallback map, §6.10 · v0.5: Kimi K3 as security-domain coordinator/designer — Claude cyber classifiers make security work un-routable to Anthropic models, §6.7/§6.9/§6.10)
+**Working name:** `braid` (braiding multiple model "strands" into one harness). Rename freely; the CLI binary name is the only thing that cares.
+
+---
+
+## 1. Summary
+
+Today you run three harnesses: Claude Code (Max subscription), and OpenCode on the LAN box driving Kimi K3 + DeepSeek V4 Flash — each with its own skills, context files, tool semantics, and delegation model. Braid replaces the split with **one CLI harness** that runs:
+
+- **Anthropic models** through your existing Claude Code auth (Max subscription), via the Claude Agent SDK — the sanctioned path.
+- **OpenRouter models** (Kimi K3, DeepSeek V4 Flash, anything else) through the OpenRouter API with your API key, via Braid's own agentic loop.
+
+Both engines sit behind a **shared brain**: one tool runtime, one skills directory, one knowledge/memory layer, one permission model, one session store, and one delegation protocol. Any agent can delegate to a sub-agent on *either* engine — Claude coordinator with DeepSeek workers, Kimi coordinator with a Claude reviewer, whatever the task calls for.
+
+## 2. Goals
+
+1. **One CLI** (interactive REPL + headless print mode) for all models.
+2. **Same skills** — a single skills directory with Claude Code-compatible `SKILL.md` format, discovered and triggered identically for every model.
+3. **Same knowledge** — CLAUDE.md/AGENTS.md, the memory directory, and project context assembled identically for every model.
+4. **Agent → sub-agent delegation** across engines, with agent definitions in the Claude Code `.claude/agents/*.md` format (extended with cross-engine model refs).
+5. **Subscription-safe** — Anthropic usage flows only through the Claude Code CLI / Agent SDK; OpenRouter usage is metered with visible cost and hard caps.
+6. **Windows-first, LAN-capable** — runs on your Win11 desktop; a headless `serve` mode can later replace the OpenCode box.
+
+## 3. Non-goals (v1)
+
+- Reproducing the full Claude Code TUI (plan mode, rich diffs, IDE integration). V1 is a good REPL + headless mode; polish comes later.
+- Mid-session engine handoff (starting a session on Claude and continuing the *same* context window on DeepSeek). Delegation covers the practical need; true handoff is v2 (transcript replay).
+- Being a general LLM gateway/proxy for other apps. Braid is a coding harness, not infrastructure.
+- Fine-grained provider routing tricks (auto-picking the cheapest model per request). You pick models; Braid runs them.
+
+## 4. Constraints and compliance
+
+This section is load-bearing. Get it wrong and the whole project is a ToS violation.
+
+1. **Anthropic subscription auth is never handled by Braid.** The Claude engine drives the locally installed `claude` CLI (directly or through the Agent SDK, which wraps it). Whatever auth that install has — Max subscription OAuth or an API key — stays inside Anthropic's own client. Braid never reads, stores, or forwards OAuth tokens, and never makes raw `api.anthropic.com` calls with subscription credentials.
+2. **No cross-contamination of auth.** OpenRouter traffic goes to OpenRouter with the OpenRouter key. Anthropic traffic goes through the Claude client. There is no proxy that mixes them.
+3. **Verify at build time** that Anthropic's current terms still permit Agent SDK / headless `claude -p` usage under a Pro/Max subscription (they have historically, but the policy has moved before). If that ever changes, the fallback is an Anthropic API key for the Claude engine — the architecture doesn't change, only the billing.
+4. **OpenRouter spend is real money.** Per-session and per-day cost caps are mandatory features, not nice-to-haves.
+
+## 5. Alternatives considered
+
+### A. Router/proxy in front of Claude Code (the `claude-code-router` pattern)
+Keep Claude Code as the only harness; put an Anthropic-protocol proxy behind `ANTHROPIC_BASE_URL`; pass Anthropic-bound requests through and translate OpenRouter-bound ones (Anthropic Messages ↔ OpenAI Chat Completions).
+
+- **Pro:** zero rebuild — Claude Code's TUI, tools, skills, and Task delegation come for free; skills/knowledge are trivially "shared" because there's one harness.
+- **Con:** forwarding subscription OAuth through a local proxy is exactly the ToS gray zone rule 4.1 avoids; the translation layer chases every Claude Code release (thinking blocks, `cache_control`, tool schema drift); non-Anthropic models run under a system prompt tuned for Claude; per-subagent model routing is limited to what Claude Code's `model:` frontmatter allows.
+
+**Verdict:** rejected as the foundation, but it validated the market need and its Anthropic↔OpenAI translation code is worth reading. If you ever need a stopgap while Braid matures, this exists.
+
+### B. Extend OpenCode
+OpenCode already has multi-provider support and delegation.
+
+- **Con:** no sanctioned path to Max subscription auth from inside OpenCode's loop; you'd be re-implementing the Claude engine as an embedded Claude Code anyway, and inheriting a large codebase you don't control for the part you care most about customizing (skills/knowledge parity).
+
+**Verdict:** rejected. Braid can *replace* the OpenCode box instead (§6.11).
+
+### C. Own harness with two engines behind a shared runtime — **chosen**
+More build effort than A, but: clean compliance story, full control of skills/knowledge/delegation semantics, and the Claude side is mostly integration work (the Agent SDK already exposes agents, skills, hooks, MCP, permissions, resume).
+
+## 6. Architecture
+
+```
+                       ┌─────────────────────────────────────────┐
+                       │              braid CLI                  │
+                       │   REPL (interactive) · print (headless) │
+                       │   · serve (LAN daemon, later)           │
+                       └───────────────┬─────────────────────────┘
+                                       │
+                       ┌───────────────▼─────────────────────────┐
+                       │            Orchestrator                 │
+                       │  session lifecycle · event stream ·     │
+                       │  interrupts · cost meter · caps         │
+                       └──────┬───────────────────────┬──────────┘
+                              │                       │
+              ┌───────────────▼───────┐   ┌───────────▼───────────────┐
+              │   Anthropic Engine    │   │    OpenRouter Engine      │
+              │  Claude Agent SDK /   │   │  own loop over            │
+              │  claude -p stream-json│   │  /chat/completions (SSE)  │
+              │  (subscription auth   │   │  (OPENROUTER_API_KEY)     │
+              │   stays inside claude)│   │                           │
+              └──────┬────────────────┘   └───────────┬───────────────┘
+                     │  native tools +                │  full shared tool
+                     │  injected MCP tools            │  runtime
+              ┌──────▼────────────────────────────────▼───────────────┐
+              │                    Shared brain                       │
+              │  Tool runtime (Read/Write/Edit/Glob/Grep/Shell/…)     │
+              │  Permission engine (.claude/settings.json rules)      │
+              │  Skills loader (SKILL.md, progressive disclosure)     │
+              │  Knowledge assembly (CLAUDE.md/AGENTS.md/memory)      │
+              │  Agent registry (.claude/agents/*.md, extended)       │
+              │  Delegation broker (cross-engine task spawning)       │
+              │  Session store (JSONL transcripts, resume)            │
+              └───────────────────────────────────────────────────────┘
+```
+
+**Language/runtime:** TypeScript on Node ≥ 20. Rationale: the Claude Agent SDK's first-class SDK is TS; OpenCode (whose delegation model you like) is TS, so its patterns port naturally; single binary distribution later via `bun build` or `pkg` if wanted. Python is viable but would mean driving the TS SDK's feature set through the thinner Python SDK.
+
+### 6.1 Engine abstraction
+
+Both engines implement one interface; everything above them is engine-agnostic.
+
+```ts
+type EngineId = "anthropic" | "openrouter";
+
+interface Engine {
+  id: EngineId;
+  startSession(opts: SessionOpts): AgentSession;
+}
+
+interface SessionOpts {
+  modelId: string;              // resolved from the model registry
+  systemPrompt: AssembledContext; // §6.5 — identical assembly for both engines
+  tools: ToolGrant[];           // which tools this session may use
+  permissionCtx: PermissionCtx; // shared evaluator, §6.3
+  cwd: string;
+  resumeFrom?: SessionRef;
+  depth: number;                // 0 = coordinator; >0 = sub-agent
+  budget?: CostBudget;          // OpenRouter engine only (subscription is flat)
+}
+
+interface AgentSession {
+  send(input: UserInput): AsyncIterable<AgentEvent>;
+  interrupt(): Promise<void>;
+  readonly ref: SessionRef;     // for resume + transcript lookup
+}
+
+type AgentEvent =
+  | { type: "text_delta"; text: string }
+  | { type: "thinking_delta"; text: string }          // shown dimmed in REPL
+  | { type: "tool_call"; id: string; name: string; input: unknown }
+  | { type: "tool_result"; id: string; output: unknown; isError: boolean }
+  | { type: "usage"; tokensIn: number; tokensOut: number; costUsd?: number }
+  | { type: "done"; result: TurnResult }
+  | { type: "error"; error: HarnessError };
+```
+
+### 6.2 Anthropic engine
+
+Wraps `@anthropic-ai/claude-agent-sdk` `query()` (which itself drives the bundled Claude Code CLI):
+
+- **Auth:** inherited from the local `claude` install. Braid never touches it.
+- **Tools:** Claude keeps its **native** tools (Read, Edit, Bash, Glob, Grep, …). Do not replace them — they're battle-tested and their semantics are the parity *reference* for the OpenRouter engine. Braid injects only what's missing via an **in-process MCP server**: the `delegate` tool (§6.7) and any Braid-specific tools.
+- **Skills/knowledge:** loaded natively by pointing the SDK at the shared directories (`settingSources: ["user", "project"]` + `--add-dir` equivalents). No custom loader needed on this side.
+- **Permissions:** `canUseTool` callback → shared permission evaluator (§6.3), so allow/deny behavior is byte-identical to the OpenRouter engine's.
+- **Sub-agents on Claude models:** use the SDK's native `agents` option (it already implements Task-style delegation efficiently). Sub-agents on OpenRouter models go through the injected `delegate` tool instead.
+- **Events:** the SDK's streamed messages map 1:1 onto `AgentEvent`. `interrupt()` maps to the SDK interrupt. `resumeFrom` maps to SDK session resume.
+- **Fallback path:** if the SDK ever fights us, the engine degrades to spawning `claude -p --input-format stream-json --output-format stream-json --agents … --mcp-config …` directly — same protocol, fewer conveniences.
+
+### 6.3 OpenRouter engine
+
+Braid's own agentic loop against `POST https://openrouter.ai/api/v1/chat/completions`:
+
+- **Protocol:** OpenAI-compatible chat completions with streaming SSE, native function calling, and parallel tool calls. `usage: { include: true }` on every request for token/cost accounting; reconcile against `/api/v1/generation` when precision matters.
+- **Loop:** assemble messages → stream response → execute tool calls through the shared tool runtime (permission-gated) → append results → repeat until no tool calls → emit `done`. AbortController wired to `interrupt()`.
+- **Model config passthrough:** per-model `reasoning`, `temperature`, and provider routing preferences (`provider.order`, `allow_fallbacks`). All set in the model registry (§6.10), not hardcoded.
+- **Prompt caching (on by default, M0).** Both target models price cache reads at a steep discount (measured 2026-08-05: DeepSeek V4 Flash $0.09/M input vs $0.018/M cached — 5×; Kimi K3 $3/M vs $0.30/M — 10×), and in an agentic loop the *entire prior conversation* is re-sent every tool round-trip, so cache hits dominate cost. Requirements:
+  - **Cache-friendly prompt discipline:** the assembled system context (§6.5) is a byte-stable prefix for the whole session; tool definitions are serialized once, in fixed order; message history is append-only (compaction, which rewrites the head, resets the cache — accepted, it's rare). Any feature that would mutate the prefix mid-session (e.g. live-updating the model catalog inside an open session) is rejected on these grounds.
+  - **Mechanism per provider:** DeepSeek and Moonshot do automatic prefix caching — discipline above is sufficient. For providers that need Anthropic-style explicit breakpoints, the engine inserts `cache_control` markers at the system/tools boundary and the tail of the conversation. Which mechanism applies is metadata in the model resolver's catalog, not code branches per model.
+  - **Metering:** the cost meter reads cached-token counts from usage responses and reports savings (`session: $0.43 ($1.10 saved via cache)`), so a regression that silently breaks the stable prefix shows up as a visible cost jump.
+- **Tool-call robustness:** K3 and V4 Flash have good but not Claude-grade function calling. Mitigations: strict JSON Schema on every tool, one automatic re-prompt on malformed calls ("your tool call failed validation: <error>. Retry."), and a per-turn cap on consecutive failures before surfacing to the user. No silent XML-parsing fallbacks — keep one calling convention.
+- **Context management:** microcompaction first (truncate old tool *results*, keeping the call + a summary line), then threshold compaction at ~80% of the model's window: summarize the head of the conversation into a compact block, keep the last N turns verbatim. Full fidelity always remains in the on-disk transcript.
+- **Retries/failover:** exponential backoff on 429/5xx; optional per-model fallback list (e.g. `flash → kimi`) — off by default so costs stay predictable.
+
+### 6.4 Shared tool runtime
+
+One implementation, used directly by the OpenRouter engine and (selectively, via MCP) by the Anthropic engine. **Parity contract: Claude Code's native tool semantics are the spec.** Same names, same argument shapes, same output framing (line numbers on Read, match formatting on Grep, etc.) — so skills and agent prompts written against Claude Code work unmodified on every model.
+
+V1 tool set:
+
+| Tool | Notes |
+|---|---|
+| `Read` | line-numbered output, offset/limit, image passthrough for multimodal models |
+| `Write` / `Edit` | Edit = exact-string replace with uniqueness check, `replace_all` |
+| `Glob` / `Grep` | ripgrep-backed; same flags surface as Claude Code |
+| `Shell` | PowerShell on Windows, bash where available; timeout, background mode; cwd persistence |
+| `WebFetch` | fetch + readability extraction |
+| `Skill` | loads a skill body on invocation (§6.6) |
+| `Delegate` | spawns a sub-agent (§6.7) |
+| `TodoWrite` | lightweight task list for long turns (optional but cheap, models are trained on it) |
+
+Deferred to v2: WebSearch (OpenRouter `:online` variants partially cover it), NotebookEdit, MCP *client* support (§6.13 — v1.5 target).
+
+### 6.5 Permission engine
+
+One evaluator, two mount points:
+
+- **Rule source:** the existing Claude Code format — `permissions.allow` / `deny` / `ask` arrays in `.claude/settings.json` (+ `settings.local.json`, + user-level). Braid parses the same files, so you maintain **one** permission config for both harnesses during migration and forever after.
+- **Anthropic engine:** rules enforced natively by Claude Code *and* mirrored in the `canUseTool` callback (belt and suspenders; the callback is also where Braid-injected MCP tools get gated).
+- **OpenRouter engine:** every tool call passes through the evaluator before execution. `ask` verdicts surface as an interactive prompt in the REPL, and as auto-deny (with a logged reason) in headless mode unless `--dangerously-allow-all` or a scoped `--allow` flag is set.
+- Sub-agents inherit the coordinator's permission context intersected with their agent definition's `tools:` grant — a sub-agent can never do more than its parent could.
+
+### 6.6 Skills and knowledge (the "same brain" layer)
+
+**Skills.** Claude Code's format is the standard: a directory of `<name>/SKILL.md` with YAML frontmatter (`name`, `description`, optional `allowed-tools`), plus resource files. Search path (later entries win on name collision):
+
+```
+~/.claude/skills/<name>/SKILL.md                       # user skills — shared as-is
+~/.claude/plugins/marketplaces/**/plugins/<p>/skills/<name>/SKILL.md
+~/.claude/plugins/marketplaces/**/external_plugins/<p>/skills/<name>/SKILL.md
+                                                       # plugin skills, exposed as `<plugin>:<name>`
+<project>/.claude/skills/<name>/SKILL.md               # project skills — shared as-is
+~/.braid/skills/<name>/SKILL.md                        # braid-only additions, if ever needed
+```
+
+Verified against this machine (2026-08-05): two user skills (`discord-notify`, `opencode-delegate`) and several dozen plugin skills across the official marketplace. Plugin skills keep their `plugin:name` invocation form so `/productivity:memory-management` works identically in Braid; a bare `name` resolves to the unscoped skill when one exists, else to a unique plugin match.
+
+- **Anthropic engine:** native discovery via the SDK. Zero custom code.
+- **OpenRouter engine:** Braid's loader scans the same path, injects a compact index (name + description, one line each) into the system prompt, and exposes the `Skill` tool for progressive disclosure — invoke → full SKILL.md body (+ listed resources) enters context. Slash invocation (`/skill-name args`) in the REPL maps to the same mechanism.
+- **Conformance:** a skill-trigger eval suite (§7) runs identical prompts through both engines and asserts the same skill fires.
+
+**Knowledge.** Both engines get the same assembled context, in the same order:
+
+```
+1. Braid preamble           (harness identity, tool conventions, output rules)
+2. Agent definition         (if running as a named agent)
+3. Skills index             (names + descriptions only)
+4. Model catalog            (delegation targets + capability cards, §6.7 —
+                            coordinators only; omitted at depth ≥ maxDepth)
+5. CLAUDE.md chain          (user-level → project root → cwd-relative, same
+                            precedence as Claude Code; AGENTS.md honored too)
+6. Memory index             (MEMORY.md from the shared memory directory)
+7. Environment block        (cwd, platform, git state, date)
+```
+
+On the Anthropic side, items 3 and 5 are natively loaded while items 4 and 6 ride along via the injected preamble; on the OpenRouter side, Braid assembles all seven. The assembly module is one file with one output — snapshot-tested so the two engines can never silently drift.
+
+### 6.7 Agent registry and delegation
+
+**Agent definitions** reuse the Claude Code format, extended with cross-engine model references:
+
+```markdown
+---
+name: bulk-refactor
+description: Mechanical multi-file edits. Fast and cheap. Use for large
+  find/replace-style changes where judgment isn't needed.
+model: flash                      # registry alias → openrouter:deepseek/...
+tools: Read, Grep, Glob, Edit, Shell(git *)
+---
+You perform mechanical refactors exactly as instructed. You do not redesign,
+rename beyond the brief, or leave TODOs. Report every file you touched.
+```
+
+`model:` accepts a registry alias (`flash`, `kimi`, `sonnet`, `opus`), an explicit ref (`openrouter:deepseek/deepseek-v4-flash`, `anthropic:claude-sonnet-5`), or `inherit`. Discovery: `.claude/agents/` (project) then `~/.claude/agents/` (user) then `~/.braid/agents/` — same collision rule as skills.
+
+**The `Delegate` tool** (exposed to every session, both engines):
+
+```json
+{
+  "name": "Delegate",
+  "input": {
+    "agent":      "bulk-refactor",       // EITHER a named agent from the registry…
+    "model":      "flash",               // …OR an ad-hoc sub-agent on any pool model
+    "system":     "You are a test-writing specialist. You only add tests…",
+                                          // optional (ad-hoc): coordinator-authored role
+    "tools":      ["Read", "Grep", "Glob", "Write", "Shell"],
+                                          // optional (ad-hoc): narrow the tool grant
+    "prompt":     "…self-contained task…",
+    "background": false,                  // true → returns task id, result arrives as event
+    "expect":     { "type": "json_schema", "schema": { } },  // optional structured output
+    "label":      "test-writer"           // optional: transcript/UI name for this child
+  }
+}
+```
+
+**Dynamic sub-agent selection (coordinator-driven).** Named agents encode *reusable* roles; the coordinator can also compose a team on the fly — pick the model, write the role, scope the tools — with no agent file:
+
+- **Model catalog in context.** Every coordinator's system context (§6.5, item 4) includes one **capability card** per model in the delegation pool: alias, engine, strengths, cost tier, context window, and a one-line "reach for this when…". Cards come from the `card:` field in the model registry (§6.10) — you author them once, and every coordinator (Fable, Kimi, whoever is driving) sees the same routing table and can make an informed pick. At session start, each card is augmented with **live data from the model resolver** (§6.10): the currently-resolved slug, real per-token pricing, context window, and the remaining metered budget. The catalog is then frozen for the life of the session (cache discipline, §6.3); anything that changes mid-session — budget exhaustion, a model going unavailable — reaches the coordinator in-band as structured `Delegate` results (§6.9), never as a prefix rewrite.
+- **Selection guidance** rides in the Braid preamble, not hardcoded logic. The economics are unusual — subscription models are flat-rate but rate-limited, metered models are pay-per-token — so routing weighs capability against *which budget it draws from*, not a simple quality ladder: `flash` is the default worker (Sonnet-class coding for pennies — implementation, tests, refactors, parallel fan-out); `sonnet` for subscription-flat implementation and review; `opus` for the hardest implementation and final review; `fable` for architecture, ambiguity, and long-horizon judgment. `kimi` is **not** in the worker pool — it is the security-domain coordinator (below). Fan out parallel children for independent work items (capped by `maxConcurrent`). The coordinator decides — Braid never overrides its choice, only enforces the guardrails below.
+
+**Two coordinators, split by domain.** Every Anthropic model in the pool carries cybersecurity safety classifiers that decline most security content, returning `stop_reason: "refusal"` — a successful HTTP 200 with empty or partial content, *not* an error. Benign, authorized work (defensive tooling, vulnerability analysis, pentest planning) is documented to trip them as a false positive, and Fable is explicitly not intended for the cyber domain. That is a hard capability boundary no prompt can cross, so Braid runs two peer coordinators:
+
+| Domain | Coordinator | Worker | Rationale |
+|---|---|---|---|
+| General engineering | `fable` (`defaults.coordinator`) | `flash`, `sonnet`, `opus` | Deepest reasoning; subscription-flat |
+| Security | `kimi` (`defaults.securityCoordinator`) | `flash` (`defaults.securitySubagent`) | Neither carries a cyber classifier layer, so the whole chain runs classifier-free; Kimi's frontier-adjacent agentic profile suits coordination |
+
+**The security chain is end-to-end non-Anthropic by construction.** A security workstream never touches an Anthropic model at any depth: Kimi coordinates and designs, Flash executes. That matters because a refusal at *worker* depth is the more insidious failure — the coordinator's plan is sound, the child returns empty, and the loop can retry the same doomed delegation. Routing security children to `flash` removes the failure mode rather than handling it.
+
+- **`kimi` is a coordinator and designer, not a worker.** It owns security architecture, threat modelling, audit and pentest planning, and the coordination of security workstreams — then delegates the mechanical parts (reading code, running scanners, tracing exploit paths, applying hardening patches, writing security tests) to `flash` children just as Fable does. Its registry entry carries `role: "coordinator"`, which keeps it out of the default worker pool; the coordinator can still select it explicitly.
+- **`flash` is the one dual-domain model** — the default general worker *and* the security worker. It needs no special casing: a Kimi coordinator delegating to `flash` and a Fable coordinator delegating to `flash` use the identical broker path.
+- **Domain routing changes which models run, never what is permitted.** The permission engine (§6.3), tool-grant intersection, and your own authorization scope apply to a security session exactly as to any other — this is about which models are *capable* of the work, not about relaxing what the harness will do. Braid is a coding harness for work you're authorized to perform.
+- **Domain routing is the coordinator's judgment, not a keyword filter.** The preamble tells each coordinator to hand off work outside its domain rather than attempt it: Fable delegates a security task to `Delegate(agent: "security-lead")` (or `model: "kimi"`); Kimi delegates general engineering back to `fable`/`opus`. Neither is *blocked* from the other's domain — Braid enforces mechanism, not editorial judgment — but the cards state the consequence plainly, and a refusal is self-correcting feedback (see below).
+- **Cross-domain sessions are normal.** Most real work is mixed ("build the feature and threat-model it"), so a general session delegating one security child, or a security session delegating implementation children, is the expected shape rather than an exception. `braid --security` starts a session with Kimi as coordinator directly.
+- **Refusals are handled, not hidden.** The Anthropic engine checks `stop_reason` before reading content (a refusal is a 200, so code that assumes content breaks). A refused child returns a structured error tool-result naming the refusal category, plus the standing suggestion to re-route to `kimi`/`flash` — so a coordinator that misjudges the domain learns it in-band on the first attempt instead of failing opaquely. Pre-output refusals are unbilled; only the round trip is lost. The broker never silently retries a refusal on a different model: it reports and lets the coordinator re-plan, since a refusal often means the task was mis-scoped rather than mis-routed.
+- **`excludedDomains` on a registry entry is advisory metadata**, surfaced in the model catalog so the coordinator sees the boundary at selection time. It does not hard-block a delegation — an incorrect domain guess by Braid would be worse than a refusal the coordinator can read and recover from.
+- **Ad-hoc children** get: the coordinator-authored `system` as their agent definition slot, the requested `tools` **intersected with the parent's grant** (narrowing only, as always), a budget slice, and `depth + 1`. Omitting `system` yields a general-purpose worker on that model; omitting `tools` inherits the parent's grant.
+- **Guardrails** (all in config, §6.10): `delegation.pool` — which aliases are selectable at runtime (default: all registry models); `delegation.confirmAboveUsd` — an ad-hoc child whose budget slice exceeds the threshold prompts in the REPL and fails closed headless; `delegation.allowUnregistered` — permits raw refs like `openrouter:qwen/qwen3-coder` for models not in the registry (default **off**; when on, unregistered models get a generic card warning the coordinator that capabilities are unverified).
+- **Depth rule:** the model catalog is only injected for sessions below `maxDepth`, so leaf workers don't waste context on a routing table they can't use — and can't try to delegate.
+
+**Broker semantics:**
+
+- The broker resolves agent → engine, builds the child `SessionOpts` (agent system prompt, granted tools ∩ parent grants, depth+1, budget slice), starts the session on the right engine, and returns the child's final message (or schema-validated object) as the tool result.
+- **Cross-engine is the whole point:** a Claude coordinator calling `Delegate(agent: "bulk-refactor")` transparently runs DeepSeek V4 Flash; a Kimi coordinator calling `Delegate(model: "sonnet", prompt: "review this diff…")` transparently spends a Claude subscription turn. The coordinator never knows or cares which engine served it.
+- **Optimization:** Claude→Claude delegation short-circuits to the Agent SDK's native agents (no broker round-trip); the broker handles the other three quadrants.
+- **Limits:** `maxDepth` (default 2), `maxConcurrent` (default 4), per-child token/cost budget carved from the session budget. Background children emit completion events into the parent's stream; the REPL renders them as notifications.
+- **Failure contract:** a child that errors or blows its budget returns a structured error tool-result (never a throw that kills the parent), including partial transcript reference for debugging.
+
+### 6.8 Sessions, transcripts, resume
+
+- Every session (coordinator or child) writes an append-only JSONL transcript: `~/.braid/sessions/<project-hash>/<session-id>.jsonl`, one `AgentEvent`-shaped record per line plus turn boundaries. Children link to parents (`parentSession`, `spawnedBy` tool-call id) so a delegation tree is reconstructable.
+- `braid resume <id>` / `braid -c` (continue most recent): Anthropic sessions resume via SDK resume; OpenRouter sessions rebuild the message array from the transcript (post-compaction state is stored alongside).
+- Transcripts are the audit trail for the cost meter and the input for the v2 "engine handoff via replay" feature.
+
+### 6.9 Budgets, metering, and the usage ledger
+
+**The usage ledger** is the substrate: every request on either engine appends one record — `{ts, sessionId, agentLabel, engine, model, tokensIn, tokensOut, tokensCached, costUsd}` — to `~/.braid/usage/ledger.jsonl` (SQLite if query perf ever demands it). OpenRouter numbers come from per-request usage accounting (reconciled against `/generation` where it matters); Anthropic numbers are the SDK's reported token counts with no dollar figure (subscription is flat-rate — inventing prices would be noise). Everything below is a view over this ledger.
+
+**Budgets and subscription fallback.** Metered spend has two caps, `maxCostPerSessionUsd` and `maxCostPerDayUsd`. Reaching one does **not** kill the harness — it flips the session into **subscription-only mode**:
+
+- `openrouter.onBudgetExhausted`: `"fallback"` (default) | `"pause"` (ask in REPL, fail closed headless) | `"abort"`.
+- In fallback mode, the delegation broker **reroutes**: a `Delegate` targeting a metered model is remapped through `defaults.meteredFallback` (`flash → sonnet`, `kimi → opus` — capability-matched, so this is a budget switch rather than a quality downgrade) and the tool result is annotated — `"note": "metered budget exhausted; ran on sonnet (subscription) instead of flash"` — so the coordinator knows what actually happened and can adjust its plan. This is the in-band channel; the frozen model catalog (§6.7) is never rewritten mid-session.
+- A **metered coordinator** (e.g. `braid -m kimi`) that hits the cap gets a grace buffer (10% over, config: `budgetGraceFraction`) to finish its current turn cleanly; the REPL then offers to continue the conversation on the fallback subscription model (fresh session in v1, transcript-replay handoff when v2 lands). Headless: finish turn, exit with a distinct code and a clear message.
+- The last ~5% of budget is reserved for wrap-up: below that threshold new *background* children won't start, keeping the final spend from blowing through the cap mid-fan-out.
+
+**Visual tracking (per-model tokens + cost):**
+
+- **REPL status line**, always visible: `▮▮▮▮▮▯▯▯ $3.20/$5.00 today $8.10/$20 · session 412k tok ($1.10 saved via cache)`.
+- **`/usage` panel** in the REPL (and `braid usage` in the terminal): the per-model table —
+
+  ```
+  model    engine       tok in     tok out   cached    cost      budget share
+  fable    anthropic    1.2M       48k       890k      (subscription)
+  kimi     openrouter   310k       12k       260k      $1.19     ▮▮▮▮▯ 24%
+  flash    openrouter   2.1M       190k      1.6M      $0.41     ▮▯▯▯▯  8%
+  ```
+
+  Scoped by `--session | --today | --month`, with `--by agent` to see which delegated roles are spending, and `--watch` for a live-refreshing view during long runs.
+- **`braid serve` (M5)** exposes the same aggregates as a JSON endpoint, so the LAN box's usage can feed any dashboard you like later.
+
+### 6.10 Model registry and configuration
+
+`~/.braid/config.jsonc` (user) merged under `<project>/braid.config.jsonc`:
+
+```jsonc
+{
+  "models": {
+    // aliases are what you type, what agent files reference, and what the
+    // coordinator picks from at runtime. "card" is the capability card shown
+    // to coordinators in the model catalog (§6.7) — write it like routing
+    // advice to a colleague.
+    // Benchmark figures in cards: as of 2026-08-05, public reporting; entries marked
+    // "vendor" are self-reported with known harness variance. See the note below
+    // the config block — cards are hand-maintained, only pricing/context is live.
+    "fable":  { "engine": "anthropic",  "id": "claude-fable-5",
+                "role": "coordinator",
+                "excludedDomains": ["security"],
+                "card": "GENERAL-DOMAIN COORDINATOR — deepest reasoning tier: SWE-bench Verified ~95%, strongest model for long-horizon, ambiguous, and architectural work. Subscription (flat) but the scarcest rate-limited resource — spend on architecture, gnarly debugging, coordination, final judgment. CANNOT do security work: cyber safety classifiers refuse it (documented as not intended for the cyber domain), and refusals bill nothing but cost a round trip. Hand every security task to kimi." },
+    "opus":   { "engine": "anthropic",  "id": "claude-opus-5",
+                "excludedDomains": ["security"],
+                "card": "SWE-bench Verified leader (~97%) — the strongest pure coder. Subscription (flat). Hardest implementation, code review, alternative general coordinator when conserving fable. Same cyber classifiers as fable — do not route security work here." },
+    "sonnet": { "engine": "anthropic",  "id": "claude-sonnet-5",
+                "excludedDomains": ["security"],
+                "card": "Fast, near-Opus implementation: SWE-bench Verified 85.2%, Terminal-Bench 80.4%. Subscription (flat). Default subscription workhorse and reviewer; 1M context. Substantially more cyber-capable than Sonnet 4.6 and correspondingly more likely to refuse security requests — do not route security work here." },
+    "haiku":  { "engine": "anthropic",  "id": "claude-haiku-4-5-20251001",
+                "card": "Small fast Claude, 200K context. Summaries, triage, classification, simple lookups. NOT a coding workhorse — flash beats it on code for less money." },
+    "kimi":   { "engine": "openrouter", "id": "moonshotai/kimi-k3", "track": "pinned",
+                "params": { "reasoning": { "effort": "medium" } },
+                "role": "coordinator",   // peer to fable, not a worker — see §6.7 domain routing
+                "domains": ["security"],
+                "card": "SECURITY-DOMAIN COORDINATOR — the peer of fable for all security work, and the only coordinator that can run it. Every Claude model carries cybersecurity safety classifiers that refuse most security content (stop_reason: \"refusal\"), including false positives on legitimate defensive work; K3 has no such layer. Frontier-adjacent agentic profile suits the coordinator role: Terminal-Bench 2.1 88.3 and top long-run endurance scores (vendor), 1M context. Metered ($3/$15 per M). Own security architecture, threat modelling, audit and pentest planning, and coordination of security workstreams — delegate the mechanical parts to flash. Do NOT use as a general-purpose worker." },
+    "flash":  { "engine": "openrouter", "id": "deepseek/deepseek-v4-flash", "track": "latest",
+                // resolver follows the newest snapshot — as of 2026-08-05 that's
+                // deepseek-v4-flash-0731; the bare slug is pinned to stale 0423 (§ resolver)
+                "params": { "temperature": 0 },
+                "domains": ["general", "security"],
+                "card": "DEFAULT WORKER, AND THE SECURITY WORKER. Sonnet-class coding at commodity price: SWE-bench Verified 73.7% (vendor; ~79% on aggregators), LiveCodeBench 91.6. 1M context, $0.09/$0.18 per M, 5x cache-read discount. Real implementation, tests, refactors, and parallel fan-out, far above haiku on code. Like kimi it carries no cyber classifier layer, so it is the only worker that can execute security tasks — scanner runs, exploit-path tracing, hardening patches, security test suites — under either coordinator. Cheap enough to fan out widely." }
+  },
+  "defaults": {
+    "coordinator":         "fable",   // general domain
+    "securityCoordinator": "kimi",    // security domain — no Anthropic model can serve it (§6.7)
+    "subagent":            "flash",
+    "securitySubagent":    "flash",   // same worker; the only one without cyber classifiers
+    "background":          "flash",
+    "meteredFallback": { "flash": "sonnet" }  // budget-exhausted rerouting, §6.9
+    // capability-matched: flash ~ sonnet-class coding, so this is a budget switch,
+    // not a quality downgrade. kimi has NO fallback entry on purpose — rerouting
+    // security work to an Anthropic model converts a budget stop into a refusal.
+  },
+  "openrouter": {
+    "apiKeyEnv": "OPENROUTER_API_KEY",
+    "maxCostPerSessionUsd": 5,
+    "maxCostPerDayUsd": 20,
+    "onBudgetExhausted": "fallback",     // fallback | pause | abort  (§6.9)
+    "budgetGraceFraction": 0.1,
+    "catalogTtlHours": 24                // model-catalog refresh cadence (resolver)
+  },
+  "delegation": {
+    "maxDepth": 2,
+    "maxConcurrent": 4,
+    "pool": ["fable", "opus", "sonnet", "haiku", "kimi", "flash"],
+    "confirmAboveUsd": 1,        // ad-hoc child budget above this → ask (REPL) / fail closed (headless)
+    "allowUnregistered": false   // raw "openrouter:vendor/model" refs off by default
+  },
+  "permissions": { "sources": ["claude-settings"] }   // reuse .claude/settings.json
+}
+```
+
+**Card maintenance.** The resolver keeps slugs, pricing, and context windows live (below), but **benchmark claims in cards are hand-maintained and dated** — no API serves trustworthy cross-vendor benchmarks, and several of the figures above are vendor-reported with known harness variance (Moonshot's coding table mixes harnesses that swing scores 10–26 points; DeepSeek's eval harness isn't independently reproducible yet). Treat cards as routing advice with a freshness date, not ground truth. Two triggers to re-verify them: the resolver reports a slug drift (new snapshot = new behavior), and any new model added to the registry. `braid models --cards` prints each card with its as-of date so stale ones are visible.
+
+**Dynamic model resolution.** Slugs drift — verified against the live catalog on 2026-08-05: `moonshotai/kimi-k3` is stable, but `deepseek/deepseek-v4-flash` now points at the *April* snapshot while `deepseek-v4-flash-0731` is current and a rolling `~deepseek/deepseek-v4-flash-latest` alias exists. Hardcoding slugs means silently running stale models, so the registry stores an **intent** and a resolver produces the concrete slug:
+
+- `track: "pinned"` — use the slug exactly as written; `track: "latest"` — follow the catalog's rolling alias for the family if one exists, else the newest dated snapshot sharing the base slug.
+- The resolver fetches `GET /api/v1/models` at startup (cached to disk, `catalogTtlHours` TTL, `braid models --refresh` to force; last-good snapshot serves offline). It resolves every registry alias to a live slug and harvests per-model metadata — context window, pricing (incl. cache-read rates), supported parameters, caching mechanism — which feeds the capability cards (§6.7), the cost meter (§6.9), and engine feature flags (§6.3) instead of hand-maintained constants.
+- **Drift handling:** resolved slug changed since last run → logged, recorded in the session transcript, shown in `braid models`. Slug missing from the catalog entirely → startup warning with fuzzy-matched suggestions ("did you mean `deepseek/deepseek-v4-pro`?"); sessions requesting that alias fail closed with the same suggestions rather than guessing. `braid doctor` validates the whole registry.
+- **Resolution is per-session, not per-request:** a session runs its whole life on the slug resolved at start (reproducibility + cache discipline); the next session picks up drift.
+- Anthropic aliases go through the same resolver interface (validated against the SDK's model list) so `braid models` reports both engines uniformly.
+
+### 6.11 CLI surface
+
+```
+braid                          # interactive REPL, default coordinator model
+braid --security               # security session: kimi coordinates, flash executes (§6.7)
+braid -m kimi                  # coordinator on Kimi K3
+braid -p "fix the failing test in auth.spec.ts"        # headless, prints result
+braid -p "…" --output-format json                       # headless, structured
+braid -c | braid resume <id>   # continue / resume a session
+braid --agent bulk-refactor -p "…"                      # run as a named agent
+braid models                   # registry + availability check
+braid skills list|show <name>  # skills visibility/debugging
+braid agents list              # agent registry
+braid usage [--today|--month]  # cost/usage report
+braid doctor                   # verify claude CLI login, OR key, ripgrep, etc.
+braid serve --port 7777        # v1.5: headless daemon (LAN-box mode)
+```
+
+REPL essentials: streaming markdown render, dimmed thinking, tool-call lines with collapsed results, Esc to interrupt, `/model <alias>` to switch coordinator for the next turn (new session under the hood if the engine changes — stated honestly in the UI), `/skill` invocation, permission prompts, background-task notifications. Framework: Ink (React for CLIs) or plain readline for v0 — decide at M4, nothing upstream depends on it.
+
+### 6.12 Migration from the current setup
+
+- Your `~/.claude/skills`, `.claude/agents`, CLAUDE.md files, memory directory, and permission settings are consumed **in place** — no copying, no forked formats. Claude Code proper keeps working unchanged alongside Braid.
+- The OpenCode LAN bridge becomes unnecessary once Braid's OpenRouter engine is stable: the same Kimi-coordinator/DeepSeek-worker pattern is one agent file + one `defaults` block. `braid serve` on the LAN box (M5) restores the "farm it out to the other machine" workflow with the same skills and memory, over one protocol.
+
+### 6.13 MCP client support (v1 — in scope)
+
+Both engines consume your existing MCP servers, from the same config you already maintain. Config discovery, in precedence order (later wins on name collision):
+
+```
+~/.claude.json → mcpServers            # global servers (verified: hetzner, opencode)
+<project>/.mcp.json                    # project-scoped servers
+~/.braid/config.jsonc → mcpServers     # braid-only additions
+```
+
+Server entry shape is Claude Code's, consumed unmodified — `{type: "stdio", command, args, env}` for local servers, `{type: "http"|"sse", url, headers}` for remote. Verified against this machine: both current servers are `stdio` (one `ssh`-tunnelled to the Hetzner box, one local `node`), so **stdio is the priority transport**; HTTP/SSE lands in the same interface.
+
+- **Anthropic engine:** pass the assembled server list to the Agent SDK's `mcpServers` option — the SDK spawns and manages them natively. Near-free.
+- **OpenRouter engine:** Braid's own MCP client (`@modelcontextprotocol/sdk`) connects over stdio, calls `tools/list`, and registers each tool into the shared tool runtime as `mcp__<server>__<tool>`, matching Claude Code's naming so skills and agent prompts referencing MCP tools port unchanged. Tool JSON Schemas pass through to the function-calling layer as-is.
+- **Lifecycle:** servers spawn lazily on first use (not at session start — `ssh` to a sleeping box shouldn't gate `braid --version`), are shared across all sessions and children in one Braid process, and shut down with it. A server that fails to start is reported once and its tools are omitted, never crashing the session.
+- **Tool-count discipline:** two servers is fine to load eagerly, but the roster grows. Past a threshold (`mcp.deferLoadingAbove`, default 40 tools) Braid registers a compact index plus a `ToolSearch`-style lookup rather than injecting every schema into every request — mirroring the deferred-loading pattern, and load-bearing for the OpenRouter engine's prompt-cache stability.
+- **Auth:** servers needing interactive OAuth can't be authorized from a headless harness. Braid reads `~/.claude/mcp-needs-auth-cache.json`, reports such servers as unavailable with a pointer to authorize them in Claude Code, and continues — the same failure mode this session surfaced, handled explicitly rather than as a mystery.
+- **Permissions:** MCP tool calls pass through the same evaluator as built-ins (§6.5), matching `mcp__server__tool` rule patterns from your existing settings, so an MCP tool is never less gated than a local one.
+
+## 7. Parity and conformance testing
+
+The core product risk is silent drift between engines — a skill that triggers on Claude but not Kimi, an Edit that behaves differently, a permission that gates one engine but not the other. Countermeasures, all runnable via `npm test`:
+
+1. **Tool conformance:** golden-task fixtures (read/edit/glob/grep/shell sequences with known file outcomes) executed through the shared runtime and asserted byte-exact; a second suite drives each *engine* end-to-end on scripted tasks and asserts final file state.
+2. **Context-assembly snapshots:** the assembled system context for a fixture project is snapshot-tested; any diff between what the two engines would receive fails CI.
+3. **Skill-trigger evals:** N prompts per skill, run against each configured model, asserting invocation. Cheap on Flash; run the Claude side sparingly.
+4. **Delegation round-trips:** all four quadrants (C→C, C→OR, OR→OR, OR→C) with a trivial task, asserting result plumbing, depth caps, and budget slicing — run once via a named agent and once ad-hoc (`model` + `system` + `tools`), including a case asserting that a requested tool outside the parent's grant is stripped.
+5. **Routing evals (advisory):** a small fixture of task descriptions ("rename across 40 files", "design the caching layer", "threat-model the auth flow") run against each coordinator model, checking which pool model it delegates to. Not pass/fail — a drift report that tells you when a coordinator's routing instincts degrade so you can sharpen the capability cards. Includes the domain-handoff cases: does Fable hand security work to Kimi, and does Kimi hand general engineering back?
+6. **Refusal-path test:** deliberately route a security task to an Anthropic child and assert the engine detects `stop_reason: "refusal"`, returns a structured error tool-result (never an empty success), does not auto-retry elsewhere, and surfaces the re-route suggestion. This is the one failure mode the two-coordinator design exists to handle, so it gets an explicit test rather than relying on it never happening.
+
+## 8. Security notes
+
+- Secrets only via env vars; transcripts redact tool inputs matching secret patterns before write.
+- Sub-agent tool grants are intersective (§6.7) — delegation can only narrow, never widen.
+- Headless mode defaults to deny-on-ask; there is no "YOLO by default" path.
+- Prompt-injection posture: tool results and fetched web content are data, not instructions; the Braid preamble states this for OpenRouter models (Claude models already carry the training).
+
+## 9. Milestones
+
+| # | Deliverable | Definition of done |
+|---|---|---|
+| M0 | Scaffold + OpenRouter loop | `braid -m flash -p "…"` completes a multi-tool coding task on Windows; streaming; usage ledger; model resolver resolving live slugs; prompt caching verified via cached-token counts |
+| M1 | Anthropic engine | Same task via `braid -m opus -p "…"` on subscription auth; shared permission evaluator live on both engines |
+| M2 | Skills + knowledge + MCP parity | Shared skills (user + plugin, `plugin:name` form) trigger on both engines; context-assembly snapshots green; CLAUDE.md/memory honored; **MCP client live — existing `hetzner`/`opencode` servers callable from both engines as `mcp__server__tool`** |
+| M3 | Delegation | Agent registry + ad-hoc dynamic sub-agents; `Delegate` across all four quadrants; depth/concurrency/budget caps; budget-exhausted fallback rerouting to subscription models; **two-coordinator domain routing (`--security`) + refusal-path handling**; background tasks |
+| M4 | Daily-driver UX | REPL polish, resume, compaction, budget status line + `/usage` per-model panel, `usage`/`doctor`; you retire OpenCode for new work |
+| M5 | LAN daemon | `braid serve` on the LAN box; remote (HTTP/SSE) MCP transports if not already needed by M2 |
+
+Sequencing rationale: the OpenRouter loop comes first because it's the only genuinely new engine code and it de-risks tool-calling quality on K3/Flash before anything depends on it.
+
+## 10. Risks
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| Anthropic policy change on subscription-auth SDK/headless use | Claude engine loses flat-rate billing | Architecture is auth-agnostic; fallback to API key. Watch release notes; `braid doctor` checks. |
+| Agent SDK breaking changes | Claude engine breakage on update | Pin versions; thin adapter layer; `claude -p stream-json` fallback path |
+| K3/Flash tool-calling reliability below expectations | OR engine thrashes on malformed calls | Strict schemas + retry protocol (§6.3); measured in M0 before building higher layers |
+| Cost runaway from delegation trees | Surprise OpenRouter bill | Mandatory caps, budget slicing, background-task budgets, `usage` visibility |
+| Windows shell edge cases | Flaky Shell tool | PowerShell-primary implementation, tested on your machine from M0; bash optional |
+| Scope creep toward "rebuild Claude Code" | Never ships | Non-goals list; M4 = "daily driver", not "feature parity" |
+| Security domain depends on two non-Anthropic models | A K3 or V4 Flash outage strands all security work | Accepted and explicit — no Anthropic substitute exists (that's the premise). Mitigation is a second classifier-free model in the registry as a standby, not a Claude fallback. |
+| Anthropic classifier scope shifts, silently changing what routes where | Refusals appear on tasks that used to work, or Fable quietly regains security capability | The refusal path is tested (§7.6) and reports rather than retries, so drift surfaces as a legible error; re-verify domain cards on the same trigger as benchmark cards |
+
+## 11. Open questions
+
+1. **REPL framework** — Ink vs. plain readline for v1 (decide at M4; zero upstream impact).
+2. **Structured `expect` on Delegate** — v1 as documented, or defer to v1.5? (Cheap on OpenRouter via response_format — both target models list `structured_outputs` support; needs a wrapper convention on the Claude side.)
+3. **Name** — `braid` is a placeholder. Check npm/binary collisions before M0.
+
+*Resolved in v0.3:* prompt caching → on by default from M0 (§6.3); OpenRouter slugs → verified live, handled permanently by the dynamic resolver (§6.10); budget exhaustion → fallback to subscription models with in-band rerouting notices (§6.9).
+
+## Appendix A — Delegation walkthroughs
+
+**A1. Claude coordinator → DeepSeek worker (the cheap-bulk-work pattern):**
+
+1. You: `braid -p "rename every use of getUserData to fetchUserProfile across src/, then summarize"` (coordinator = opus, subscription).
+2. Opus greps, sees 40 files, decides judgment isn't needed → calls `Delegate(agent: "bulk-refactor", prompt: "<file list + exact replacement rules>")`.
+3. Broker resolves `bulk-refactor` → `flash` → OpenRouter engine; child session gets the agent prompt, `Read/Grep/Glob/Edit/Shell(git *)` tools, a $0.50 budget slice, depth 1.
+4. Flash executes ~40 Edit calls under the same permission rules, returns a per-file report.
+5. Opus verifies with a spot-check Grep, summarizes to you. Subscription paid for judgment; OpenRouter pennies paid for mechanics.
+
+**A2. Kimi coordinator → Claude reviewer (the second-opinion pattern):**
+
+1. You: `braid -m kimi` and iterate on a feature all afternoon at OpenRouter prices.
+2. Before committing: Kimi calls `Delegate(model: "sonnet", prompt: "Review this diff for correctness and security: <diff>")`.
+3. Broker starts an Anthropic-engine child (one subscription turn); Sonnet returns findings; Kimi applies fixes.
+
+**A3. Dynamic team composition (coordinator picks its own crew):**
+
+1. You: `braid -p "the checkout flow is broken after yesterday's merge — find it, fix it, add regression tests"` (coordinator = fable).
+2. Fable reads the model catalog in its context, triages the failure, and composes a team on the fly — no agent files involved:
+   - `Delegate(model: "kimi", label: "log-digger", system: "You analyze logs and git history to localize regressions…", tools: ["Read","Grep","Glob","Shell"], prompt: "Bisect yesterday's merge range against the failing checkout test…", background: true)` — big-context grunt work, metered pennies, runs in the background.
+   - Meanwhile Fable inspects the suspect module itself.
+3. Kimi's result lands (bad null-check in `discounts.ts`). Fable judges the fix is mechanical plus tests, so it fans out two cheap workers in parallel:
+   - `Delegate(model: "flash", label: "fixer", system: "You apply exactly the specified patch…", prompt: "<precise change spec>")`
+   - `Delegate(model: "flash", label: "test-writer", system: "You only add tests, never touch src/…", tools: ["Read","Grep","Write","Shell"], prompt: "Regression tests for <scenario>…")`
+4. Fable reviews both diffs itself (that's what the subscription is for), runs the suite, reports. Total metered spend: cents; subscription spend: the judgment calls only. Every choice — which models, what roles, what tool scopes — was the coordinator's, inside the pool/budget guardrails.
+
+**A4. Security domain, end to end (`braid --security`):**
+
+1. You: `braid --security -p "threat-model the new auth flow and harden what it finds"`. Coordinator = Kimi K3; no Anthropic model is involved at any depth.
+2. Kimi reads the auth module and produces the threat model itself — this is the design work it's here for, and the work Fable's classifiers would decline.
+3. It fans out `flash` children per finding: one traces the session-fixation path through the code, one drafts the hardening patch, one writes regression tests that assert the attack fails. Same broker, same permission rules, same budget slicing as any other delegation.
+4. Kimi reviews the patches against its own threat model and reports. Cost: Kimi's coordination tokens plus pennies of Flash.
+
+**A5. Mixed session — the common case:**
+
+1. You: `braid -p "add SSO to the admin panel"` (coordinator = Fable, general domain).
+2. Fable designs and implements via `flash` children as usual — but recognizes the security review is outside its domain, so it calls `Delegate(model: "kimi", prompt: "Threat-model this SSO implementation: <diff>")` rather than reviewing it itself.
+3. Kimi runs the security review (spawning its own `flash` children if the audit needs legwork), returns findings; Fable folds them into the implementation. One session, both coordinators, each on the work it can actually do.
