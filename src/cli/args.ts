@@ -29,6 +29,10 @@ export interface ParsedArgs {
   cards: boolean;
   /** skills show <name> */
   target?: string;
+  /** Extra allow rules for this run only (--allow, repeatable). File deny rules still win. */
+  allow: string[];
+  /** Allow every tool call without prompting (--dangerously-allow-all). */
+  allowAll: boolean;
   cwd: string;
   /** Extra positional args, unparsed. */
   rest: string[];
@@ -57,6 +61,11 @@ Options:
       --security                 Use the security-domain coordinator/worker
       --agent <name>             Run as a named agent
       --output-format <fmt>      text (default) | json
+      --allow <rule>             Grant a permission rule for this run only,
+                                 e.g. --allow "Bash(git *)" --allow Glob
+                                 (repeatable; deny rules in settings still win)
+      --dangerously-allow-all    Skip every permission check. Use only on code
+                                 you trust with a model you are supervising.
   -c, --continue                 Continue the most recent session
   -h, --help                     Show this help
   -v, --version                  Show version
@@ -76,6 +85,8 @@ export function parseArgs(argv: string[], cwd: string): ParsedArgs {
     groupBy: "model",
     refresh: false,
     cards: false,
+    allow: [],
+    allowAll: false,
     cwd,
     rest: [],
   };
@@ -107,6 +118,14 @@ export function parseArgs(argv: string[], cwd: string): ParsedArgs {
       case "-c":
       case "--continue":
         out.continueSession = true;
+        continue;
+      case "--allow": {
+        const rule = argv[++i];
+        if (rule) out.allow.push(rule);
+        continue;
+      }
+      case "--dangerously-allow-all":
+        out.allowAll = true;
         continue;
       case "--refresh":
         out.refresh = true;

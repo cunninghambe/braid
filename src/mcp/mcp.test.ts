@@ -1,0 +1,566 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SDK mock
+//
+// No real MCP server is ever spawned. We mock the SDK's Client and
+// StdioClientTransport at the exact subpaths client.ts imports them from, so
+// every test drives the real config.ts/client.ts/index.ts logic against a
+// synthetic transport/client layer.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const mock = vi.hoisted(() => {
+  return {
+    connect: vi.fn(async (_transport: unknown, _opts?: unknown) => {}),
+    listTools: vi.fn(async () => ({ tools: [] as unknown[] })),
+    callTool: vi.fn(async (_params: { name: string; arguments?: unknown }) => ({
+      content: [{ type: "text", text: "ok" }],
+    })),
+    close: vi.fn(async () => {}),
+    constructedClients: [] as MockClient[],
+    constructedTransports: [] as unknown[],
+  };
+});
+
+class MockClient {
+  onclose?: () => void;
+  onerror?: (err: Error) => void;
+  constructor(
+    public info: unknown,
+    public opts: unknown,
+  ) {
+    mock.constructedClients.push(this);
+  }
+  connect(transport: unknown, opts?: unknown) {
+    return mock.connect(transport, opts);
+  }
+  listTools() {
+    return mock.listTools();
+  }
+  callTool(params: { name: string; arguments?: unknown }) {
+    return mock.callTool(params);
+  }
+  close() {
+    return mock.close();
+  }
+}
+
+vi.mock("@modelcontextprotocol/sdk/client/index.js", () => ({ Client: MockClient }));
+
+vi.mock("@modelcontextprotocol/sdk/client/stdio.js", () => ({
+  StdioClientTransport: class MockStdioClientTransport {
+    constructor(public params: unknown) {
+      mock.constructedTransports.push(this);
+    }
+  },
+  getDefaultEnvironment: () => ({ PATH: "/mock/path" }),
+}));
+
+const { discoverMcpServers } = await import("./config.js");
+const { McpServerClient, flattenToolContent } = await import("./client.js");
+const { createMcpRegistry } = await import("./index.js");
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Fixtures
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Exact real ~/.claude.json mcpServers shape verified on the dev machine. */
+const REAL_CLAUDE_JSON_FIXTURE = {
+  mcpServers: {
+    hetzner: {
+      type: "stdio",
+      command: "ssh",
+      args: ["hetzner", "node", "/root/hetzner-mcp/index.mjs"],
+      env: {},
+    },
+    opencode: {
+      type: "stdio",
+      command: "node",
+      args: ["C:\\Users\\cunni\\Documents\\Claude\\Projects\\opencode-mcp\\index.js"],
+      env: { OPENCODE_BIN: "C:\\Users\\cunni\\AppData\\Roaming\\npm\\node_modules\\opencode-ai\\bin\\opencode.exe" },
+    },
+  },
+};
+
+function mockTool(name: string, overrides: Record<string, unknown> = {}) {
+  return {
+    name,
+    description: `${name} description`,
+    inputSchema: { type: "object", properties: {}, required: [] },
+    ...overrides,
+  };
+}
+
+let cwd: string;
+let homeDir: string;
+
+beforeEach(async () => {
+  cwd = await mkdtemp(join(tmpdir(), "braid-mcp-cwd-"));
+  homeDir = await mkdtemp(join(tmpdir(), "braid-mcp-home-"));
+  mock.connect.mockReset().mockResolvedValue(undefined);
+  mock.listTools.mockReset().mockResolvedValue({ tools: [] });
+  mock.callTool.mockReset().mockResolvedValue({ content: [{ type: "text", text: "ok" }] });
+  mock.close.mockReset().mockResolvedValue(undefined);
+  mock.constructedClients.length = 0;
+  mock.constructedTransports.length = 0;
+});
+
+afterEach(async () => {
+  await rm(cwd, { recursive: true, force: true });
+  await rm(homeDir, { recursive: true, force: true });
+});
+
+async function writeJson(filePath: string, value: unknown): Promise<void> {
+  await mkdir(join(filePath, ".."), { recursive: true });
+  await writeFile(filePath, JSON.stringify(value, null, 2), "utf8");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Config discovery
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("discoverMcpServers", () => {
+  it("returns no servers and no warnings when nothing is configured", async () => {
+    const result = await discoverMcpServers(cwd, homeDir);
+    expect(result.servers).toEqual([]);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it("parses the real ~/.claude.json shape (hetzner + opencode)", async () => {
+    await writeJson(join(homeDir, ".claude.json"), REAL_CLAUDE_JSON_FIXTURE);
+
+    const result = await discoverMcpServers(cwd, homeDir);
+    expect(result.warnings).toEqual([]);
+    expect(result.servers).toHaveLength(2);
+
+    const hetzner = result.servers.find((s) => s.name === "hetzner");
+    expect(hetzner).toEqual({
+      name: "hetzner",
+      transport: "stdio",
+      command: "ssh",
+      args: ["hetzner", "node", "/root/hetzner-mcp/index.mjs"],
+      env: {},
+      source: "global",
+    });
+
+    const opencode = result.servers.find((s) => s.name === "opencode");
+    expect(opencode?.transport).toBe("stdio");
+    expect(opencode?.command).toBe("node");
+    expect(opencode?.env).toEqual({
+      OPENCODE_BIN: "C:\\Users\\cunni\\AppData\\Roaming\\npm\\node_modules\\opencode-ai\\bin\\opencode.exe",
+    });
+    expect(opencode?.source).toBe("global");
+  });
+
+  it("applies precedence global -> project -> braid, later wins on name collision", async () => {
+    await writeJson(join(homeDir, ".claude.json"), {
+      mcpServers: {
+        shared: { type: "stdio", command: "global-cmd" },
+        globalOnly: { type: "stdio", command: "g" },
+      },
+    });
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        shared: { type: "stdio", command: "project-cmd" },
+        projectOnly: { type: "stdio", command: "p" },
+      },
+    });
+    await writeJson(join(homeDir, ".braid", "config.jsonc"), {
+      mcpServers: {
+        shared: { type: "stdio", command: "braid-cmd" },
+      },
+    });
+
+    const result = await discoverMcpServers(cwd, homeDir);
+    const byName = new Map(result.servers.map((s) => [s.name, s]));
+
+    expect(byName.get("shared")?.command).toBe("braid-cmd");
+    expect(byName.get("shared")?.source).toBe("braid");
+    expect(byName.get("globalOnly")?.source).toBe("global");
+    expect(byName.get("projectOnly")?.source).toBe("project");
+    expect(result.servers).toHaveLength(3);
+  });
+
+  it("defaults transport to stdio when command is present and http when url is present", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        localish: { command: "node", args: ["server.js"] },
+        remote: { url: "https://example.com/mcp" },
+      },
+    });
+
+    const result = await discoverMcpServers(cwd, homeDir);
+    const byName = new Map(result.servers.map((s) => [s.name, s]));
+    expect(byName.get("localish")?.transport).toBe("stdio");
+    expect(byName.get("remote")?.transport).toBe("http");
+  });
+
+  it("treats a missing file as normal (no warning)", async () => {
+    // Neither ~/.claude.json nor .mcp.json nor ~/.braid/config.jsonc exist in this temp fixture.
+    const result = await discoverMcpServers(cwd, homeDir);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it("warns and skips a malformed file without throwing", async () => {
+    await mkdir(homeDir, { recursive: true });
+    await writeFile(join(homeDir, ".claude.json"), "{ this is not json", "utf8");
+
+    const result = await discoverMcpServers(cwd, homeDir);
+    expect(result.servers).toEqual([]);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain(".claude.json");
+  });
+
+  it("skips one malformed server entry without dropping valid siblings", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        good: { type: "stdio", command: "node" },
+        bad: "not-an-object",
+        alsoBad: { type: "stdio" }, // stdio with no command
+      },
+    });
+
+    const result = await discoverMcpServers(cwd, homeDir);
+    expect(result.servers).toHaveLength(1);
+    expect(result.servers[0]?.name).toBe("good");
+    expect(result.warnings.length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// McpServerClient: lazy connection
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("McpServerClient lazy connection", () => {
+  it("does not connect at construction", () => {
+    new McpServerClient({ name: "s", transport: "stdio", command: "node", source: "project" });
+    expect(mock.connect).not.toHaveBeenCalled();
+  });
+
+  it("connects on first tool call, not before", async () => {
+    const client = new McpServerClient({ name: "s", transport: "stdio", command: "node", source: "project" });
+    expect(mock.connect).not.toHaveBeenCalled();
+
+    await client.callTool("someTool", {});
+    expect(mock.connect).toHaveBeenCalledTimes(1);
+
+    await client.callTool("someTool", {});
+    expect(mock.connect).toHaveBeenCalledTimes(1); // reused, not reconnected
+  });
+
+  it("connects on first listTools call", async () => {
+    mock.listTools.mockResolvedValue({ tools: [mockTool("a")] });
+    const client = new McpServerClient({ name: "s", transport: "stdio", command: "node", source: "project" });
+    expect(mock.connect).not.toHaveBeenCalled();
+
+    const result = await client.listTools();
+    expect(mock.connect).toHaveBeenCalledTimes(1);
+    expect(result.ok).toBe(true);
+  });
+
+  it("merges configured env on top of the SDK default environment rather than replacing it", async () => {
+    const client = new McpServerClient({
+      name: "hetzner",
+      transport: "stdio",
+      command: "ssh",
+      env: {},
+      source: "global",
+    });
+    await client.callTool("x", {});
+    expect(mock.constructedTransports).toHaveLength(1);
+    const params = (mock.constructedTransports[0] as { params: { env: Record<string, string> } }).params;
+    expect(params.env).toEqual({ PATH: "/mock/path" });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// McpServerClient: failure handling
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("McpServerClient failure handling", () => {
+  it("degrades to a failure result (not a thrown exception) when connect rejects", async () => {
+    mock.connect.mockRejectedValueOnce(new Error("spawn ENOENT"));
+    const client = new McpServerClient({ name: "flaky", transport: "stdio", command: "nope", source: "project" });
+
+    const result = await client.listTools();
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toContain("flaky");
+    }
+  });
+
+  it("reports the same failure on a subsequent call without retrying (connect called once)", async () => {
+    mock.connect.mockRejectedValueOnce(new Error("boom"));
+    const client = new McpServerClient({ name: "flaky", transport: "stdio", command: "nope", source: "project" });
+
+    await client.listTools();
+    const secondResult = await client.callTool("x", {});
+    expect(secondResult.isError).toBe(true);
+    expect(mock.connect).toHaveBeenCalledTimes(1);
+  });
+
+  it("callTool returns an error ToolResult, never throws, when the server is unreachable", async () => {
+    mock.connect.mockRejectedValueOnce(new Error("ECONNREFUSED"));
+    const client = new McpServerClient({ name: "flaky", transport: "stdio", command: "nope", source: "project" });
+    await expect(client.callTool("x", {})).resolves.toMatchObject({ isError: true });
+  });
+
+  it("marks the server failed if it dies mid-session (onclose after ready)", async () => {
+    const client = new McpServerClient({ name: "s", transport: "stdio", command: "node", source: "project" });
+    await client.callTool("x", {}); // connects successfully
+    expect(client.status).toBe("ready");
+
+    const liveClient = mock.constructedClients[0]!;
+    liveClient.onclose?.();
+    expect(client.status).toBe("failed");
+
+    const afterDeath = await client.callTool("x", {});
+    expect(afterDeath.isError).toBe(true);
+  });
+
+  it("an unsupported transport (http/sse) degrades gracefully without connecting", async () => {
+    const client = new McpServerClient({ name: "remote", transport: "http", url: "https://example.com", source: "project" });
+    const result = await client.listTools();
+    expect(result.ok).toBe(false);
+    expect(mock.connect).not.toHaveBeenCalled();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Content-block flattening
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("flattenToolContent", () => {
+  it("joins multiple text blocks with newlines", () => {
+    const output = flattenToolContent([
+      { type: "text", text: "first" },
+      { type: "text", text: "second" },
+    ] as never);
+    expect(output).toBe("first\nsecond");
+  });
+
+  it("represents an image block as a short placeholder line", () => {
+    const output = flattenToolContent([
+      { type: "text", text: "before" },
+      { type: "image", data: "aGVsbG8=", mimeType: "image/png" },
+    ] as never);
+    expect(output).toContain("before");
+    expect(output).toContain("[image: image/png");
+    expect(output).not.toContain("aGVsbG8=");
+  });
+
+  it("flattens a text resource to its text and a blob resource to a placeholder", () => {
+    const output = flattenToolContent([
+      { type: "resource", resource: { uri: "file:///a.txt", text: "resource text" } },
+      { type: "resource", resource: { uri: "file:///b.bin", blob: "aGVsbG8=", mimeType: "application/octet-stream" } },
+    ] as never);
+    expect(output).toContain("resource text");
+    expect(output).toContain("[resource: file:///b.bin");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// mcp__server__tool naming + registry wiring (via createMcpRegistry)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("createMcpRegistry", () => {
+  it("names handlers mcp__<server>__<tool> and wires input/description through verbatim", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { hetzner: { type: "stdio", command: "ssh", args: ["hetzner"] } },
+    });
+    mock.listTools.mockResolvedValue({
+      tools: [
+        mockTool("run_command", {
+          description: "Run a shell command",
+          inputSchema: { type: "object", properties: { cmd: { type: "string" } }, required: ["cmd"] },
+        }),
+      ],
+    });
+
+    const registry = await createMcpRegistry({ cwd, homeDir });
+    const handlers = await registry.toolHandlers();
+
+    expect(handlers).toHaveLength(1);
+    expect(handlers[0]?.definition.name).toBe("mcp__hetzner__run_command");
+    expect(handlers[0]?.definition.description).toBe("Run a shell command");
+    expect(handlers[0]?.definition.inputSchema).toEqual({
+      type: "object",
+      properties: { cmd: { type: "string" } },
+      required: ["cmd"],
+    });
+  });
+
+  it("routes a handler's run() to the right server and flattens its result", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { opencode: { type: "stdio", command: "node" } },
+    });
+    mock.listTools.mockResolvedValue({ tools: [mockTool("opencode_run")] });
+    mock.callTool.mockResolvedValue({ content: [{ type: "text", text: "did the thing" }] });
+
+    const registry = await createMcpRegistry({ cwd, homeDir });
+    const handlers = await registry.toolHandlers();
+    const handler = handlers.find((h) => h.definition.name === "mcp__opencode__opencode_run")!;
+
+    const ctx = { cwd, permissions: { check: () => ({ verdict: "allow" as const }), intersect: () => ({}) as never }, sessionRef: { sessionId: "s", projectHash: "p" } };
+    const result = await handler.run({ prompt: "hi" }, ctx);
+
+    expect(result).toEqual({ output: "did the thing", isError: false });
+    expect(mock.callTool).toHaveBeenCalledWith({ name: "opencode_run", arguments: { prompt: "hi" } });
+  });
+
+  it("degrades a server that fails to connect to a single warning, without throwing", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { flaky: { type: "stdio", command: "nope" } },
+    });
+    mock.connect.mockRejectedValueOnce(new Error("spawn ENOENT"));
+
+    const registry = await createMcpRegistry({ cwd, homeDir });
+    const handlers = await registry.toolHandlers();
+
+    expect(handlers).toEqual([]);
+    expect(registry.warnings.some((w) => w.includes("flaky"))).toBe(true);
+  });
+
+  it("returns tools from healthy servers even when a sibling server fails", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        flaky: { type: "stdio", command: "nope" },
+        healthy: { type: "stdio", command: "node" },
+      },
+    });
+    mock.connect.mockImplementation(async (transport: unknown) => {
+      const params = (transport as { params: { command: string } }).params;
+      if (params.command === "nope") throw new Error("spawn ENOENT");
+    });
+    mock.listTools.mockResolvedValue({ tools: [mockTool("ok_tool")] });
+
+    const registry = await createMcpRegistry({ cwd, homeDir });
+    const handlers = await registry.toolHandlers();
+
+    expect(handlers.map((h) => h.definition.name)).toEqual(["mcp__healthy__ok_tool"]);
+    expect(registry.warnings.some((w) => w.includes("flaky"))).toBe(true);
+  });
+
+  it("defers schema injection behind McpToolSearch once the tool count exceeds the threshold", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { big: { type: "stdio", command: "node" } },
+    });
+    const manyTools = Array.from({ length: 5 }, (_, i) => mockTool(`tool_${i}`));
+    mock.listTools.mockResolvedValue({ tools: manyTools });
+
+    const registry = await createMcpRegistry({ cwd, homeDir, deferLoadingAbove: 3 });
+    const handlers = await registry.toolHandlers();
+
+    expect(handlers).toHaveLength(6); // McpToolSearch + 5 deferred tool handlers
+    const search = handlers.find((h) => h.definition.name === "McpToolSearch")!;
+    expect(search).toBeDefined();
+    expect((search as { deferred?: boolean }).deferred).toBeUndefined();
+
+    const deferredOnes = handlers.filter((h) => h.definition.name !== "McpToolSearch");
+    for (const h of deferredOnes) {
+      expect((h as { deferred?: boolean }).deferred).toBe(true);
+    }
+
+    const sessionRef = { sessionId: "s", projectHash: "p" };
+    const ctx = { cwd, permissions: { check: () => ({ verdict: "allow" as const }), intersect: () => ({}) as never }, sessionRef };
+    const searchResult = await search.run({ query: "tool_2" }, ctx);
+    expect(searchResult.isError).toBe(false);
+    expect(searchResult.output).toContain("mcp__big__tool_2");
+  });
+
+  it("does not defer when the tool count is at or below the threshold", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { small: { type: "stdio", command: "node" } },
+    });
+    mock.listTools.mockResolvedValue({ tools: [mockTool("only_tool")] });
+
+    const registry = await createMcpRegistry({ cwd, homeDir, deferLoadingAbove: 40 });
+    const handlers = await registry.toolHandlers();
+
+    expect(handlers).toHaveLength(1);
+    expect(handlers.some((h) => h.definition.name === "McpToolSearch")).toBe(false);
+  });
+
+  it("memoizes toolHandlers() across calls (does not reconnect)", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { s: { type: "stdio", command: "node" } },
+    });
+    mock.listTools.mockResolvedValue({ tools: [mockTool("t")] });
+
+    const registry = await createMcpRegistry({ cwd, homeDir });
+    await registry.toolHandlers();
+    await registry.toolHandlers();
+
+    expect(mock.connect).toHaveBeenCalledTimes(1);
+    expect(mock.listTools).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not connect at all during createMcpRegistry construction", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { s: { type: "stdio", command: "node" } },
+    });
+    await createMcpRegistry({ cwd, homeDir });
+    expect(mock.connect).not.toHaveBeenCalled();
+  });
+
+  it("dispose() closes every live connection", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { s: { type: "stdio", command: "node" } },
+    });
+    mock.listTools.mockResolvedValue({ tools: [mockTool("t")] });
+
+    const registry = await createMcpRegistry({ cwd, homeDir });
+    await registry.toolHandlers(); // forces a connection
+    await registry.dispose();
+
+    expect(mock.close).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Auth-gated servers
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("auth-gated servers", () => {
+  it("reports a server listed in mcp-needs-auth-cache.json as unavailable and never connects to it", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { youtrack: { type: "stdio", command: "node" } },
+    });
+    await writeJson(join(homeDir, ".claude", "mcp-needs-auth-cache.json"), {
+      "claude.ai youtrack": { timestamp: 1785865493622, id: "mcpsrv_01CZTE99QY9o5BH4iG8rg7YD" },
+    });
+
+    const registry = await createMcpRegistry({ cwd, homeDir });
+    expect(registry.warnings.some((w) => w.includes("youtrack") && w.toLowerCase().includes("author"))).toBe(true);
+
+    const handlers = await registry.toolHandlers();
+    expect(handlers).toEqual([]);
+    expect(mock.connect).not.toHaveBeenCalled();
+  });
+
+  it("leaves other configured servers unaffected", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        youtrack: { type: "stdio", command: "node" },
+        healthy: { type: "stdio", command: "node" },
+      },
+    });
+    await writeJson(join(homeDir, ".claude", "mcp-needs-auth-cache.json"), {
+      "claude.ai youtrack": { timestamp: 1, id: "x" },
+    });
+    mock.listTools.mockResolvedValue({ tools: [mockTool("t")] });
+
+    const registry = await createMcpRegistry({ cwd, homeDir });
+    const handlers = await registry.toolHandlers();
+    expect(handlers.map((h) => h.definition.name)).toEqual(["mcp__healthy__t"]);
+  });
+
+  it("a missing auth cache file is normal, not a warning", async () => {
+    await writeJson(join(cwd, ".mcp.json"), { mcpServers: { s: { type: "stdio", command: "node" } } });
+    const registry = await createMcpRegistry({ cwd, homeDir });
+    expect(registry.warnings).toEqual([]);
+  });
+});

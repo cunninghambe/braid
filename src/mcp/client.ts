@@ -1,0 +1,292 @@
+/**
+ * MCP client: one connection per server, connected lazily.
+ *
+ * SDK import paths verified against the installed `@modelcontextprotocol/sdk`
+ * (package.json reports 1.30.0, satisfying the pinned "^1.12.0" dependency)
+ * by reading its `exports` map and the referenced `.d.ts` files directly:
+ *   - node_modules/@modelcontextprotocol/sdk/package.json (exports map)
+ *   - .../dist/esm/client/index.d.ts   (Client, ClientOptions)
+ *   - .../dist/esm/client/stdio.d.ts   (StdioClientTransport, StdioServerParameters,
+ *                                       getDefaultEnvironment)
+ *   - .../dist/esm/types.d.ts          (Tool, ContentBlock, CallToolRequest params shape)
+ *   - .../dist/esm/shared/transport.d.ts (Transport)
+ *   - .../dist/esm/shared/protocol.d.ts  (RequestOptions.timeout, Protocol#onclose/#onerror)
+ *
+ * Lazy connection: constructing an McpServerClient does nothing observable —
+ * no process spawn, no socket. The first call to listTools() or callTool()
+ * triggers doConnect(), and every call after that reuses the same in-flight
+ * or completed connection. This is deliberate: one real server on this
+ * machine ("hetzner") is an ssh tunnel to a box that may be asleep, and
+ * `braid --version` must return instantly regardless of its state.
+ *
+ * A server that fails to connect (spawn error, timeout, handshake failure)
+ * is marked "failed" once; every subsequent listTools()/callTool() for that
+ * server returns a structured failure instead of retrying or throwing, so a
+ * flaky server degrades to "its tools are unavailable" rather than crashing
+ * or repeatedly hanging the harness.
+ */
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import {
+  StdioClientTransport,
+  getDefaultEnvironment,
+  type StdioServerParameters,
+} from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import type { ContentBlock, Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { McpServerConfig, ToolResult } from "../types.js";
+
+export type McpConnectionState = "idle" | "connecting" | "ready" | "failed";
+
+export interface McpClientOptions {
+  /** Connection timeout in ms (covers process spawn through the initialize handshake). Default 15000. */
+  connectTimeoutMs?: number;
+}
+
+export type McpConnectResult = { ok: true } | { ok: false; reason: string };
+export type McpListToolsResult = { ok: true; tools: Tool[] } | { ok: false; reason: string };
+
+const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+
+/** One lazily-connected client for a single configured MCP server. */
+export class McpServerClient {
+  readonly config: McpServerConfig;
+  private readonly connectTimeoutMs: number;
+  private state: McpConnectionState = "idle";
+  private client: Client | undefined;
+  private connectPromise: Promise<void> | undefined;
+  private failureReason: string | undefined;
+  private toolsCache: Tool[] | undefined;
+
+  constructor(config: McpServerConfig, options: McpClientOptions = {}) {
+    this.config = config;
+    this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+  }
+
+  get name(): string {
+    return this.config.name;
+  }
+
+  get status(): McpConnectionState {
+    return this.state;
+  }
+
+  /** Connects on first call; safe to call repeatedly, dedupes concurrent callers. */
+  async ensureConnected(): Promise<McpConnectResult> {
+    if (this.state === "ready") return { ok: true };
+    if (this.state === "failed") {
+      return { ok: false, reason: this.failureReason ?? `mcp server "${this.config.name}" is unavailable` };
+    }
+    if (!this.connectPromise) {
+      this.connectPromise = this.doConnect();
+    }
+    try {
+      await this.connectPromise;
+      return { ok: true };
+    } catch {
+      return { ok: false, reason: this.failureReason ?? `mcp server "${this.config.name}" failed to connect` };
+    }
+  }
+
+  async listTools(): Promise<McpListToolsResult> {
+    const connected = await this.ensureConnected();
+    if (!connected.ok) return connected;
+    if (this.toolsCache) return { ok: true, tools: this.toolsCache };
+    try {
+      const result = await this.client!.listTools();
+      this.toolsCache = result.tools;
+      return { ok: true, tools: result.tools };
+    } catch (err) {
+      this.state = "failed";
+      this.failureReason = `mcp server "${this.config.name}" failed to list tools: ${errorMessage(err)}`;
+      return { ok: false, reason: this.failureReason };
+    }
+  }
+
+  /** Calls a tool by its raw (unprefixed) name as known to this server. Never throws. */
+  async callTool(toolName: string, args: unknown): Promise<ToolResult> {
+    const connected = await this.ensureConnected();
+    if (!connected.ok) {
+      return { output: connected.reason, isError: true };
+    }
+    try {
+      const raw = await this.client!.callTool({ name: toolName, arguments: toToolArguments(args) });
+      return toToolResult(raw);
+    } catch (err) {
+      return {
+        output: `mcp tool "${this.config.name}__${toolName}" call failed: ${errorMessage(err)}`,
+        isError: true,
+      };
+    }
+  }
+
+  /** Closes the live connection, if any. Safe to call even if never connected. */
+  async dispose(): Promise<void> {
+    const client = this.client;
+    if (client && (this.state === "ready" || this.state === "connecting")) {
+      try {
+        await client.close();
+      } catch {
+        // Best-effort; the process is going away either way.
+      }
+    }
+    this.state = "failed";
+    this.failureReason = `mcp server "${this.config.name}" was disposed`;
+  }
+
+  private async doConnect(): Promise<void> {
+    this.state = "connecting";
+
+    const built = this.buildTransport();
+    if (!built.ok) {
+      this.state = "failed";
+      this.failureReason = built.reason;
+      throw new Error(built.reason);
+    }
+
+    const client = new Client({ name: "braid", version: "0.1.0" }, { capabilities: {} });
+    client.onerror = (err: Error) => {
+      this.failureReason = `mcp server "${this.config.name}" error: ${errorMessage(err)}`;
+    };
+    client.onclose = () => {
+      // A close after we were ready means the server died mid-session; mark it
+      // failed so subsequent calls report an error instead of hanging or
+      // silently reconnecting into a bad state.
+      if (this.state === "ready") {
+        this.state = "failed";
+        this.failureReason = `mcp server "${this.config.name}" connection closed unexpectedly`;
+      }
+    };
+
+    try {
+      await withTimeout(
+        client.connect(built.transport, { timeout: this.connectTimeoutMs }),
+        this.connectTimeoutMs,
+        `mcp server "${this.config.name}" did not respond within ${this.connectTimeoutMs}ms`,
+      );
+    } catch (err) {
+      this.state = "failed";
+      this.failureReason = `mcp server "${this.config.name}" failed to connect: ${errorMessage(err)}`;
+      throw err;
+    }
+
+    this.client = client;
+    this.state = "ready";
+  }
+
+  private buildTransport(): { ok: true; transport: Transport } | { ok: false; reason: string } {
+    if (this.config.transport === "stdio") {
+      if (!this.config.command) {
+        return { ok: false, reason: `mcp server "${this.config.name}" is missing "command" for stdio transport` };
+      }
+      // The configured `env` is treated as additions on top of the SDK's safe
+      // default-inherited environment (PATH, HOME/USERPROFILE, etc.), not a
+      // replacement for it. The real fixture on this machine sets `env: {}`
+      // for a server whose command is `ssh` — passing that literally to the
+      // transport (which uses exactly what's given, no merge, when `env` is
+      // present at all) would spawn `ssh` with no PATH and fail outright.
+      const params: StdioServerParameters = {
+        command: this.config.command,
+        args: this.config.args,
+        env: { ...getDefaultEnvironment(), ...(this.config.env ?? {}) },
+      };
+      return { ok: true, transport: new StdioClientTransport(params) };
+    }
+    // HTTP/SSE remote transports are spec'd for the same interface (SPEC §6.13)
+    // but explicitly deferred past M2 (SPEC §9, M5) — both real servers on
+    // this machine are stdio. Fail gracefully rather than guess at an
+    // unverified transport construction.
+    return {
+      ok: false,
+      reason:
+        `mcp server "${this.config.name}" uses transport "${this.config.transport}", ` +
+        `which braid does not yet support (stdio only)`,
+    };
+  }
+}
+
+/** Flattens MCP content blocks into model-facing text. Exported for direct unit testing. */
+export function flattenToolContent(blocks: readonly ContentBlock[]): string {
+  const parts: string[] = [];
+  for (const block of blocks) {
+    switch (block.type) {
+      case "text":
+        parts.push(block.text);
+        break;
+      case "image":
+        parts.push(`[image: ${block.mimeType}, ~${approxBytes(block.data)} bytes]`);
+        break;
+      case "audio":
+        parts.push(`[audio: ${block.mimeType}, ~${approxBytes(block.data)} bytes]`);
+        break;
+      case "resource": {
+        const resource = block.resource;
+        if ("text" in resource) {
+          parts.push(resource.text);
+        } else {
+          const mime = resource.mimeType ? `, ${resource.mimeType}` : "";
+          parts.push(`[resource: ${resource.uri}${mime}, ~${approxBytes(resource.blob)} bytes]`);
+        }
+        break;
+      }
+      case "resource_link":
+        parts.push(`[resource link: ${block.uri}${block.name ? ` (${block.name})` : ""}]`);
+        break;
+      default:
+        parts.push(JSON.stringify(block));
+    }
+  }
+  return parts.join("\n");
+}
+
+function approxBytes(base64: string): number {
+  return Math.round((base64.length * 3) / 4);
+}
+
+function toToolArguments(input: unknown): Record<string, unknown> | undefined {
+  if (input === undefined || input === null) return undefined;
+  if (typeof input === "object" && !Array.isArray(input)) {
+    return input as Record<string, unknown>;
+  }
+  // Defensive fallback for a malformed/non-object call; forward something
+  // rather than throwing, since ToolHandler.run must not throw for callers.
+  return { value: input };
+}
+
+/** Accepts the SDK's callTool() result (modern `content[]` shape or the legacy `toolResult` shape). */
+function toToolResult(raw: unknown): ToolResult {
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    if (Array.isArray(obj.content)) {
+      const output = flattenToolContent(obj.content as ContentBlock[]);
+      return {
+        output: output.length > 0 ? output : "(tool returned empty content)",
+        isError: obj.isError === true,
+      };
+    }
+    if ("toolResult" in obj) {
+      const toolResult = obj.toolResult;
+      return {
+        output: typeof toolResult === "string" ? toolResult : JSON.stringify(toolResult),
+        isError: false,
+      };
+    }
+  }
+  return { output: "(tool returned no content)", isError: false };
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer!);
+  }
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}

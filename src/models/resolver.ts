@@ -191,10 +191,12 @@ export function resolveTrack(
   for (const id of catalogIds) {
     if (!id.startsWith(prefix)) continue;
     const suffix = id.slice(prefix.length);
-    // Snapshot suffixes are a single trailing segment (e.g. "0731"); reject
-    // anything that looks like it belongs to a deeper/unrelated slug or is
-    // itself another rolling alias.
-    if (suffix.length === 0 || suffix.includes("/") || suffix.startsWith("~")) continue;
+    // Snapshot suffixes are a single trailing date/number segment (e.g. "0731"),
+    // never containing another "-" — that would mean the id is actually a
+    // different model sharing a text prefix (e.g. "...-flash-pro-0731" is the
+    // "flash-pro" model, not a snapshot of "flash"). Also reject anything
+    // that looks like a deeper/unrelated slug or another rolling alias.
+    if (suffix.length === 0 || suffix.includes("/") || suffix.includes("-") || suffix.startsWith("~")) continue;
     if (bestSuffix === undefined || compareSnapshotSuffix(suffix, bestSuffix) > 0) {
       bestSuffix = suffix;
       bestId = id;
