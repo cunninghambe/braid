@@ -1,0 +1,15 @@
+{
+  // Typecheck-only config covering the trees the build config deliberately
+  // omits: unit tests (excluded there so they are not emitted to dist) and
+  // test/, which sits outside `rootDir`.
+  //
+  // Without this, `test/` was typechecked by nothing — vitest transpiles
+  // without checking types, so a broken test file could sit green indefinitely.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "."
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts"],
+  "exclude": ["node_modules", "dist"]
+}

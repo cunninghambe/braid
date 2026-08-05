@@ -825,10 +825,15 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
       );
     } else {
       if (!finalText.endsWith("\n")) process.stdout.write("\n");
-      const cost = sawCost ? ` · $${(totals.costUsd ?? 0).toFixed(4)}` : " · subscription";
+      // On a subscription turn the per-turn cost and the budget line say the
+      // same thing ("subscription"); printing both reads as a bug. Metered
+      // turns keep both because they carry different information: what this
+      // turn cost, and how much of the cap is left.
+      const cost = sawCost ? ` · $${(totals.costUsd ?? 0).toFixed(4)}` : "";
+      const budgetPart = budgetLine ? ` · ${budgetLine}` : "";
       process.stderr.write(
         `\n[${model.alias} · ${totals.tokensIn} in / ${totals.tokensOut} out` +
-          `${totals.tokensCached ? ` · ${totals.tokensCached} cached` : ""}${cost} · ${budgetLine} · ${stop}]\n`,
+          `${totals.tokensCached ? ` · ${totals.tokensCached} cached` : ""}${cost}${budgetPart} · ${stop}]\n`,
       );
     }
 

@@ -204,6 +204,14 @@ function writeSse(res: ServerResponse, reply: FakeReply, index: number): void {
     return;
   }
 
+  // The union also has an `http_error` variant, which is handled earlier;
+  // narrow explicitly so this stays true if a variant is ever added.
+  if (reply.kind !== "tool_calls") {
+    res.write("data: [DONE]\n\n");
+    res.end();
+    return;
+  }
+
   const usage = { ...DEFAULT_USAGE, ...reply.usage };
   if (reply.text) {
     res.write(frame({ id, choices: [{ index: 0, delta: { role: "assistant", content: reply.text } }] }));

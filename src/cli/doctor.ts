@@ -161,13 +161,44 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
   });
 
   const settings = join(home, ".claude", "settings.json");
+  const localSettings = join(home, ".claude", "settings.local.json");
+  let ruleCount = 0;
+  let defaultMode: string | undefined;
+  for (const p of [settings, localSettings]) {
+    if (!(await exists(p))) continue;
+    try {
+      const parsed = JSON.parse(await readFile(p, "utf8")) as {
+        permissions?: { allow?: string[]; deny?: string[]; ask?: string[]; defaultMode?: string };
+      };
+      const perms = parsed.permissions ?? {};
+      ruleCount += (perms.allow?.length ?? 0) + (perms.deny?.length ?? 0) + (perms.ask?.length ?? 0);
+      if (perms.defaultMode) defaultMode = perms.defaultMode;
+    } catch {
+      /* reported below as a parse warning by the evaluator itself */
+    }
+  }
   checks.push({
     name: "permissions",
-    status: (await exists(settings)) ? "ok" : "warn",
-    detail: (await exists(settings))
-      ? `${settings} (shared with Claude Code)`
-      : "no ~/.claude/settings.json — every tool call defaults to 'ask'",
+    status: (await exists(settings)) || (await exists(localSettings)) ? "ok" : "warn",
+    detail:
+      (await exists(settings)) || (await exists(localSettings))
+        ? `${ruleCount} rule(s) from ~/.claude/settings*.json (shared with Claude Code)`
+        : "no ~/.claude/settings.json — every tool call defaults to 'ask'",
   });
+
+  // Honesty over convenience: braid enforces allow/deny/ask only. Rather than
+  // guess what a mode like "auto" should mean and risk silently widening
+  // permissions, say plainly that it is not honored and what applies instead.
+  if (defaultMode && defaultMode !== "default") {
+    checks.push({
+      name: "permissions mode",
+      status: "warn",
+      detail:
+        `settings set permissions.defaultMode="${defaultMode}", which braid does not honor. ` +
+        `Unmatched tool calls fall back to 'ask' (denied in headless runs). ` +
+        `Use --allow <rule> or --dangerously-allow-all for this run.`,
+    });
+  }
 
   // MCP servers come from Claude Code's own config.
   const claudeJson = join(home, ".claude.json");

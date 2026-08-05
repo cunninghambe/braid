@@ -630,7 +630,12 @@ describe("event mapping", () => {
     const events = await collect(await startSession());
     expect(types(events)).toEqual(["notice", "text_delta", "usage", "done"]);
     const notice = events[0];
-    expect(notice.type === "notice" && notice.level).toBe("warn");
+    expect(notice?.type).toBe("notice");
+    // Narrow before reading `level`: on the AgentEvent union only the notice
+    // variant has it, and `expect(a && a.level)` would silently pass on a
+    // falsy left-hand side rather than failing.
+    if (notice?.type !== "notice") throw new Error("expected a notice event");
+    expect(notice.level).toBe("warn");
   });
 });
 
