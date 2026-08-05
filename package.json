@@ -15,6 +15,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev": "tsx src/cli/index.ts",
     "test": "vitest run",
+    "test:e2e": "vitest run test/e2e",
     "test:watch": "vitest"
   },
   "dependencies": {

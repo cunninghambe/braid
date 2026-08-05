@@ -19,16 +19,24 @@
 import { createInterface } from "node:readline/promises";
 
 import type {
-  CostBudget,
   PermissionEvaluator,
   ResolvedModel,
+  SessionRef,
   SkillMeta,
   StopReason,
   TurnUsage,
 } from "../types.js";
 import type { Harness } from "./wire.js";
-import { appendEvent, appendTurnEnd, appendTurnStart, writeSessionHeader } from "../session/store.js";
+import {
+  appendEvent,
+  appendTurnEnd,
+  appendTurnStart,
+  listSessions,
+  writeSessionHeader,
+  type SessionListEntry,
+} from "../session/store.js";
 import { appendUsage, formatUsageTable, summarize } from "../usage/ledger.js";
+import type { SessionBudget } from "../usage/budget.js";
 
 export interface ReplOptions {
   harness: Harness;
@@ -43,9 +51,13 @@ export interface ReplOptions {
   home: string;
   /** Skills discovered for this session, for the `/skills` command. */
   skills: SkillMeta[];
-  budget?: CostBudget;
+  budget?: SessionBudget;
   /** Named-agent label, if running as one (mirrors `args.agent` in headless mode). */
   label?: string;
+  /** Set when this REPL is resuming a prior session rather than starting fresh:
+   *  suppresses the header write (already on disk) and is forwarded to the
+   *  engine so it can rehydrate (Anthropic) or at least share the transcript id. */
+  resumeFrom?: SessionRef;
 }
 
 const HELP_TEXT = `Slash commands:
@@ -54,6 +66,7 @@ const HELP_TEXT = `Slash commands:
   /usage           Per-model usage table for this session
   /skills          List discovered skills
   /model           Show the current coordinator model
+  /resume          List recent sessions for this project
 
 Ctrl-C during a reply interrupts that turn and returns to the prompt.
 Ctrl-C at an empty prompt, or Ctrl-D, exits.
@@ -105,10 +118,77 @@ function describeStopReason(reason: StopReason): string | undefined {
   }
 }
 
-function formatStatusLine(model: ResolvedModel, totals: TurnUsage, sawCost: boolean): string {
+function formatStatusLine(
+  model: ResolvedModel,
+  totals: TurnUsage,
+  sawCost: boolean,
+  budget: SessionBudget | undefined,
+): string {
   const cached = totals.tokensCached > 0 ? ` · ${totals.tokensCached} cached` : "";
   const cost = sawCost ? `$${(totals.costUsd ?? 0).toFixed(4)}` : "subscription";
-  return `[${model.alias} · ${totals.tokensIn} in / ${totals.tokensOut} out${cached} · ${cost}]`;
+  const budgetLine = formatBudgetLine(budgetSnapshotFromBudget(budget));
+  return `[${model.alias} · ${totals.tokensIn} in / ${totals.tokensOut} out${cached} · ${cost} · ${budgetLine}]`;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Budget status line — pure formatting, shared with the headless footer in run.ts
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface BudgetSnapshot {
+  sessionSpentUsd: number;
+  sessionLimitUsd: number;
+  todaySpentUsd: number;
+  todayLimitUsd: number;
+}
+
+/** `budget.limitUsd`/`budget.dayLimitUsd` are `Infinity` for a subscription
+ *  budget (which never exists in practice — subscription sessions carry no
+ *  `SessionBudget` at all — but formatting stays defensive regardless). */
+function formatCap(limitUsd: number): string {
+  return Number.isFinite(limitUsd) ? `$${limitUsd.toFixed(2)}` : "∞";
+}
+
+/**
+ * Renders the metered-spend status line, e.g.
+ * `$0.43/$5.00 session · $2.10/$20.00 today`. `undefined` (no budget — a
+ * subscription/Anthropic turn) renders as `subscription`, never a dollar
+ * figure, per SPEC's metered/subscription split.
+ */
+export function formatBudgetLine(snapshot: BudgetSnapshot | undefined): string {
+  if (!snapshot) return "subscription";
+  return (
+    `$${snapshot.sessionSpentUsd.toFixed(2)}/${formatCap(snapshot.sessionLimitUsd)} session · ` +
+    `$${snapshot.todaySpentUsd.toFixed(2)}/${formatCap(snapshot.todayLimitUsd)} today`
+  );
+}
+
+/**
+ * Snapshot a live `SessionBudget` for display. Reads the budget's own running
+ * totals (`spentUsd`/`spentTodayUsd`) rather than re-querying the usage
+ * ledger, so calling this every turn costs nothing beyond a few field reads.
+ */
+export function budgetSnapshotFromBudget(budget: SessionBudget | undefined): BudgetSnapshot | undefined {
+  if (!budget) return undefined;
+  return {
+    sessionSpentUsd: budget.spentUsd(),
+    sessionLimitUsd: budget.limitUsd,
+    todaySpentUsd: budget.spentTodayUsd(),
+    todayLimitUsd: budget.dayLimitUsd,
+  };
+}
+
+function formatResumeList(entries: SessionListEntry[], currentSessionId: string): string {
+  if (entries.length === 0) return "No sessions recorded for this project yet.\n";
+  const lines = [`${entries.length} session(s) for this project (most recent first):`, ""];
+  for (const e of entries.slice(0, 20)) {
+    const marker = e.sessionId === currentSessionId ? "* " : "  ";
+    const when = e.startedAt ? new Date(e.startedAt).toLocaleString() : "unknown time";
+    const model = (e.model ?? "?").padEnd(28);
+    lines.push(`${marker}${e.sessionId}  ${model} ${when}${e.label ? ` · ${e.label}` : ""}`);
+  }
+  lines.push("");
+  lines.push("Resume one with: braid resume <id>  (* = this REPL's own session)");
+  return lines.join("\n") + "\n";
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -149,6 +229,12 @@ async function handleSlashCommand(line: string, options: ReplOptions): Promise<S
       process.stdout.write(formatModelLine(options.model) + "\n");
       return "continue";
 
+    case "/resume": {
+      const entries = await listSessions(options.projectHash, options.home);
+      process.stdout.write(formatResumeList(entries, options.sessionId));
+      return "continue";
+    }
+
     default:
       process.stderr.write(`braid: unknown command "${cmd}". Type /help for a list of commands.\n`);
       return "continue";
@@ -160,17 +246,22 @@ async function handleSlashCommand(line: string, options: ReplOptions): Promise<S
 // ─────────────────────────────────────────────────────────────────────────────
 
 export async function startRepl(options: ReplOptions): Promise<number> {
-  const { harness, model, permissions, cwd, sessionId, projectHash, home, budget, label } = options;
+  const { harness, model, permissions, cwd, sessionId, projectHash, home, budget, label, resumeFrom } = options;
 
-  await writeSessionHeader({
-    sessionId,
-    projectHash,
-    model: model.id,
-    cwd,
-    startedAt: new Date().toISOString(),
-    label,
-    homeDir: home,
-  });
+  // On resume the header already exists (it was the first line ever written
+  // to this transcript) — writing it again would duplicate it and violate
+  // "must be the first record in a transcript".
+  if (!resumeFrom) {
+    await writeSessionHeader({
+      sessionId,
+      projectHash,
+      model: model.id,
+      cwd,
+      startedAt: new Date().toISOString(),
+      label,
+      homeDir: home,
+    });
+  }
 
   const engine = harness.engines.get(model.engine);
   const session = await engine.startSession({
@@ -182,6 +273,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
     depth: 0,
     budget,
     label,
+    resumeFrom,
   });
 
   const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "> " });
@@ -204,7 +296,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
   process.stdout.write(
     `braid — ${formatModelLine(model)}\n` +
       `cwd: ${cwd}\n` +
-      `session: ${sessionId}\n` +
+      `session: ${sessionId}${resumeFrom ? " (resumed)" : ""}\n` +
       `Type /help for commands, Ctrl-C to interrupt a reply, Ctrl-D to exit.\n\n`,
   );
 
@@ -297,7 +389,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
         const why = describeStopReason(stop);
         if (why) process.stderr.write(`${why}\n`);
       }
-      process.stderr.write(`${formatStatusLine(model, totals, sawCost)}\n`);
+      process.stderr.write(`${formatStatusLine(model, totals, sawCost, budget)}\n`);
 
       if (exiting) break;
       rl.prompt();

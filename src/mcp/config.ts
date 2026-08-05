@@ -25,8 +25,27 @@ import * as path from "node:path";
 import { parse as parseJsonc, type ParseError } from "jsonc-parser";
 import type { McpServerConfig } from "../types.js";
 
+/**
+ * A `McpServerConfig` with one extra, braid-specific field. `types.ts` is
+ * frozen (not mine to extend — see the file's own header), so this lives
+ * here as an additive extension, mirroring the `McpToolHandler`/`deferred`
+ * pattern in index.ts.
+ *
+ * `connectTimeoutMs` lets a single slow server (an ssh tunnel to a box that
+ * may be waking from idle, or just on a slow network) get a longer connect
+ * budget than the registry-wide default, without forcing every other server
+ * to wait that long too. Read from an entry's own `"connectTimeoutMs"` key —
+ * a braid-only addition to the shared Claude Code config shape; Claude Code
+ * itself ignores keys it doesn't recognize, so this is safe to hand-edit
+ * into `~/.claude.json`/`.mcp.json` alongside the standard fields.
+ */
+export interface McpServerConfigResolved extends McpServerConfig {
+  /** Per-server override for the connect timeout (ms). Must be a positive number. */
+  connectTimeoutMs?: number;
+}
+
 export interface DiscoverMcpServersResult {
-  servers: McpServerConfig[];
+  servers: McpServerConfigResolved[];
   warnings: string[];
 }
 
@@ -46,7 +65,7 @@ export async function discoverMcpServers(cwd: string, homeDir: string): Promise<
   const projectServers = await loadServersFromFile(projectPath, "project", warnings);
   const braidServers = await loadServersFromFile(braidPath, "braid", warnings);
 
-  const merged = new Map<string, McpServerConfig>();
+  const merged = new Map<string, McpServerConfigResolved>();
   for (const [name, cfg] of globalServers) merged.set(name, cfg);
   for (const [name, cfg] of projectServers) merged.set(name, cfg);
   for (const [name, cfg] of braidServers) merged.set(name, cfg);
@@ -58,8 +77,8 @@ async function loadServersFromFile(
   filePath: string,
   source: ConfigSource,
   warnings: string[],
-): Promise<Map<string, McpServerConfig>> {
-  const result = new Map<string, McpServerConfig>();
+): Promise<Map<string, McpServerConfigResolved>> {
+  const result = new Map<string, McpServerConfigResolved>();
 
   let text: string;
   try {
@@ -104,7 +123,7 @@ function normalizeEntry(
   source: ConfigSource,
   filePath: string,
   warnings: string[],
-): McpServerConfig | undefined {
+): McpServerConfigResolved | undefined {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     warnings.push(`mcp: ${filePath} server "${name}" is not an object; skipping`);
     return undefined;
@@ -146,12 +165,29 @@ function normalizeEntry(
   const env = isStringRecord(entry.env) ? entry.env : undefined;
   const headers = isStringRecord(entry.headers) ? entry.headers : undefined;
 
-  const config: McpServerConfig = { name, transport, source };
+  const config: McpServerConfigResolved = { name, transport, source };
   if (command !== undefined) config.command = command;
   if (args !== undefined) config.args = args;
   if (env !== undefined) config.env = env;
   if (url !== undefined) config.url = url;
   if (headers !== undefined) config.headers = headers;
+
+  // Braid-only extension (not part of Claude Code's shape): a per-server
+  // connect timeout override. Invalid values are warned about and dropped —
+  // never enough to skip the whole server entry, since the server is
+  // otherwise well-formed and should still get the registry-wide default.
+  if ("connectTimeoutMs" in entry) {
+    const rawTimeout = entry.connectTimeoutMs;
+    if (typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0) {
+      config.connectTimeoutMs = rawTimeout;
+    } else {
+      warnings.push(
+        `mcp: ${filePath} server "${name}" has an invalid "connectTimeoutMs" (must be a positive number); ` +
+          `ignoring it and using the default connect timeout`,
+      );
+    }
+  }
+
   return config;
 }
 

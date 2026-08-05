@@ -20,6 +20,16 @@ export interface ParsedArgs {
   continueSession: boolean;
   /** Resume a specific session id (resume <id>). */
   resumeId?: string;
+  /**
+   * `resume` was typed with no id.
+   *
+   * Distinct from "no resume requested": the user asked to reopen a session and
+   * did not say which. Falling through to a fresh session would silently
+   * discard the request — and, because a fresh session gets a new id, would
+   * make the session they meant to reach harder to find. `resolveResume` turns
+   * this into an error.
+   */
+  resumeWithoutId: boolean;
   /** usage scope flags. */
   scope: "session" | "today" | "month";
   groupBy: "model" | "agent";
@@ -81,6 +91,7 @@ export function parseArgs(argv: string[], cwd: string): ParsedArgs {
     security: false,
     outputFormat: "text",
     continueSession: false,
+    resumeWithoutId: false,
     scope: "session",
     groupBy: "model",
     refresh: false,
@@ -168,7 +179,9 @@ export function parseArgs(argv: string[], cwd: string): ParsedArgs {
     out.target = positional[2] ?? positional[1];
   } else if (head === "resume") {
     out.command = "run";
-    out.resumeId = positional[1];
+    const id = positional[1];
+    if (id === undefined) out.resumeWithoutId = true;
+    else out.resumeId = id;
   } else if (head !== undefined && out.prompt === undefined) {
     // Bare positional is treated as the prompt: `braid "fix the test"`
     out.prompt = positional.join(" ");

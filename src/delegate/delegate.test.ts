@@ -10,13 +10,21 @@
 
 import { describe, expect, it } from "vitest";
 
-import { createBroker, createDelegateTool, renderDelegateResult, type BrokerDeps } from "./index.js";
+import {
+  createBroker,
+  createDelegateTool,
+  renderDelegateResult,
+  type BrokeredDelegateRequest,
+  type BrokerDeps,
+} from "./index.js";
 import { defaultConfig } from "../config/defaults.js";
+import { createRunTool, ToolContextStore } from "../cli/wire.js";
 import { createEvaluator } from "../permissions/evaluator.js";
 import { createSessionBudget, type SessionBudget } from "../usage/budget.js";
-import type { EngineRegistry } from "../engines/index.js";
+import type { EngineRegistry, ToolInvocation } from "../engines/index.js";
 import type { ModelRegistry } from "../models/registry.js";
 import type { EnvInfo } from "../context/knowledge.js";
+import type { WriteSessionHeaderOpts } from "../session/store.js";
 import type {
   AgentDefinition,
   AgentEvent,
@@ -33,6 +41,7 @@ import type {
   StopReason,
   ToolContext,
   ToolDefinition,
+  UsageRecord,
   UserInput,
 } from "../types.js";
 
@@ -200,6 +209,9 @@ interface DepsOverrides {
   budget?: SessionBudget;
   childBudgetFraction?: number;
   newTaskId?: () => string;
+  /** Collector for child transcript headers; defaults to a no-op. */
+  writeChildHeader?: (opts: WriteSessionHeaderOpts) => void;
+  onUsage?: (record: UsageRecord) => void;
 }
 
 function makeDeps(o: DepsOverrides = {}): BrokerDeps {
@@ -227,10 +239,13 @@ function makeDeps(o: DepsOverrides = {}): BrokerDeps {
       claudeMd: [],
       env: ENV,
     },
+    // Never let a test touch the real ~/.braid/sessions tree.
+    writeChildHeader: o.writeChildHeader ?? ((): void => {}),
   };
   if (o.budget) deps.budget = o.budget;
   if (o.childBudgetFraction !== undefined) deps.childBudgetFraction = o.childBudgetFraction;
   if (o.newTaskId) deps.newTaskId = o.newTaskId;
+  if (o.onUsage) deps.onUsage = o.onUsage;
   return deps;
 }
 
@@ -487,7 +502,10 @@ describe("limits", () => {
     const result = await broker.delegate({ model: "flash", prompt: "x" });
 
     expect(result.ok).toBe(false);
-    expect(result.error?.code).toBe("tool_failure");
+    // "limit", not "tool_failure": nothing ran, so this is the harness
+    // declining rather than a tool breaking.
+    expect(result.error?.code).toBe("limit");
+    expect(result.error?.retryable).toBe(false);
     expect(result.error?.message).toContain("depth cap");
     expect(result.error?.message).toContain("maxDepth is 2");
     expect(or.starts).toHaveLength(0);
@@ -554,6 +572,7 @@ describe("limits", () => {
     const result = await broker.delegate({ model: "sonnet", prompt: "review this" });
 
     expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("limit");
     expect(result.error?.message).toContain('model "sonnet" is not in the delegation pool');
     expect(result.error?.message).toContain("flash, kimi");
     expect(anthropic.starts).toHaveLength(0);
@@ -585,6 +604,7 @@ describe("limits", () => {
     const result = await broker.delegate({ model: "openrouter:qwen/qwen3-coder", prompt: "x" });
 
     expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("limit");
     expect(result.error?.message).toContain("allowUnregistered");
     expect(or.starts).toHaveLength(0);
   });
@@ -678,7 +698,7 @@ describe("budget", () => {
     const result = await broker.delegate({ model: "flash", prompt: "x" });
 
     expect(result.ok).toBe(false);
-    expect(result.error?.code).toBe("tool_failure");
+    expect(result.error?.code).toBe("limit");
     expect(result.error?.message).toContain("confirmAboveUsd");
     expect(result.error?.message).toContain("non-interactive");
     expect(or.starts).toHaveLength(0);
@@ -864,7 +884,11 @@ describe("background children", () => {
     const ack = await broker.delegate({ model: "flash", prompt: "bisect", background: true, label: "log-digger" });
 
     expect(ack.ok).toBe(true);
-    expect(ack.result).toBe("task-1");
+    // The handle is a first-class field, not a token smuggled inside prose.
+    expect(ack.taskId).toBe("task-1");
+    expect(typeof ack.result).toBe("string");
+    expect(ack.result).toContain("task-1");
+    expect(ack.result).toContain("flash");
     expect(ack.note).toContain("background task");
 
     expect(broker.pendingTasks()).toEqual([
@@ -876,6 +900,7 @@ describe("background children", () => {
 
     expect(settled.ok).toBe(true);
     expect(settled.result).toBe("found the regression in discounts.ts");
+    expect(settled.taskId).toBe("task-1"); // self-identifying when several are in flight
     expect(settled.usage.costUsd).toBeCloseTo(0.01, 10);
     expect(broker.pendingTasks()).toEqual([]);
   });
@@ -1184,5 +1209,299 @@ describe("Delegate tool", () => {
     expect(res.output).toContain("did the work");
     expect(res.meta?.["model"]).toBe("flash");
     expect(or.starts[0]!.tools.map((t) => t.name)).toEqual(["Read"]);
+  });
+
+  it("renders a harness decline differently from a child that ran and failed", () => {
+    const declined = renderDelegateResult(
+      okResult({
+        ok: false,
+        result: "",
+        model: "sonnet",
+        error: { code: "limit", message: "model \"sonnet\" is not in the delegation pool.", retryable: false },
+      }),
+      { model: "sonnet", prompt: "x" },
+    );
+
+    expect(declined).toContain("declined by the harness (limit)");
+    expect(declined).toContain("No child was spawned and nothing was spent");
+    expect(declined).toContain("re-plan");
+    expect(declined).not.toContain("failed (");
+    // A decline has no usage to report — reporting "0 in / 0 out" invites the
+    // reader to believe a child ran and did nothing.
+    expect(declined).not.toContain("Usage:");
+
+    const ranAndFailed = renderDelegateResult(
+      okResult({
+        ok: false,
+        result: "",
+        error: { code: "rate_limit", message: "429 from provider", retryable: true },
+      }),
+      { model: "flash", prompt: "x" },
+    );
+
+    expect(ranAndFailed).toContain("failed (rate_limit)");
+    expect(ranAndFailed).toContain("The child session ran and failed on a retryable error");
+    expect(ranAndFailed).not.toContain("declined by the harness");
+  });
+
+  it("teaches the difference between a decline and a failure in its description", () => {
+    const description = createDelegateTool().definition.description;
+
+    expect(description).toContain("Declined by the harness");
+    expect(description).toContain("nothing was spent");
+    expect(description).toContain("The child ran and");
+  });
+
+  it("renders a per-model breakdown when a fallback split the spend", () => {
+    const rendered = renderDelegateResult(
+      okResult({
+        model: "sonnet",
+        usage: { tokensIn: 200, tokensOut: 40, tokensCached: 20, costUsd: 0.4 },
+        perModelUsage: [
+          { model: "flash", engine: "openrouter", usage: { tokensIn: 100, tokensOut: 20, tokensCached: 10, costUsd: 0.4 } },
+          { model: "sonnet", engine: "anthropic", usage: { tokensIn: 100, tokensOut: 20, tokensCached: 10 } },
+        ],
+      }),
+      { model: "flash", prompt: "x" },
+    );
+
+    expect(rendered).toContain("Per model:");
+    expect(rendered).toContain("flash (openrouter): 100 in / 20 out · 10 cached · $0.4000");
+    expect(rendered).toContain("sonnet (anthropic): 100 in / 20 out · 10 cached · subscription");
+  });
+
+  it("puts the task id, spawned-by edge, and per-model usage in meta", async () => {
+    const tool = createDelegateTool(async () =>
+      okResult({
+        taskId: "task-7",
+        sessionRef: { sessionId: "child-1", projectHash: "proj", parentSessionId: "parent-1", spawnedBy: "call_abc" },
+        perModelUsage: [
+          { model: "flash", engine: "openrouter", usage: { tokensIn: 1, tokensOut: 1, tokensCached: 0 } },
+          { model: "sonnet", engine: "anthropic", usage: { tokensIn: 2, tokensOut: 2, tokensCached: 0 } },
+        ],
+      }),
+    );
+
+    const res = await tool.run({ prompt: "x", background: true }, ctxWith());
+
+    expect(res.meta?.["taskId"]).toBe("task-7");
+    expect(res.meta?.["spawnedBy"]).toBe("call_abc");
+    expect((res.meta?.["perModelUsage"] as unknown[]).length).toBe(2);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Delegation edges — spawnedBy
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("delegation edges", () => {
+  const PERMS = createEvaluator({ allow: PARENT_TOOLS.map((t) => t.name), deny: [], ask: [] });
+
+  function invocation(toolCallId: string, sessionId = "parent-1"): ToolInvocation {
+    return {
+      toolCallId,
+      sessionRef: { sessionId, projectHash: "proj" },
+      cwd: "/repo",
+      depth: 0,
+      permissions: PERMS,
+      abortSignal: new AbortController().signal,
+    };
+  }
+
+  it("threads the engine's tool-call id all the way to the child ref and its transcript header", async () => {
+    const headers: WriteSessionHeaderOpts[] = [];
+    const or = new FakeEngine("openrouter", { flash: { turns: [[done("did it")]] } });
+    const broker = createBroker(
+      makeDeps({
+        engines: [or, new FakeEngine("anthropic")],
+        writeChildHeader: (h) => void headers.push(h),
+      }),
+    );
+
+    // The real path: engine invocation -> ToolContextStore -> ToolContext ->
+    // Delegate tool -> broker. Nothing here fabricates the id downstream of
+    // where the engine hands it over.
+    const store = new ToolContextStore("/repo", PERMS);
+    store.attachDelegate("parent-1", broker.delegate);
+    const runTool = createRunTool(() => [createDelegateTool()], store);
+
+    const res = await runTool("Delegate", { model: "flash", prompt: "do it" }, invocation("call_abc"));
+
+    expect(res.isError).toBe(false);
+    expect(res.meta?.["spawnedBy"]).toBe("call_abc");
+
+    // …and the edge is on disk, which is what makes the tree reconstructable
+    // from transcripts alone once the process is gone.
+    expect(headers).toHaveLength(1);
+    const header = headers[0]!;
+    expect(header.spawnedBy).toBe("call_abc");
+    expect(header.parentSessionId).toBe("parent-1");
+    expect(header.sessionId).toBe("child-flash-1");
+    expect(header.model).toBe("deepseek/deepseek-v4-flash");
+    expect(header.label).toBe("flash");
+  });
+
+  it("gives each tool call in a session its own edge", async () => {
+    const headers: WriteSessionHeaderOpts[] = [];
+    const or = new FakeEngine("openrouter", { flash: { turns: [[done("ok")]] } });
+    const broker = createBroker(
+      makeDeps({
+        engines: [or, new FakeEngine("anthropic")],
+        writeChildHeader: (h) => void headers.push(h),
+      }),
+    );
+    const store = new ToolContextStore("/repo", PERMS);
+    store.attachDelegate("parent-1", broker.delegate);
+    const runTool = createRunTool(() => [createDelegateTool()], store);
+
+    await runTool("Delegate", { model: "flash", prompt: "one" }, invocation("call_1"));
+    await runTool("Delegate", { model: "flash", prompt: "two" }, invocation("call_2"));
+
+    expect(headers.map((h) => h.spawnedBy)).toEqual(["call_1", "call_2"]);
+  });
+
+  it("stamps spawnedBy on the child SessionRef, including on a failed child", async () => {
+    const or = new FakeEngine("openrouter", {
+      flash: {
+        turns: [[{ type: "error", error: { code: "rate_limit", message: "429", retryable: true } }, done("", "error")]],
+      },
+    });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")] }));
+
+    const req: BrokeredDelegateRequest = { model: "flash", prompt: "x", spawnedBy: "call_ok" };
+    const ok = await broker.delegate(req);
+    expect(ok.sessionRef.spawnedBy).toBe("call_ok");
+    expect(ok.sessionRef.parentSessionId).toBe("parent-1");
+  });
+
+  it("does not stamp spawnedBy on a refusal that never produced a child", async () => {
+    const or = new FakeEngine("openrouter");
+    const broker = createBroker(
+      makeDeps({ engines: [or, new FakeEngine("anthropic")], config: config({ maxDepth: 1 }), depth: 1 }),
+    );
+
+    const req: BrokeredDelegateRequest = { model: "flash", prompt: "x", spawnedBy: "call_nope" };
+    const result = await broker.delegate(req);
+
+    expect(result.ok).toBe(false);
+    // The returned ref is the PARENT's own — labelling it as spawned by this
+    // call would invent a self-edge in the tree.
+    expect(result.sessionRef.sessionId).toBe("parent-1");
+    expect(result.sessionRef.spawnedBy).toBeUndefined();
+  });
+
+  it("writes no header when the child never started", async () => {
+    const headers: WriteSessionHeaderOpts[] = [];
+    const or = new FakeEngine("openrouter", { flash: { throwOnStart: "socket hang up" } });
+    const broker = createBroker(
+      makeDeps({ engines: [or, new FakeEngine("anthropic")], writeChildHeader: (h) => void headers.push(h) }),
+    );
+
+    await broker.delegate({ model: "flash", prompt: "x" });
+
+    expect(headers).toEqual([]);
+  });
+
+  it("keeps delegating when the header write throws", async () => {
+    const or = new FakeEngine("openrouter", { flash: { turns: [[done("still fine")]] } });
+    const broker = createBroker(
+      makeDeps({
+        engines: [or, new FakeEngine("anthropic")],
+        writeChildHeader: () => {
+          throw new Error("disk full");
+        },
+      }),
+    );
+
+    const result = await broker.delegate({ model: "flash", prompt: "x" });
+
+    expect(result.ok).toBe(true);
+    expect(result.result).toBe("still fine");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Per-model cost attribution
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("per-model usage attribution", () => {
+  function fallbackBroker(records: UsageRecord[]): ReturnType<typeof createBroker> {
+    const or = new FakeEngine("openrouter", { flash: { turns: [budgetExhaustedEvents()] } });
+    const anthropic = new FakeEngine("anthropic", { sonnet: { turns: [[usage(), done("finished on sonnet")]] } });
+    return createBroker(
+      makeDeps({
+        engines: [or, anthropic],
+        budget: createSessionBudget({ limitUsd: 5, dayLimitUsd: 20 }),
+        agents: [agentDef()],
+        onUsage: (r) => void records.push(r),
+      }),
+    );
+  }
+
+  it("breaks the spend down per model after a metered fallback", async () => {
+    const broker = fallbackBroker([]);
+
+    const result = await broker.delegate({ agent: "bulk-refactor", prompt: "x" });
+
+    expect(result.ok).toBe(true);
+    // The combined figure is still a sum — that is what `usage` means…
+    expect(result.usage.tokensIn).toBe(200);
+    expect(result.usage.costUsd).toBeCloseTo(0.4, 10);
+    // …but the sum is no longer the only thing on offer.
+    expect(result.perModelUsage).toEqual([
+      { model: "flash", engine: "openrouter", usage: { tokensIn: 100, tokensOut: 20, tokensCached: 10, costUsd: 0.4 } },
+      { model: "sonnet", engine: "anthropic", usage: { tokensIn: 100, tokensOut: 20, tokensCached: 10 } },
+    ]);
+    // The whole $0.40 belongs to flash; sonnet is flat-rate and cost nothing.
+    const flash = result.perModelUsage?.[0];
+    expect(flash?.usage.costUsd).toBeCloseTo(0.4, 10);
+    expect(result.perModelUsage?.[1]?.usage.costUsd).toBeUndefined();
+  });
+
+  it("records one ledger entry per model, not one merged entry", async () => {
+    const records: UsageRecord[] = [];
+    const broker = fallbackBroker(records);
+
+    await broker.delegate({ agent: "bulk-refactor", prompt: "x" });
+    await tick();
+
+    expect(records).toHaveLength(2);
+    expect(records.map((r) => r.model)).toEqual(["deepseek/deepseek-v4-flash", "claude-sonnet-5"]);
+    expect(records.map((r) => r.engine)).toEqual(["openrouter", "anthropic"]);
+    // Each entry carries its own model's spend, and its own child session id.
+    expect(records[0]!.costUsd).toBeCloseTo(0.4, 10);
+    expect(records[1]!.costUsd).toBeUndefined();
+    expect(records[0]!.tokensIn).toBe(100);
+    expect(records[1]!.tokensIn).toBe(100);
+    expect(new Set(records.map((r) => r.sessionId)).size).toBe(2);
+    expect(records.every((r) => r.parentSessionId === "parent-1")).toBe(true);
+  });
+
+  it("omits perModelUsage when only one model ran", async () => {
+    const or = new FakeEngine("openrouter", { flash: { turns: [[usage(0.01), done("ok")]] } });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")] }));
+
+    const result = await broker.delegate({ model: "flash", prompt: "x" });
+
+    expect(result.ok).toBe(true);
+    expect(result.perModelUsage).toBeUndefined();
+  });
+
+  it("attributes both models even when the fallback also fails", async () => {
+    const or = new FakeEngine("openrouter", { flash: { turns: [budgetExhaustedEvents()] } });
+    const anthropic = new FakeEngine("anthropic", { sonnet: { turns: [refusalEvents()] } });
+    const broker = createBroker(
+      makeDeps({
+        engines: [or, anthropic],
+        budget: createSessionBudget({ limitUsd: 5, dayLimitUsd: 20 }),
+        agents: [agentDef()],
+      }),
+    );
+
+    const result = await broker.delegate({ agent: "bulk-refactor", prompt: "x" });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("refusal");
+    expect(result.perModelUsage?.map((e) => e.model)).toEqual(["flash", "sonnet"]);
   });
 });

@@ -68,6 +68,17 @@ export interface SessionOpts {
   budget?: CostBudget;
   /** Human-readable label for transcripts and UI, e.g. "test-writer". */
   label?: string;
+  /**
+   * Adopt this session id instead of minting one.
+   *
+   * Without it, braid and the engine each mint their own id and nothing
+   * reconciles them — the transcript is filed under braid's, while the
+   * provider knows the session by the engine's. Resume then feeds back an id
+   * the provider never issued and silently restores nothing. Engines that
+   * cannot honor a caller-supplied id must reconcile `ref.sessionId` to the
+   * real one and expose it before the first turn completes.
+   */
+  sessionId?: string;
   resumeFrom?: SessionRef;
   abortSignal?: AbortSignal;
 }
@@ -114,6 +125,8 @@ export type AgentEvent =
 export type StopReason =
   | "end_turn"
   | "max_tokens"
+  /** A configured turn cap was reached. Not an error — a deliberate stop. */
+  | "max_turns"
   | "interrupted"
   | "budget_exhausted"
   | "refusal"
@@ -124,6 +137,14 @@ export interface TurnUsage {
   tokensOut: number;
   /** Input tokens served from cache (subset of tokensIn where the provider reports it). */
   tokensCached: number;
+  /**
+   * Input tokens written to cache this turn, where the provider reports and
+   * prices them separately (Anthropic does; DeepSeek/Moonshot auto-caching
+   * does not). Also a subset of `tokensIn`. Kept distinct from `tokensCached`
+   * because cache writes are billed at a premium and cache reads at a
+   * discount — folding them together would misprice both.
+   */
+  tokensCacheWrite?: number;
   /** Undefined for subscription (Anthropic) sessions — flat-rate, no per-call price. */
   costUsd?: number;
 }
@@ -136,6 +157,15 @@ export interface HarnessError {
     | "budget_exhausted"
     | "refusal"
     | "tool_failure"
+    /**
+     * The harness itself declined: depth cap, concurrency cap, model outside
+     * the delegation pool, unconfirmed spend. Distinct from `tool_failure`,
+     * which means a tool ran and failed — here nothing ran, and a coordinator
+     * should re-plan rather than retry.
+     */
+    | "limit"
+    /** The prompt exceeded the model's context window; the caller should compact. */
+    | "context_overflow"
     | "protocol"
     | "interrupted"
     | "internal";
@@ -163,12 +193,25 @@ export interface ToolDefinition {
 export type JsonSchema = Record<string, unknown>;
 
 export interface ToolContext {
+  /**
+   * Working directory for this session's tools.
+   *
+   * MUTABLE AND SHARED: the harness keeps ONE ToolContext per session and the
+   * Bash tool implements `cd` persistence by writing back to this field.
+   * Rebuilding the context per call silently discards every directory change.
+   */
   cwd: string;
   permissions: PermissionEvaluator;
   abortSignal?: AbortSignal;
   /** Present for Delegate; absent in leaf sessions. */
   delegate?: DelegateFn;
   sessionRef: SessionRef;
+  /**
+   * Provider-assigned id of the tool call being executed. Delegate needs it to
+   * populate the child's `SessionRef.spawnedBy`, which is what makes a
+   * delegation tree reconstructable from transcripts.
+   */
+  toolCallId?: string;
 }
 
 export interface ToolHandler {
@@ -230,9 +273,20 @@ export interface DelegateResult {
   ok: boolean;
   /** Child's final text, or the validated object when `expect` was set. */
   result: string | unknown;
+  /** Model that produced `result`. After a fallback this is the model that
+   *  actually served it, not the one originally requested. */
   model: string;
+  /** Combined usage across every attempt. */
   usage: TurnUsage;
+  /**
+   * Per-model breakdown. Populated when more than one model ran (a metered
+   * fallback), so a summed `usage` under a single `model` string never hides
+   * which model spent what.
+   */
+  perModelUsage?: Array<{ model: string; engine: EngineId; usage: TurnUsage }>;
   sessionRef: SessionRef;
+  /** Handle for a `background: true` child; pass to `awaitTask`. */
+  taskId?: string;
   /** In-band annotation, e.g. budget rerouting or refusal guidance. */
   note?: string;
   error?: HarnessError;

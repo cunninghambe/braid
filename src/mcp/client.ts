@@ -39,14 +39,29 @@ import type { McpServerConfig, ToolResult } from "../types.js";
 export type McpConnectionState = "idle" | "connecting" | "ready" | "failed";
 
 export interface McpClientOptions {
-  /** Connection timeout in ms (covers process spawn through the initialize handshake). Default 15000. */
+  /**
+   * Connection timeout in ms (covers process spawn through the initialize
+   * handshake). Default 30000 — see `DEFAULT_CONNECT_TIMEOUT_MS` for why.
+   */
   connectTimeoutMs?: number;
 }
 
 export type McpConnectResult = { ok: true } | { ok: false; reason: string };
 export type McpListToolsResult = { ok: true; tools: Tool[] } | { ok: false; reason: string };
 
-const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+/**
+ * Default connect budget, covering process spawn through the initialize
+ * handshake. A warm ssh round-trip to the `hetzner` server (TCP handshake +
+ * auth + spawning the remote `node` process + its module resolution)
+ * measures well under 2s on this machine, but the budget has to cover the
+ * unmeasured cold case too: a box waking from idle, a slow network path, or
+ * a remote `node_modules` that needs disk I/O it doesn't need once warm.
+ * 15s (the original default) is tight for that; 30s gives real headroom
+ * without making a genuinely dead server hang around for a minute. A
+ * specific server can still ask for more via its config's
+ * `connectTimeoutMs` (see config.ts) — e.g. a tunnel known to be extra slow.
+ */
+const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 
 /** One lazily-connected client for a single configured MCP server. */
 export class McpServerClient {

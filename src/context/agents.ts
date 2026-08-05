@@ -50,6 +50,72 @@ function parseFrontmatter(raw: string): ParsedFrontmatter | undefined {
   return { data: data as Record<string, unknown>, body };
 }
 
+/**
+ * Split a comma-separated tool list on TOP-LEVEL commas only.
+ *
+ * Real Claude Code agent files parameterize tools, and the parameters are
+ * themselves comma-separated lists:
+ *
+ *   tools: Read, Grep, Agent(claude-security:scan-inventory, claude-security:scan-researcher)
+ *
+ * A naive `split(",")` shreds that into `Agent(claude-security:scan-inventory`
+ * and `claude-security:scan-researcher)` — two tokens, neither of which is a
+ * tool name, so the grant silently loses `Agent` and gains two phantoms. Depth
+ * tracking over `(`, `[`, and `{` keeps a parameterized tool one token.
+ *
+ * Quoted spans are skipped wholesale, so a comma or bracket inside
+ * `Bash(git commit -m "a, b")` is inert. Unbalanced brackets are not an error
+ * worth failing an agent file over: the remainder simply stays in the current
+ * token, which degrades to "one long token" rather than to a wrong grant.
+ */
+export function splitToolList(value: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let depth = 0;
+  let quote: '"' | "'" | undefined;
+
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i] as string;
+
+    if (quote !== undefined) {
+      current += ch;
+      // Backslash escapes only inside double quotes, matching shell/JSON habit.
+      if (ch === "\\" && quote === '"' && i + 1 < value.length) {
+        current += value[i + 1] as string;
+        i += 1;
+      } else if (ch === quote) {
+        quote = undefined;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") {
+      depth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth > 0) depth -= 1;
+      current += ch;
+      continue;
+    }
+    if (ch === "," && depth === 0) {
+      parts.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  parts.push(current);
+
+  return parts.map((s) => s.trim()).filter((s) => s.length > 0);
+}
+
 /** Accepts a YAML array of strings or a comma-separated string; returns undefined otherwise. */
 function toStringArray(value: unknown): string[] | undefined {
   if (Array.isArray(value)) {
@@ -57,10 +123,7 @@ function toStringArray(value: unknown): string[] | undefined {
     return strs.length > 0 ? strs : undefined;
   }
   if (typeof value === "string") {
-    const parts = value
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
+    const parts = splitToolList(value);
     return parts.length > 0 ? parts : undefined;
   }
   return undefined;

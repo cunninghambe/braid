@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { ResolvedModel, SkillMeta } from "../types.js";
-import { discoverAgents } from "./agents.js";
+import { discoverAgents, splitToolList } from "./agents.js";
 import type { AssembleInput } from "./assemble.js";
 import { assembleContext } from "./assemble.js";
 import { buildEnvInfo, findProjectRoot, loadClaudeMdChain, loadMemoryIndex } from "./knowledge.js";
@@ -247,6 +247,104 @@ describe("discoverAgents", () => {
   it("handles an absent user agents directory gracefully (no throw, empty result)", async () => {
     // Neither ~/.claude/agents nor ~/.braid/agents nor <project>/.claude/agents exists.
     await expect(discoverAgents(projectDir, homeDir)).resolves.toEqual({ agents: [], warnings: [] });
+  });
+
+  it("keeps a parameterized tool whole when its parameters contain commas", async () => {
+    // Verbatim shape from claude-security/agents/patch-generator.md, which is
+    // installed on real machines: the commas inside Agent(...) are parameter
+    // separators, not tool separators. Splitting on every comma turns one tool
+    // into two names that match nothing, silently dropping `Agent` from the
+    // grant and adding phantoms in its place.
+    await writeFileEnsuringDir(
+      join(projectDir, ".claude", "agents", "patch-generator.md"),
+      agentMd(
+        "patch-generator",
+        "Implements the fix for one finding.",
+        "model: inherit\ntools: Read, Grep, Agent(claude-security:scan-inventory, claude-security:scan-researcher)\n",
+      ),
+    );
+
+    const { agents, warnings } = await discoverAgents(projectDir, homeDir);
+    expect(warnings).toEqual([]);
+
+    const agent = agents.find((a) => a.name === "patch-generator");
+    expect(agent?.tools).toEqual([
+      "Read",
+      "Grep",
+      "Agent(claude-security:scan-inventory, claude-security:scan-researcher)",
+    ]);
+    expect(agent?.tools).not.toContain("Agent(claude-security:scan-inventory");
+    expect(agent?.tools).not.toContain("claude-security:scan-researcher)");
+    expect(agent?.model).toBe("inherit");
+  });
+
+  it("parses the full real-world claude-security tool line", async () => {
+    await writeFileEnsuringDir(
+      join(projectDir, ".claude", "agents", "claude-security.md"),
+      agentMd(
+        "claude-security",
+        "The dedicated Claude Security orchestrator.",
+        "model: opus\ntools: Read, Glob, Grep, Bash, Write, Edit, AskUserQuestion, Workflow, " +
+          "Workflow(claude-security:scan), TaskCreate, TaskGet, TaskList, TaskUpdate, TaskOutput, TaskStop, " +
+          "Agent(claude-security:scan-inventory, claude-security:scan-researcher, claude-security:scan-verifier, " +
+          "claude-security:patch-generator, claude-security:patch-verifier, claude-security:explore)\n",
+      ),
+    );
+
+    const { agents } = await discoverAgents(projectDir, homeDir);
+    const tools = agents.find((a) => a.name === "claude-security")?.tools;
+
+    expect(tools).toEqual([
+      "Read",
+      "Glob",
+      "Grep",
+      "Bash",
+      "Write",
+      "Edit",
+      "AskUserQuestion",
+      "Workflow",
+      "Workflow(claude-security:scan)",
+      "TaskCreate",
+      "TaskGet",
+      "TaskList",
+      "TaskUpdate",
+      "TaskOutput",
+      "TaskStop",
+      "Agent(claude-security:scan-inventory, claude-security:scan-researcher, claude-security:scan-verifier, " +
+        "claude-security:patch-generator, claude-security:patch-verifier, claude-security:explore)",
+    ]);
+  });
+
+  it("splits tool lists on top-level commas only, tolerating quotes and unbalanced brackets", () => {
+    // A comma inside a quoted argument is data, not a separator.
+    expect(splitToolList('Read, Bash(git commit -m "wip, again"), Grep')).toEqual([
+      "Read",
+      'Bash(git commit -m "wip, again")',
+      "Grep",
+    ]);
+    // Nesting.
+    expect(splitToolList("A(b(c, d), e), F")).toEqual(["A(b(c, d), e)", "F"]);
+    // Blank segments from stray or trailing commas never become tool names.
+    expect(splitToolList("Read, , Grep,")).toEqual(["Read", "Grep"]);
+    // An unclosed bracket degrades to one long token rather than throwing or
+    // producing a wrong grant.
+    expect(splitToolList("Read, Agent(a, b")).toEqual(["Read", "Agent(a, b"]);
+    expect(splitToolList("   ")).toEqual([]);
+  });
+
+  it("still accepts a YAML list and a plain comma-separated string", async () => {
+    await writeFileEnsuringDir(
+      join(projectDir, ".claude", "agents", "listed.md"),
+      agentMd("listed", "YAML sequence form.", "tools:\n  - Read\n  - Agent(a, b)\n"),
+    );
+    await writeFileEnsuringDir(
+      join(projectDir, ".claude", "agents", "plain.md"),
+      agentMd("plain", "Comma-separated form.", "tools: Read, Grep\n"),
+    );
+
+    const { agents } = await discoverAgents(projectDir, homeDir);
+    expect(agents.find((a) => a.name === "listed")?.tools).toEqual(["Read", "Agent(a, b)"]);
+    expect(agents.find((a) => a.name === "plain")?.tools).toEqual(["Read", "Grep"]);
   });
 
   it("skips a malformed agent file with a warning instead of throwing", async () => {

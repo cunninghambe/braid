@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 
 import type { ParsedArgs } from "./args.js";
 import { buildHarness, selectCoordinator, type Harness } from "./wire.js";
-import { startRepl } from "./repl.js";
+import { startRepl, formatBudgetLine, budgetSnapshotFromBudget } from "./repl.js";
 import { loadPermissions, createEvaluator } from "../permissions/evaluator.js";
 import type { PermissionEvaluator } from "../types.js";
 import { discoverSkills } from "../context/skills.js";
@@ -20,15 +20,28 @@ import { assembleContext } from "../context/assemble.js";
 import { createBroker } from "../delegate/index.js";
 import { appendUsage, summarize, formatUsageTable } from "../usage/ledger.js";
 import { createSessionBudget } from "../usage/budget.js";
+import type { ModelRegistry } from "../models/registry.js";
 import {
   computeProjectHash,
   writeSessionHeader,
   appendTurnStart,
   appendTurnEnd,
   appendEvent,
-  mostRecent,
+  listSessions,
+  readTranscript,
+  type SessionHeaderRecord,
+  type SessionListEntry,
 } from "../session/store.js";
-import type { AgentEvent, ResolvedModel, SessionRef, StopReason, TurnUsage } from "../types.js";
+import type {
+  AgentEvent,
+  CostBudget,
+  ResolvedModel,
+  SessionOpts,
+  SessionRef,
+  StopReason,
+  ToolDefinition,
+  TurnUsage,
+} from "../types.js";
 
 function warn(warnings: string[]): void {
   for (const w of warnings) process.stderr.write(`braid: ${w}\n`);
@@ -78,6 +91,320 @@ function applyCliPermissions(base: PermissionEvaluator, args: ParsedArgs): Permi
     },
     intersect(allowed: string[] | undefined) {
       return applyCliPermissions(base.intersect(allowed), args);
+    },
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Session resume (`-c` / `--continue` / `resume <id>`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type ResumeOutcome =
+  | { kind: "none" }
+  | { kind: "ok"; ref: SessionRef; header: SessionHeaderRecord }
+  | { kind: "error"; message: string };
+
+/**
+ * The most recent session `-c` may adopt: a ROOT session, never a delegated
+ * child.
+ *
+ * The broker files a child's transcript in the *parent's* project directory
+ * (same cwd, therefore same project hash), stamped with `parentSessionId` and
+ * the child's label. Plain recency would therefore let `-c` reopen a sub-agent
+ * — adopting its identity, its label, and its `parentSessionId` for a new
+ * top-level run, which mislabels every subsequent ledger row and grafts a
+ * second root onto someone else's delegation tree. A child is resumable, but
+ * only when the user names it explicitly with `braid resume <id>`.
+ */
+async function mostRecentRootSession(
+  cwd: string,
+  home: string,
+): Promise<{ entry: SessionListEntry | undefined; childrenSkipped: number }> {
+  const sessions = await listSessions(computeProjectHash(cwd), home);
+  const entry = sessions.find((s) => s.parentSessionId === undefined);
+  return { entry, childrenSkipped: sessions.length - (entry ? 1 : 0) };
+}
+
+/**
+ * Resolve `-c`/`--continue`/`resume <id>` to a concrete session to append to.
+ * Pure I/O over the transcript store — never throws; an unknown or missing
+ * session comes back as `{kind: "error"}` with a message meant for the user,
+ * not a crash.
+ */
+export async function resolveResume(args: ParsedArgs, home: string): Promise<ResumeOutcome> {
+  if (args.resumeWithoutId) {
+    // Opening a fresh session here would be the worst of both worlds: the user
+    // asked to reopen something, and would get a brand-new id with no warning.
+    return {
+      kind: "error",
+      message:
+        '`braid resume` needs a session id: `braid resume <id>`. ' +
+        "Use `braid -c` to continue this project's most recent session, or run `/resume` " +
+        "inside the REPL to list the session ids recorded for this project.",
+    };
+  }
+
+  if (args.resumeId) {
+    const records = await readTranscript(args.resumeId, home);
+    const header = records[0];
+    if (!header || header.kind !== "header") {
+      return { kind: "error", message: `no session found with id "${args.resumeId}"` };
+    }
+    const ref: SessionRef = { sessionId: header.sessionId, projectHash: header.projectHash };
+    if (header.parentSessionId) ref.parentSessionId = header.parentSessionId;
+    return { kind: "ok", ref, header };
+  }
+
+  if (args.continueSession) {
+    const { entry, childrenSkipped } = await mostRecentRootSession(args.cwd, home);
+    if (!entry) {
+      return {
+        kind: "error",
+        message:
+          childrenSkipped > 0
+            ? `no previous top-level session found for ${args.cwd}. The ${childrenSkipped} transcript(s) ` +
+              `recorded here all belong to delegated sub-agents; -c will not adopt one as a new top-level ` +
+              `session. Name it explicitly with "braid resume <id>" if that is really what you want.`
+            : `no previous session found for ${args.cwd}. Start one first, then use -c to continue it.`,
+      };
+    }
+    const header: SessionHeaderRecord = {
+      kind: "header",
+      sessionId: entry.sessionId,
+      projectHash: entry.projectHash,
+      model: entry.model ?? "",
+      cwd: entry.cwd ?? args.cwd,
+      startedAt: entry.startedAt ?? new Date().toISOString(),
+    };
+    if (entry.parentSessionId) header.parentSessionId = entry.parentSessionId;
+    if (entry.label) header.label = entry.label;
+    const ref: SessionRef = { sessionId: entry.sessionId, projectHash: entry.projectHash };
+    if (entry.parentSessionId) ref.parentSessionId = entry.parentSessionId;
+    return { kind: "ok", ref, header };
+  }
+
+  return { kind: "none" };
+}
+
+/** Find a registered alias whose resolved id/alias/configuredId matches a
+ *  transcript header's stored model string, so a resumed session defaults
+ *  back to the same model rather than falling through to the coordinator. */
+export function findRegisteredSelector(models: ModelRegistry, headerModelId: string): string | undefined {
+  if (!headerModelId) return undefined;
+  const match = models
+    .list()
+    .find((m) => m.id === headerModelId || m.alias === headerModelId || m.configuredId === headerModelId);
+  return match?.alias;
+}
+
+/**
+ * The notice shown when a resumed session's recorded model is no longer in the
+ * registry and the run is about to continue on a different one.
+ *
+ * Silence here is genuinely dangerous: the fallback is the *default
+ * coordinator*, which can be a different engine on a different billing model
+ * entirely — an OpenRouter session quietly reopening on an Anthropic
+ * coordinator, or the reverse. Name both models (and both engines) so the
+ * switch is a decision the user made rather than one they discover in the
+ * ledger. Returns `undefined` when nothing actually changed.
+ */
+export function resumeModelSwitchNotice(
+  recordedModel: string,
+  fallback: ResolvedModel,
+): string | undefined {
+  const recorded = recordedModel.trim();
+  // An older transcript with no recorded model tells us nothing to warn about.
+  if (recorded.length === 0) return undefined;
+  if (recorded === fallback.id || recorded === fallback.alias || recorded === fallback.configuredId) {
+    return undefined;
+  }
+  return (
+    `this session was recorded on model "${recorded}", which is not in the model registry any more. ` +
+    `Continuing it on "${fallback.alias}" (${fallback.engine}: ${fallback.id}) instead — a different ` +
+    `model, and possibly a different engine and billing model. Pass -m <alias> to choose explicitly, ` +
+    `or re-add "${recorded}" to braid.config.jsonc to resume on it.`
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Session identity
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface SessionIdentity {
+  /** The id to file everything under. Final once `settle()` has run. */
+  readonly sessionId: string;
+  /** Freeze the id against the engine's live ref. Returns user-facing warnings. */
+  settle(): string[];
+}
+
+/**
+ * Reconcile the session id braid proposed with the one the engine actually uses.
+ *
+ * braid proposes an id — a fresh uuid, or the one it is resuming — and hands it
+ * to the engine as `SessionOpts.sessionId`. An engine that cannot adopt it is
+ * required by that contract to expose the id it really used on `session.ref`
+ * before the first turn completes, and the Anthropic engine does exactly that:
+ * it reconciles `ref.sessionId` to the id the Claude CLI reports on its
+ * `system/init` message, which arrives *during* the first `send()`, not at
+ * `startSession()`. `session.ref` is the engine's own live object, so reading
+ * `.sessionId` after the first event sees that reconciliation.
+ *
+ * Getting this wrong is not cosmetic. It is the whole reason resume was broken:
+ * braid filed the transcript under its own id, the CLI filed the conversation
+ * under the engine's, and `braid resume` then fed the provider an id it had
+ * never issued — restoring nothing, silently.
+ *
+ * On a FRESH session the engine's id wins: it is the one the provider knows, so
+ * it is the one a later resume must present. On a RESUMED session braid's id
+ * wins: records already exist under it, and chasing a mid-turn fork would split
+ * one conversation across two transcript files, the second without a header.
+ */
+export function trackSessionIdentity(
+  proposed: string,
+  ref: SessionRef,
+  resuming: boolean,
+): SessionIdentity {
+  let current = resuming ? proposed : ref.sessionId;
+  let settled = false;
+
+  return {
+    get sessionId(): string {
+      return current;
+    },
+    settle(): string[] {
+      if (settled) return [];
+      settled = true;
+      const live = ref.sessionId;
+      if (live === proposed) return [];
+
+      if (resuming) {
+        return [
+          `the engine reported session id "${live}" while resuming "${proposed}"; braid is still ` +
+            `appending to "${proposed}"'s transcript, so resume it again with \`braid resume ${proposed}\`.`,
+        ];
+      }
+
+      current = live;
+      return [
+        `the engine did not adopt braid's session id — this session is "${live}", not "${proposed}". ` +
+          `The transcript, the usage ledger and every delegation edge use "${live}", so that ` +
+          `\`braid resume\` reaches the provider's own record of this conversation.`,
+      ];
+    },
+  };
+}
+
+/**
+ * Assemble the coordinator's `SessionOpts`.
+ *
+ * `sessionId` is the load-bearing field. Without it the engine mints an id of
+ * its own, the provider files the conversation under that, and braid's
+ * transcript header — written under the id braid minted — names a session the
+ * provider has never heard of. `SessionOpts.sessionId` exists precisely to
+ * close that gap; passing it is what makes the two ids reconcile at all.
+ */
+export function coordinatorSessionOpts(input: {
+  model: ResolvedModel;
+  system: string;
+  tools: ToolDefinition[];
+  permissions: PermissionEvaluator;
+  cwd: string;
+  sessionId: string;
+  budget?: CostBudget;
+  label?: string;
+  resumeFrom?: SessionRef;
+}): SessionOpts {
+  const opts: SessionOpts = {
+    model: input.model,
+    system: input.system,
+    tools: input.tools,
+    permissions: input.permissions,
+    cwd: input.cwd,
+    depth: 0,
+    sessionId: input.sessionId,
+  };
+  if (input.budget) opts.budget = input.budget;
+  if (input.label !== undefined) opts.label = input.label;
+  // A copy, not the caller's object: engines adopt `resumeFrom` as their own
+  // `ref` and may reconcile its `sessionId` in place. Handing over braid's own
+  // record of what it asked to resume would let that rewrite happen behind our
+  // back, and the divergence would become undetectable.
+  if (input.resumeFrom) opts.resumeFrom = { ...input.resumeFrom };
+  return opts;
+}
+
+interface PreparedSession {
+  model: ResolvedModel;
+  sessionId: string;
+  projectHash: string;
+  resumeFrom: SessionRef | undefined;
+  label: string | undefined;
+}
+
+/**
+ * Resolve resume state, then the coordinator model, then the session/project
+ * ids that everything downstream (transcript, budget, delegation) keys off
+ * of. Shared by both the headless and REPL branches of `cmdRun` so `-c` and
+ * `resume <id>` behave identically in either mode.
+ */
+async function prepareSession(
+  args: ParsedArgs,
+  home: string,
+  harness: Harness,
+): Promise<{ ok: true; value: PreparedSession } | { ok: false; message: string }> {
+  const resume = await resolveResume(args, home);
+  if (resume.kind === "error") return { ok: false, message: resume.message };
+
+  let explicitModel = args.model;
+  /** Set when the resumed session's model could not be matched in the registry. */
+  let unmatchedResumeModel: string | undefined;
+  if (!explicitModel && resume.kind === "ok") {
+    explicitModel = findRegisteredSelector(harness.models, resume.header.model);
+    if (!explicitModel) unmatchedResumeModel = resume.header.model;
+  }
+
+  let model: ResolvedModel;
+  try {
+    model = selectCoordinator(harness.config, harness.models, { explicit: explicitModel, security: args.security });
+  } catch (e) {
+    return { ok: false, message: (e as Error).message };
+  }
+
+  // The fallback is only knowable once the coordinator has been selected, so
+  // the warning is emitted here rather than at lookup time.
+  if (unmatchedResumeModel !== undefined) {
+    const notice = resumeModelSwitchNotice(unmatchedResumeModel, model);
+    if (notice) warn([notice]);
+  }
+
+  const label = args.agent ?? (resume.kind === "ok" ? resume.header.label : undefined);
+
+  if (resume.kind === "ok") {
+    if (model.engine === "openrouter") {
+      // Known gap: OpenRouterSession only adopts resumeFrom.sessionId for its
+      // own SessionRef — it never reads the transcript back into `messages`.
+      // Continuing the same transcript file is real; the model remembering
+      // the prior conversation is not. Say so rather than pretend it works.
+      process.stderr.write(
+        "braid: resuming an OpenRouter session continues the same transcript, but the " +
+          "OpenRouter engine does not currently rehydrate prior conversation history from " +
+          "resumeFrom — the model will not remember earlier turns in this resumed session.\n",
+      );
+    }
+    return {
+      ok: true,
+      value: { model, sessionId: resume.ref.sessionId, projectHash: resume.ref.projectHash, resumeFrom: resume.ref, label },
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      model,
+      sessionId: randomUUID(),
+      projectHash: computeProjectHash(args.cwd),
+      resumeFrom: undefined,
+      label,
     },
   };
 }
@@ -212,16 +539,12 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
         process.stderr.write("braid: --dangerously-allow-all is active; no tool call will be gated.\n");
       }
 
-      let model: ResolvedModel;
-      try {
-        model = selectCoordinator(harness.config, harness.models, {
-          explicit: args.model,
-          security: args.security,
-        });
-      } catch (e) {
-        process.stderr.write(`braid: ${(e as Error).message}\n`);
+      const prepared = await prepareSession(args, home, harness);
+      if (!prepared.ok) {
+        process.stderr.write(`braid: ${prepared.message}\n`);
         return 1;
       }
+      const { model, sessionId, projectHash, resumeFrom, label } = prepared.value;
 
       const now = new Date();
       const [{ skills, warnings: skillWarnings }, claudeMd, memory, env] = await Promise.all([
@@ -246,9 +569,6 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
         env,
       });
 
-      const sessionId = randomUUID();
-      const projectHash = computeProjectHash(args.cwd);
-
       const budget =
         model.engine === "openrouter"
           ? createSessionBudget({
@@ -258,6 +578,12 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
             })
           : undefined;
 
+      // NOTE: `startRepl` opens its own transcript and builds its own
+      // `SessionOpts`, so the session-id reconciliation the headless path below
+      // performs (see `trackSessionIdentity`) does not apply to it. The REPL
+      // will file its transcript under this id whatever the engine does with
+      // it; fixing that belongs in repl.ts, which must pass `sessionId` through
+      // to `startSession` and settle the id the same way.
       return await startRepl({
         harness,
         model,
@@ -269,7 +595,8 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
         home,
         skills,
         budget,
-        label: args.agent,
+        label,
+        resumeFrom,
       });
     } finally {
       await harness.dispose();
@@ -285,18 +612,13 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
       process.stderr.write("braid: --dangerously-allow-all is active; no tool call will be gated.\n");
     }
 
-    // Resolve the coordinator. Security sessions use a different coordinator
-    // because Anthropic models decline security work (SPEC 6.7).
-    let model: ResolvedModel;
-    try {
-      model = selectCoordinator(harness.config, harness.models, {
-        explicit: args.model,
-        security: args.security,
-      });
-    } catch (e) {
-      process.stderr.write(`braid: ${(e as Error).message}\n`);
+    const prepared = await prepareSession(args, home, harness);
+    if (!prepared.ok) {
+      process.stderr.write(`braid: ${prepared.message}\n`);
       return 1;
     }
+    const { model, sessionId, projectHash, resumeFrom, label } = prepared.value;
+    const isResuming = resumeFrom !== undefined;
 
     // Assemble context once. It is the session's byte-stable cache prefix, so
     // `now` is captured here and never re-read mid-session.
@@ -323,10 +645,6 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
       env,
     });
 
-    const sessionId = randomUUID();
-    const projectHash = computeProjectHash(args.cwd);
-    const ref: SessionRef = { sessionId, projectHash };
-
     const budget =
       model.engine === "openrouter"
         ? createSessionBudget({
@@ -336,15 +654,34 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
           })
         : undefined;
 
-    await writeSessionHeader({
-      sessionId,
-      projectHash,
-      model: model.id,
-      cwd: args.cwd,
-      startedAt: now.toISOString(),
-      label: args.agent,
-      homeDir: home,
-    });
+    // The session starts BEFORE anything is written to disk. Braid proposes an
+    // id (`sessionId`); the engine either adopts it or reports the one it
+    // really used on `session.ref` — see `trackSessionIdentity`. Writing the
+    // header first is what filed Anthropic transcripts under an id the Claude
+    // CLI had never seen.
+    const engine = harness.engines.get(model.engine);
+    const session = await engine.startSession(
+      coordinatorSessionOpts({
+        model,
+        system,
+        tools: harness.tools.map((t) => t.definition),
+        permissions,
+        cwd: args.cwd,
+        sessionId,
+        budget,
+        label,
+        resumeFrom,
+      }),
+    );
+
+    const identity = trackSessionIdentity(sessionId, session.ref, isResuming);
+
+    // The broker's parent ref carries the id children record as their
+    // `parentSessionId`, so it must be the same id the parent's transcript is
+    // filed under — otherwise every delegation edge points at a file that does
+    // not exist. It is a live object updated when the id settles; the broker
+    // reads it when a child spawns, which is strictly later.
+    const parentRef: SessionRef = { sessionId: identity.sessionId, projectHash };
 
     // Attach delegation before the first tool call: the broker needs the
     // session's ref, model, depth, and grant, none of which exist earlier.
@@ -355,27 +692,14 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
       models: harness.models,
       engines: harness.engines,
       agents,
-      parent: { ref, model, depth: 0, tools: toolDefs, permissions, label: args.agent },
+      parent: { ref: parentRef, model, depth: 0, tools: toolDefs, permissions, label },
       context: { cwd: args.cwd, homeDir: home, now, skills, claudeMd: claudeMd.chain, memoryIndex: memory.content, env },
       budget,
       onUsage: (record) => void appendUsage(record, home),
     });
-    const engine = harness.engines.get(model.engine);
-    const session = await engine.startSession({
-      model,
-      system,
-      tools: harness.tools.map((t) => t.definition),
-      permissions,
-      cwd: args.cwd,
-      depth: 0,
-      budget,
-      label: args.agent,
-    });
 
     // Attach the broker under the ENGINE's session id, not braid's: tool
-    // contexts are keyed by whatever id the engine stamps on its invocations,
-    // and the engine mints its own. Keying on braid's id silently yields an
-    // unattached context, which the Delegate tool reports as "unavailable".
+    // contexts are keyed by whatever id the engine stamps on its invocations.
     harness.contexts.attachDelegate(session.ref.sessionId, broker.delegate);
 
     // Interrupt cleanly on Ctrl-C rather than leaving a half-written transcript.
@@ -383,7 +707,38 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
     process.on("SIGINT", onSigint);
 
     const userInput = { type: "text" as const, text: args.prompt };
-    await appendTurnStart(projectHash, sessionId, userInput, home);
+
+    let opened = false;
+    /**
+     * Open the transcript, once, at the first moment the engine's id can no
+     * longer change: the first event of the first turn, by which point the
+     * Anthropic engine has already consumed the CLI's `system/init` message.
+     * Everything on disk — header, turns, events, ledger, delegation edges —
+     * is keyed off what this settles.
+     */
+    const openTranscript = async (): Promise<void> => {
+      if (opened) return;
+      opened = true;
+      warn(identity.settle());
+      parentRef.sessionId = identity.sessionId;
+      // Re-attach in case the engine reconciled its own id mid-turn: tool
+      // contexts are keyed by the id the engine stamps on invocations.
+      harness.contexts.attachDelegate(session.ref.sessionId, broker.delegate);
+      // On resume the header is already the first line of this transcript;
+      // writing it again would duplicate it.
+      if (!isResuming) {
+        await writeSessionHeader({
+          sessionId: identity.sessionId,
+          projectHash,
+          model: model.id,
+          cwd: args.cwd,
+          startedAt: now.toISOString(),
+          label,
+          homeDir: home,
+        });
+      }
+      await appendTurnStart(projectHash, identity.sessionId, userInput, home);
+    };
 
     let finalText = "";
     let stop = "";
@@ -393,7 +748,8 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
 
     try {
       for await (const ev of session.send(userInput)) {
-        await appendEvent(projectHash, sessionId, ev, home);
+        await openTranscript();
+        await appendEvent(projectHash, identity.sessionId, ev, home);
         if (args.outputFormat === "json") jsonEvents.push(ev);
 
         switch (ev.type) {
@@ -426,15 +782,18 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
       }
     } finally {
       process.off("SIGINT", onSigint);
-      await appendTurnEnd(projectHash, sessionId, (stop || "error") as StopReason, home);
+      // A turn that produced no event at all still gets a transcript: the
+      // header and the prompt are the record that this run happened.
+      await openTranscript();
+      await appendTurnEnd(projectHash, identity.sessionId, (stop || "error") as StopReason, home);
       await session.dispose();
     }
 
     await appendUsage(
       {
         ts: new Date().toISOString(),
-        sessionId,
-        label: args.agent,
+        sessionId: identity.sessionId,
+        label,
         engine: model.engine,
         model: model.id,
         tokensIn: totals.tokensIn,
@@ -445,10 +804,21 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
       home,
     );
 
+    const budgetLine = formatBudgetLine(budgetSnapshotFromBudget(budget));
+
     if (args.outputFormat === "json") {
       process.stdout.write(
         JSON.stringify(
-          { version, sessionId, model: model.id, engine: model.engine, stopReason: stop, text: finalText, usage: totals },
+          {
+            version,
+            sessionId: identity.sessionId,
+            model: model.id,
+            engine: model.engine,
+            stopReason: stop,
+            text: finalText,
+            usage: totals,
+            budget: budgetLine,
+          },
           null,
           2,
         ) + "\n",
@@ -458,7 +828,7 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
       const cost = sawCost ? ` · $${(totals.costUsd ?? 0).toFixed(4)}` : " · subscription";
       process.stderr.write(
         `\n[${model.alias} · ${totals.tokensIn} in / ${totals.tokensOut} out` +
-          `${totals.tokensCached ? ` · ${totals.tokensCached} cached` : ""}${cost} · ${stop}]\n`,
+          `${totals.tokensCached ? ` · ${totals.tokensCached} cached` : ""}${cost} · ${budgetLine} · ${stop}]\n`,
       );
     }
 
@@ -468,9 +838,10 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
   }
 }
 
-/** Exposed for `braid -c`: resolve the most recent session for this project. */
+/** Exposed for `braid -c`: the most recent ROOT session for this project.
+ *  Delegated sub-agents are skipped for the reasons in `mostRecentRootSession`. */
 export async function mostRecentSession(cwd: string, home = homedir()) {
-  return mostRecent(computeProjectHash(cwd), home);
+  return (await mostRecentRootSession(cwd, home)).entry;
 }
 
 export type { Harness };

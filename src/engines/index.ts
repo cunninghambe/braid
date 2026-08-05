@@ -42,7 +42,10 @@ export interface EngineDependencies {
    * Wiring for the Anthropic engine, when the caller wants the registry to
    * build it rather than passing a pre-built instance. Ignored when
    * `anthropic` is set. `{}` is meaningful: it selects every default,
-   * including the real Claude Agent SDK.
+   * including the real Claude Agent SDK — and, since `runTool` is supplied
+   * from `deps.runTool` below, the in-process MCP server that carries
+   * `Delegate` and any other tool the Claude Code CLI does not provide
+   * natively (SPEC §6.2).
    */
   anthropicDeps?: AnthropicEngineDeps;
 }
@@ -104,6 +107,13 @@ export function createEngineRegistry(deps: EngineDependencies): EngineRegistry {
     createOpenRouterEngine({ ...deps.openrouter, runTool: deps.runTool }),
   ];
   if (deps.anthropic) engines.push(deps.anthropic);
-  else if (deps.anthropicDeps) engines.push(createAnthropicEngine(deps.anthropicDeps));
+  else if (deps.anthropicDeps) {
+    // `runTool` first so an explicit `anthropicDeps.runTool` still wins. Both
+    // engines get the same runtime: that is what makes a tool braid supplies
+    // (Delegate above all) behave identically whichever engine is driving.
+    engines.push(
+      createAnthropicEngine({ runTool: deps.runTool, ...deps.anthropicDeps }),
+    );
+  }
   return new Registry(engines);
 }

@@ -228,6 +228,56 @@ describe("discoverMcpServers", () => {
     expect(result.servers[0]?.name).toBe("good");
     expect(result.warnings.length).toBeGreaterThanOrEqual(2);
   });
+
+  // ───────────────────────────────────────────────────────────────────────
+  // Per-server connect timeout override (braid extension, not part of
+  // Claude Code's shape — see McpServerConfigResolved in config.ts).
+  // ───────────────────────────────────────────────────────────────────────
+
+  it("parses a per-server connectTimeoutMs override", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        hetzner: { type: "stdio", command: "ssh", args: ["hetzner"], connectTimeoutMs: 45000 },
+      },
+    });
+
+    const result = await discoverMcpServers(cwd, homeDir);
+    expect(result.warnings).toEqual([]);
+    expect(result.servers.find((s) => s.name === "hetzner")?.connectTimeoutMs).toBe(45000);
+  });
+
+  it("warns and drops an invalid connectTimeoutMs without dropping the server", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        a: { type: "stdio", command: "node", connectTimeoutMs: "soon" },
+        b: { type: "stdio", command: "node", connectTimeoutMs: -5 },
+        c: { type: "stdio", command: "node", connectTimeoutMs: 0 },
+      },
+    });
+
+    const result = await discoverMcpServers(cwd, homeDir);
+    expect(result.servers).toHaveLength(3);
+    for (const s of result.servers) {
+      expect(s.connectTimeoutMs).toBeUndefined();
+    }
+    expect(result.warnings.length).toBe(3);
+    for (const w of result.warnings) {
+      expect(w).toContain("connectTimeoutMs");
+    }
+  });
+
+  it("leaves connectTimeoutMs unset when not present in the entry", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { plain: { type: "stdio", command: "node" } },
+    });
+    const result = await discoverMcpServers(cwd, homeDir);
+    expect(result.servers[0]).toEqual({
+      name: "plain",
+      transport: "stdio",
+      command: "node",
+      source: "project",
+    });
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -471,6 +521,108 @@ describe("createMcpRegistry", () => {
     expect(searchResult.output).toContain("mcp__big__tool_2");
   });
 
+  it("does not defer a realistic tool count that sits at or under the default threshold (40)", async () => {
+    // A big ssh-tunnelled toolbox realistically sized well past what's on
+    // this machine today (hetzner currently exposes 10) but still under the
+    // default deferLoadingAbove of 40.
+    const toolNames = [
+      "run_command",
+      "claude_start",
+      "claude_sessions",
+      "claude_output",
+      "claude_send",
+      "claude_kill",
+      "pm2",
+      "mcp_services",
+      "mcp_tools",
+      "mcp_call",
+    ];
+    const tools = Array.from({ length: 37 }, (_, i) => {
+      const base = toolNames[i % toolNames.length];
+      const suffix = Math.floor(i / toolNames.length);
+      const name = suffix === 0 ? base! : `${base}_${suffix}`;
+      return mockTool(name, { description: `${name} — realistic MCP tool description` });
+    });
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { hetzner: { type: "stdio", command: "ssh", args: ["hetzner"] } },
+    });
+    mock.listTools.mockResolvedValue({ tools });
+
+    const registry = await createMcpRegistry({ cwd, homeDir }); // default threshold: 40
+    const handlers = await registry.toolHandlers();
+
+    expect(handlers).toHaveLength(37);
+    expect(handlers.some((h) => h.definition.name === "McpToolSearch")).toBe(false);
+    for (const h of handlers) {
+      expect((h as { deferred?: boolean }).deferred).toBeUndefined();
+    }
+  });
+
+  it("defers correctly once a realistic single-server roster crosses the default threshold (40)", async () => {
+    const toolNames = [
+      "run_command",
+      "claude_start",
+      "claude_sessions",
+      "claude_output",
+      "claude_send",
+      "claude_kill",
+      "pm2",
+      "mcp_services",
+      "mcp_tools",
+      "mcp_call",
+    ];
+    // 43 tools on one server — comfortably past the default 40, the
+    // realistic-scale case this hardens (SPEC §6.13's deferLoadingAbove).
+    const tools = Array.from({ length: 43 }, (_, i) => {
+      const base = toolNames[i % toolNames.length];
+      const suffix = Math.floor(i / toolNames.length);
+      const name = suffix === 0 ? base! : `${base}_${suffix}`;
+      return mockTool(name, { description: `${name} — realistic MCP tool description` });
+    });
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { hetzner: { type: "stdio", command: "ssh", args: ["hetzner"] } },
+    });
+    mock.listTools.mockResolvedValue({ tools });
+
+    const registry = await createMcpRegistry({ cwd, homeDir }); // default threshold: 40
+    const handlers = await registry.toolHandlers();
+
+    const nonSearch = handlers.filter((h) => h.definition.name !== "McpToolSearch");
+    expect(nonSearch).toHaveLength(43);
+    expect(handlers).toHaveLength(44); // + McpToolSearch
+    for (const h of nonSearch) {
+      expect((h as { deferred?: boolean }).deferred).toBe(true);
+    }
+
+    // Every deferred handler is still directly callable by name (deferred
+    // schema injection never removes the handler from the dispatch table).
+    const pm2Handler = nonSearch.find((h) => h.definition.name === "mcp__hetzner__pm2")!;
+    expect(pm2Handler).toBeDefined();
+    mock.callTool.mockResolvedValueOnce({ content: [{ type: "text", text: "pm2 status ok" }] });
+    const sessionRef = { sessionId: "s", projectHash: "p" };
+    const ctx = {
+      cwd,
+      permissions: { check: () => ({ verdict: "allow" as const }), intersect: () => ({}) as never },
+      sessionRef,
+    };
+    const result = await pm2Handler.run({}, ctx);
+    expect(result).toEqual({ output: "pm2 status ok", isError: false });
+
+    // McpToolSearch finds tools by keyword across the deferred roster, and
+    // can select several exact names in one call.
+    const search = handlers.find((h) => h.definition.name === "McpToolSearch")!;
+    const claudeMatches = await search.run({ query: "claude", maxResults: 100 }, ctx);
+    expect(claudeMatches.output).toContain("mcp__hetzner__claude_start");
+    expect(claudeMatches.output).toContain("mcp__hetzner__claude_kill");
+
+    const selectMatches = await search.run(
+      { query: "select:mcp__hetzner__run_command,mcp__hetzner__mcp_call" },
+      ctx,
+    );
+    expect(selectMatches.output).toContain("mcp__hetzner__run_command");
+    expect(selectMatches.output).toContain("mcp__hetzner__mcp_call");
+  });
+
   it("does not defer when the tool count is at or below the threshold", async () => {
     await writeJson(join(cwd, ".mcp.json"), {
       mcpServers: { small: { type: "stdio", command: "node" } },
@@ -517,6 +669,80 @@ describe("createMcpRegistry", () => {
     await registry.dispose();
 
     expect(mock.close).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Connect timeout configurability (per-server override, registry default,
+// and the client's own built-in default) — hardening around the ssh-tunnelled
+// `hetzner` server, whose connect can legitimately take longer than a local
+// `node` server's.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("connect timeout configurability", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("uses a server's own connectTimeoutMs, overriding the registry-wide default", async () => {
+    vi.useFakeTimers();
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { slow: { type: "stdio", command: "node", connectTimeoutMs: 50 } },
+    });
+    // connect() never settles on its own — only the client's internal timer can end it.
+    mock.connect.mockImplementation(() => new Promise(() => {}));
+
+    const registry = await createMcpRegistry({ cwd, homeDir, connectTimeoutMs: 10_000 });
+    const handlersPromise = registry.toolHandlers();
+
+    await vi.advanceTimersByTimeAsync(60); // past the server's 50ms, nowhere near the 10s registry default
+    const handlers = await handlersPromise;
+
+    expect(handlers).toEqual([]);
+    expect(registry.warnings.some((w) => w.includes("slow") && w.includes("50ms"))).toBe(true);
+  });
+
+  it("falls back to the registry-wide connectTimeoutMs when a server sets none", async () => {
+    vi.useFakeTimers();
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { plain: { type: "stdio", command: "node" } },
+    });
+    mock.connect.mockImplementation(() => new Promise(() => {}));
+
+    const registry = await createMcpRegistry({ cwd, homeDir, connectTimeoutMs: 200 });
+    const handlersPromise = registry.toolHandlers();
+
+    await vi.advanceTimersByTimeAsync(250); // past the registry's 200ms override
+    const handlers = await handlersPromise;
+
+    expect(handlers).toEqual([]);
+    // The message names the 200ms registry override, not the client's own
+    // 30s built-in default — proof the registry-level value was threaded through.
+    expect(registry.warnings.some((w) => w.includes("plain") && w.includes("200ms"))).toBe(true);
+  });
+
+  it("a per-server connectTimeoutMs can also grant MORE time than the registry default", async () => {
+    vi.useFakeTimers();
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { patient: { type: "stdio", command: "ssh", args: ["hetzner"], connectTimeoutMs: 5_000 } },
+    });
+    // Simulate a slow-but-eventually-successful ssh handshake: resolves at 1s,
+    // which is past the registry's stingy 300ms default but well inside the
+    // server's own 5s allowance.
+    mock.connect.mockImplementation(
+      () => new Promise((resolve) => setTimeout(resolve, 1_000)),
+    );
+    mock.listTools.mockResolvedValue({ tools: [mockTool("run_command")] });
+
+    const registry = await createMcpRegistry({ cwd, homeDir, connectTimeoutMs: 300 });
+    const handlersPromise = registry.toolHandlers();
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    const handlers = await handlersPromise;
+
+    expect(handlers).toHaveLength(1);
+    expect(handlers[0]?.definition.name).toBe("mcp__patient__run_command");
+    expect(registry.warnings).toEqual([]);
   });
 });
 

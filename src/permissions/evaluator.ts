@@ -3,15 +3,56 @@
  *
  * Reuses Claude Code's own config format — `permissions.allow` / `deny` / `ask`
  * arrays in `.claude/settings.json` (+ `settings.local.json`, + user-level) —
- * so the user maintains exactly one permission config for both harnesses.
+ * so the user maintains exactly one permission config for both harnesses. That
+ * promise is only real if the rule syntax people actually write is the syntax
+ * this file implements, so the supported shapes are enumerated here and each
+ * one is pinned by a test built from a real settings file.
  *
- * Rule syntax:
- *   - Bare tool name, e.g. "Read", "mcp__opencode__opencode_run": matches any
- *     call to that tool regardless of input.
- *   - Tool + argument pattern, e.g. "Bash(git *)", "Read(src/**)": the
- *     parenthesized part is a glob matched against a tool-specific subject
- *     string (see `subjectFor`). `*` matches within one path/word segment
- *     (never crosses `/`); `**` matches across segments.
+ * ─── Rule syntax ────────────────────────────────────────────────────────────
+ *
+ *   Tool                     Bare name. Matches any call to that tool.
+ *                            e.g. `WebSearch`, `mcp__opencode__opencode_run`.
+ *
+ *   Tool(prefix:*)           Command-prefix rule. Matches any invocation whose
+ *                            subject BEGINS with `prefix` at a word boundary.
+ *                            `Bash(gh repo:*)` matches `gh repo list` and
+ *                            `gh repo view x`, but not `gh auth login`, not
+ *                            `gh repository`, and not `echo gh repo`.
+ *
+ *   Tool(glob)               Glob rule. `*` and `**` are wildcards; every other
+ *                            character is literal. `\` escapes the next
+ *                            character, so `\(`, `\)`, `\*` and `\\` are the
+ *                            way to write those literally (this is why real
+ *                            settings files contain `ollama.exe` spelled with
+ *                            doubled backslashes).
+ *
+ *   WebFetch(domain:host)    Host rule. Matches a fetch whose URL host is
+ *                            exactly `host`, case-insensitively.
+ *
+ * ─── Why the glob depends on the tool ───────────────────────────────────────
+ *
+ * A single `*` means "within one path segment" only when the subject IS a path.
+ * A command line is not a path and `/` is not a separator in it: under path
+ * semantics `Bash(git *)` silently stops matching at `git add src/cli/run.ts`,
+ * and — far worse — the deny rule `Bash(rm *)` stops matching `rm -rf /tmp/x`.
+ * So `subjectFor` classifies the subject (command / path / url / opaque) and
+ * the glob is compiled against that classification:
+ *
+ *   path      `*` -> [^/]*        `**` -> .*
+ *   otherwise `*` -> .*           `**` -> .*
+ *
+ * ─── Why matching depends on the bucket ─────────────────────────────────────
+ *
+ * A shell command line can carry several commands (`gh repo list && rm -rf /`).
+ * A rule that matches "the command line" would let the first clause vouch for
+ * the second. Command subjects are therefore split into their constituent
+ * commands and evaluated per clause, in the direction that is safe for the
+ * bucket the rule lives in:
+ *
+ *   allow ("permit" mode)    EVERY clause must match, and the line must not
+ *                            contain command substitution — otherwise the rule
+ *                            does not match and the call falls through to ask.
+ *   deny / ask ("restrict")  ANY clause matching is enough.
  *
  * Precedence at evaluation time is always deny > ask > allow > default("ask"),
  * regardless of which source file a rule came from. Merging across the three
@@ -42,6 +83,443 @@ function emptyRuleSet(): PermissionRuleSet {
   return { allow: [], deny: [], ask: [] };
 }
 
+/** Options that affect how patterns are interpreted. */
+export interface EvaluatorOptions {
+  /** Absolute home directory, so `Read(~/notes/**)` can resolve `~`. */
+  homeDir?: string;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Subjects — what a rule's pattern is actually matched against
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * How the subject string should be interpreted. This is what decides glob
+ * semantics and whether clause-splitting applies; see the header.
+ */
+export type SubjectKind = "command" | "path" | "url" | "opaque";
+
+interface Subject {
+  kind: SubjectKind;
+  value: string;
+}
+
+/**
+ * Tools whose `command` input is a shell command line. `Bash` is braid's own
+ * shell tool (named for rule parity, see tools/shell.ts); the others exist so
+ * that rules a user already wrote for Claude Code — which has shipped
+ * `PowerShell(...)` and `Shell(...)` rules — keep their intended meaning.
+ */
+const COMMAND_TOOLS: ReadonlySet<string> = new Set(["Bash", "Shell", "PowerShell", "Pwsh"]);
+
+/** Input fields that name a filesystem path, in priority order. */
+const PATH_FIELDS = ["file_path", "path", "notebook_path"] as const;
+
+/**
+ * Extracts the string a rule's pattern is matched against, and how to read it:
+ * shell tools match the `command` field, WebFetch matches its `url`, file tools
+ * match `file_path`/`path`/`notebook_path`, and everything else falls back to
+ * the whole stringified input.
+ */
+function subjectFor(toolName: string, input: unknown): Subject {
+  const obj =
+    typeof input === "object" && input !== null ? (input as Record<string, unknown>) : undefined;
+
+  if (COMMAND_TOOLS.has(toolName) && obj) {
+    const command = obj["command"];
+    if (typeof command === "string") return { kind: "command", value: command };
+  }
+  if (toolName === "WebFetch" && obj) {
+    const url = obj["url"];
+    if (typeof url === "string") return { kind: "url", value: url };
+  }
+  if (obj) {
+    for (const field of PATH_FIELDS) {
+      const value = obj[field];
+      if (typeof value === "string") return { kind: "path", value: normalizePath(value) };
+    }
+  }
+
+  let text: string;
+  try {
+    text = JSON.stringify(input) ?? String(input);
+  } catch {
+    text = String(input);
+  }
+  return { kind: "opaque", value: text };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Path normalization
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Puts a path into one canonical spelling so a rule and a call can be compared
+ * at all. Backslashes become `/`; runs of separators collapse (which is what
+ * turns Claude Code's absolute-path marker in `Read(//c//**)` into `/c/**`);
+ * and a leading drive is folded to the lowercase `/c` form so the Windows
+ * spelling `C:/Users/x` and the msys spelling `/c/Users/x` are the same path.
+ *
+ * Only the drive letter is case-folded. Folding the whole path would make
+ * `Read(**\/Secret.txt)` match `secret.txt`, which is a permission change, not
+ * a normalization.
+ */
+function normalizePath(input: string): string {
+  const slashed = input.replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+  const drive = /^([A-Za-z]):(?=\/|$)/.exec(slashed);
+  if (drive) return `/${(drive[1] as string).toLowerCase()}${slashed.slice(2)}`;
+  const msys = /^\/([A-Za-z])(?=\/|$)/.exec(slashed);
+  if (msys) return `/${(msys[1] as string).toLowerCase()}${slashed.slice(2)}`;
+  return slashed;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Pattern compilation
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Sentinels standing in for wildcards while a pattern is normalized as text.
+ * They are control characters that cannot occur in a hand-written rule, so
+ * after tokenizing, "is this `*` a wildcard or a literal the user escaped?" is
+ * answerable by looking at a single character.
+ */
+const GLOBSTAR = "\u0000";
+const STAR = "\u0001";
+
+/** Regex metacharacters that must be escaped when emitting a literal run. */
+const REGEX_SPECIAL = /[.*+?^${}()|[\]\\]/g;
+
+function escapeLiteral(text: string): string {
+  return text.replace(REGEX_SPECIAL, "\\$&");
+}
+
+/**
+ * True when a pattern contains a Windows-style path, in which case every `\`
+ * is a path separator rather than an escape.
+ *
+ * Without this test, treating `\` as an escape silently guts Windows-spelled
+ * rules: `Bash(C:\Windows\System32\*)` tokenizes to `C:WindowsSystem32*` and
+ * matches nothing. That failure is *silent* and, on a deny rule, fails OPEN —
+ * so the ambiguity between "escape" and "separator" is resolved in favor of
+ * the interpretation that cannot silently disarm a deny.
+ */
+const WINDOWS_PATHY = /[A-Za-z]:\\|\\\\/;
+
+/** Applies `\` escapes and replaces wildcards with sentinels. */
+function tokenize(pattern: string): string {
+  const escapesActive = !WINDOWS_PATHY.test(pattern);
+  // In a Windows path both spellings mean the same separator: authors write
+  // `C:\Windows\*` by hand and `C:\\Windows\\*` when escaping for JSON. Once
+  // escapes are off, collapse runs so the two compile identically.
+  if (!escapesActive) pattern = pattern.replace(/\\{2,}/g, "\\");
+  let out = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i];
+    if (c === undefined) continue;
+    if (c === "\\" && escapesActive) {
+      const next = pattern[i + 1];
+      if (next !== undefined) {
+        out += next;
+        i += 1;
+        continue;
+      }
+      out += "\\"; // trailing lone backslash: literal
+      continue;
+    }
+    if (c === "*") {
+      if (pattern[i + 1] === "*") {
+        out += GLOBSTAR;
+        i += 1;
+        continue;
+      }
+      out += STAR;
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+/**
+ * Applies `\` escapes only — used for the literal prefix of a `prefix:*` rule.
+ *
+ * Skips escape processing for Windows-style paths for the same reason
+ * `tokenize` does: in `Bash(& "C:\Tools\app.exe":*)` every `\` is a separator,
+ * and consuming them as escapes leaves the unmatchable `C:Toolsapp.exe`.
+ */
+function unescapeLiteral(pattern: string): string {
+  if (WINDOWS_PATHY.test(pattern)) return pattern.replace(/\\{2,}/g, "\\");
+  let out = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i];
+    if (c === undefined) continue;
+    if (c === "\\" && i + 1 < pattern.length) {
+      out += pattern[i + 1] as string;
+      i += 1;
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+/**
+ * Emits a literal run.
+ *
+ * For a command subject, a run of whitespace in the pattern becomes `\s+`.
+ * A literal single space would otherwise let a tab defeat the rule:
+ * `Bash(rm *)` compiled to `^rm\ .*$` denies `rm -rf x` but not `rm\t-rf x`,
+ * which is a one-keystroke bypass of a deny rule.
+ */
+function emitLiteral(literal: string, kind: SubjectKind): string {
+  if (kind !== "command") return escapeLiteral(literal);
+  return literal
+    .split(/[ \t]+/)
+    .map(escapeLiteral)
+    .join("\\s+");
+}
+
+function tokenizedToRegExp(tokenized: string, kind: SubjectKind): RegExp {
+  // `*` is segment-local only for paths; in a command line, a URL or a JSON
+  // blob there are no segments to stay inside of.
+  const starSource = kind === "path" ? "[^/]*" : ".*";
+  let out = "";
+  let literal = "";
+  for (const ch of tokenized) {
+    if (ch === GLOBSTAR || ch === STAR) {
+      out += emitLiteral(literal, kind);
+      literal = "";
+      out += ch === GLOBSTAR ? ".*" : starSource;
+      continue;
+    }
+    literal += ch;
+  }
+  out += emitLiteral(literal, kind);
+  return new RegExp(`^${out}$`);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Shell command decomposition
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Splits a command line into the commands it will actually run.
+ *
+ * Separators are `&&`, `||`, `|`, `;`, newline, and a bare `&`, honoring
+ * single and double quotes.
+ *
+ * A bare `&` is a separator EXCEPT in PowerShell call-operator position — the
+ * first non-whitespace character of a clause, as in `& "C:\...\app.exe"` —
+ * where it introduces the command rather than terminating one. Anywhere else
+ * it backgrounds: `/bin/bash -c` is what the shell tool spawns off Windows
+ * (tools/shell.ts), so `gh repo list & <anything>` runs BOTH commands. Treating
+ * it as a non-separator let an allow rule vouch for a clause it had never
+ * matched — precisely the failure clause-splitting exists to prevent.
+ */
+function splitCommand(command: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | undefined;
+
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i] as string;
+
+    if (quote !== undefined) {
+      current += c;
+      if (c === "\\" && quote === '"' && i + 1 < command.length) {
+        current += command[i + 1] as string;
+        i += 1;
+        continue;
+      }
+      if (c === quote) quote = undefined;
+      continue;
+    }
+
+    if (c === '"' || c === "'") {
+      quote = c;
+      current += c;
+      continue;
+    }
+    if (c === "\\" && i + 1 < command.length) {
+      current += c + (command[i + 1] as string);
+      i += 1;
+      continue;
+    }
+    if (c === "\n" || c === ";") {
+      parts.push(current);
+      current = "";
+      continue;
+    }
+    if (c === "&" || c === "|") {
+      if (command[i + 1] === c) {
+        i += 1;
+        parts.push(current);
+        current = "";
+        continue;
+      }
+      if (c === "&" && current.trim().length === 0) {
+        // PowerShell call operator: `& "C:\path\app.exe"` — introduces the
+        // command, does not terminate one.
+        current += c;
+        continue;
+      }
+      parts.push(current);
+      current = "";
+      continue;
+    }
+    current += c;
+  }
+  parts.push(current);
+
+  return parts.map((p) => p.trim()).filter((p) => p.length > 0);
+}
+
+/**
+ * True when the line contains command substitution — `$(...)`, a backtick, or
+ * bash process substitution `<(...)` / `>(...)` — outside single quotes.
+ *
+ * The substituted text runs as its own command and is not visible to any rule,
+ * so an allow rule must not vouch for a line containing one. Process
+ * substitution is included because `/bin/bash -c` is what the shell tool
+ * spawns off Windows: `gh repo view <(anything)` executes `anything`, and
+ * omitting it let an allow rule cover a command it never saw.
+ */
+function hasCommandSubstitution(command: string): boolean {
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i] as string;
+    if (quote === "'") {
+      if (c === "'") quote = undefined;
+      continue;
+    }
+    if (quote === '"') {
+      if (c === "\\") {
+        i += 1;
+        continue;
+      }
+      if (c === '"') {
+        quote = undefined;
+        continue;
+      }
+    } else {
+      if (c === "'" || c === '"') {
+        quote = c;
+        continue;
+      }
+      if (c === "\\") {
+        i += 1;
+        continue;
+      }
+    }
+    if (c === "`") return true;
+    if (c === "$" && command[i + 1] === "(") return true;
+    if ((c === "<" || c === ">") && command[i + 1] === "(") return true;
+  }
+  return false;
+}
+
+/** Characters whose presence in a pattern means the author wrote the operators on purpose. */
+const OPERATOR_CHARS = /[&|;\n]/;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Matchers
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Which direction a rule is being asked to match in.
+ *
+ * `permit` is used for `allow` (the rule is being asked to vouch for the call,
+ * so it must cover all of it); `restrict` is used for `deny` and `ask` (the
+ * rule is being asked whether any part of the call is caught).
+ */
+type MatchMode = "permit" | "restrict";
+
+type Predicate = (value: string) => boolean;
+
+interface Matcher {
+  test(value: string, mode: MatchMode): boolean;
+}
+
+function prefixPredicate(prefix: string, kind: SubjectKind): Predicate {
+  // A prefix is a whole word (or a whole path segment): `gh repo` must not
+  // match `gh repository`, and `src` must not match `srcgen/a.ts`.
+  const boundary = kind === "command" ? /\s/ : kind === "path" ? /\// : undefined;
+  const openEnded =
+    boundary === undefined ||
+    (kind === "command" ? /\s$/.test(prefix) : prefix.endsWith("/")) ||
+    prefix.length === 0;
+
+  return (value: string): boolean => {
+    if (!value.startsWith(prefix)) return false;
+    if (value.length === prefix.length) return true;
+    if (openEnded) return true;
+    return (boundary as RegExp).test(value.charAt(prefix.length));
+  };
+}
+
+function domainPredicate(host: string): Predicate {
+  const wanted = host.trim().toLowerCase();
+  return (value: string): boolean => {
+    try {
+      return new URL(value).hostname.toLowerCase() === wanted;
+    } catch {
+      return false;
+    }
+  };
+}
+
+/** A matcher for a non-command subject: the predicate sees the whole subject. */
+function plainMatcher(predicate: Predicate): Matcher {
+  return { test: (value) => predicate(value) };
+}
+
+/** A matcher for a command subject: clause-aware, and direction-sensitive. */
+function commandLineMatcher(predicate: Predicate, splittable: boolean): Matcher {
+  return {
+    test(value: string, mode: MatchMode): boolean {
+      if (!splittable) return predicate(value);
+      const clauses = splitCommand(value);
+      if (clauses.length === 0) return false;
+      if (mode === "restrict") return clauses.some(predicate);
+      if (hasCommandSubstitution(value)) return false;
+      return clauses.every(predicate);
+    },
+  };
+}
+
+/** Compiles one rule pattern for one subject kind. */
+function compilePattern(pattern: string, kind: SubjectKind, homeDir: string | undefined): Matcher {
+  if (kind === "url" && pattern.startsWith("domain:")) {
+    return plainMatcher(domainPredicate(pattern.slice("domain:".length)));
+  }
+
+  const splittable = kind === "command" && !OPERATOR_CHARS.test(pattern);
+
+  if (pattern.endsWith(":*")) {
+    let prefix = unescapeLiteral(pattern.slice(0, -2));
+    if (kind === "path") prefix = normalizePath(expandHome(prefix, homeDir));
+    else if (kind === "command") prefix = prefix.replace(/\s+$/, "");
+    const predicate = prefixPredicate(prefix, kind);
+    return kind === "command" ? commandLineMatcher(predicate, splittable) : plainMatcher(predicate);
+  }
+
+  let tokenized = tokenize(pattern);
+  if (kind === "path") tokenized = normalizePath(expandHome(tokenized, homeDir));
+  const regex = tokenizedToRegExp(tokenized, kind);
+  const predicate: Predicate = (value) => regex.test(value);
+  return kind === "command" ? commandLineMatcher(predicate, splittable) : plainMatcher(predicate);
+}
+
+/** Resolves a leading `~` in a path pattern, Claude Code style. */
+function expandHome(pattern: string, homeDir: string | undefined): string {
+  if (homeDir === undefined) return pattern;
+  if (pattern === "~") return homeDir;
+  if (pattern.startsWith("~/") || pattern.startsWith("~\\")) {
+    return `${homeDir}/${pattern.slice(2)}`;
+  }
+  return pattern;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Rule parsing
 // ─────────────────────────────────────────────────────────────────────────────
@@ -51,81 +529,42 @@ interface ParsedRule {
   raw: string;
   toolName: string;
   /** Undefined when the rule is bare (no parens) — matches any input. */
-  patternRegex: RegExp | undefined;
+  pattern: string | undefined;
+  /** Lazily compiled per subject kind; there are only four, so this is bounded. */
+  compiled: Map<SubjectKind, Matcher>;
+  homeDir: string | undefined;
 }
 
 /** Splits "Tool(pattern)" into ("Tool", "pattern"); "Tool" alone yields no pattern. */
 const RULE_SHAPE = /^([^()]+?)(?:\((.*)\))?$/;
 
-function parseRule(raw: string): ParsedRule {
+function parseRule(raw: string, homeDir: string | undefined): ParsedRule {
   const trimmed = raw.trim();
   const match = RULE_SHAPE.exec(trimmed);
   if (!match) {
-    return { raw, toolName: trimmed, patternRegex: undefined };
+    return { raw, toolName: trimmed, pattern: undefined, compiled: new Map(), homeDir };
   }
-  const toolName = (match[1] ?? trimmed).trim();
-  const pattern = match[2];
   return {
     raw,
-    toolName,
-    patternRegex: pattern !== undefined ? globToRegExp(pattern) : undefined,
+    toolName: (match[1] ?? trimmed).trim(),
+    pattern: match[2],
+    compiled: new Map(),
+    homeDir,
   };
 }
 
-/** Regex-special characters that must be escaped when translating a glob literally. */
-const REGEX_SPECIAL_CHARS = new Set([".", "+", "^", "$", "{", "}", "(", ")", "|", "[", "]", "\\"]);
-
-/**
- * Translates a glob-style pattern into a RegExp: `*` matches within a segment
- * (any run of characters not containing `/`), `**` matches across segments
- * (any run of characters, including `/`). Everything else is matched literally.
- */
-function globToRegExp(glob: string): RegExp {
-  let out = "";
-  for (let i = 0; i < glob.length; i++) {
-    const c = glob[i];
-    if (c === undefined) continue;
-    if (c === "*") {
-      if (glob[i + 1] === "*") {
-        out += ".*";
-        i += 1;
-      } else {
-        out += "[^/]*";
-      }
-      continue;
-    }
-    out += REGEX_SPECIAL_CHARS.has(c) ? `\\${c}` : c;
-  }
-  return new RegExp(`^${out}$`);
+function matcherFor(rule: ParsedRule, kind: SubjectKind): Matcher {
+  const cached = rule.compiled.get(kind);
+  if (cached) return cached;
+  const built = compilePattern(rule.pattern as string, kind, rule.homeDir);
+  rule.compiled.set(kind, built);
+  return built;
 }
 
-/**
- * Extracts the string a rule's glob pattern is matched against, per SPEC §6.5:
- * Bash/Shell rules match the `command` field; file tools match `file_path` or
- * `path`; everything else matches the whole stringified input.
- */
-function subjectFor(toolName: string, input: unknown): string {
-  const obj =
-    typeof input === "object" && input !== null ? (input as Record<string, unknown>) : undefined;
-
-  if ((toolName === "Bash" || toolName === "Shell") && obj && typeof obj["command"] === "string") {
-    return obj["command"];
-  }
-  if (obj) {
-    if (typeof obj["file_path"] === "string") return obj["file_path"];
-    if (typeof obj["path"] === "string") return obj["path"];
-  }
-  try {
-    return JSON.stringify(input) ?? String(input);
-  } catch {
-    return String(input);
-  }
-}
-
-function ruleMatches(rule: ParsedRule, toolName: string, input: unknown): boolean {
+function ruleMatches(rule: ParsedRule, toolName: string, subject: Subject, mode: MatchMode): boolean {
   if (rule.toolName !== toolName) return false;
-  if (!rule.patternRegex) return true;
-  return rule.patternRegex.test(subjectFor(toolName, input));
+  if (rule.pattern === undefined) return true;
+  return matcherFor(rule, subject.kind).test(subject.value, mode);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -138,11 +577,11 @@ interface ParsedRuleSet {
   ask: ParsedRule[];
 }
 
-function parseRuleSet(rules: PermissionRuleSet): ParsedRuleSet {
+function parseRuleSet(rules: PermissionRuleSet, homeDir: string | undefined): ParsedRuleSet {
   return {
-    allow: rules.allow.map(parseRule),
-    deny: rules.deny.map(parseRule),
-    ask: rules.ask.map(parseRule),
+    allow: rules.allow.map((r) => parseRule(r, homeDir)),
+    deny: rules.deny.map((r) => parseRule(r, homeDir)),
+    ask: rules.ask.map((r) => parseRule(r, homeDir)),
   };
 }
 
@@ -162,14 +601,16 @@ class Evaluator implements PermissionEvaluator {
       };
     }
 
+    const subject = subjectFor(toolName, input);
+
     for (const rule of this.rules.deny) {
-      if (ruleMatches(rule, toolName, input)) return { verdict: "deny", rule: rule.raw };
+      if (ruleMatches(rule, toolName, subject, "restrict")) return { verdict: "deny", rule: rule.raw };
     }
     for (const rule of this.rules.ask) {
-      if (ruleMatches(rule, toolName, input)) return { verdict: "ask", rule: rule.raw };
+      if (ruleMatches(rule, toolName, subject, "restrict")) return { verdict: "ask", rule: rule.raw };
     }
     for (const rule of this.rules.allow) {
-      if (ruleMatches(rule, toolName, input)) return { verdict: "allow", rule: rule.raw };
+      if (ruleMatches(rule, toolName, subject, "permit")) return { verdict: "allow", rule: rule.raw };
     }
     return { verdict: "ask" };
   }
@@ -188,8 +629,12 @@ class Evaluator implements PermissionEvaluator {
 }
 
 /** Pure constructor for testing: build an evaluator directly from a rule set. */
-export function createEvaluator(rules: PermissionRuleSet): PermissionEvaluator {
-  return new Evaluator(parseRuleSet(rules), undefined);
+export function createEvaluator(
+  rules: PermissionRuleSet,
+  options: EvaluatorOptions = {},
+): PermissionEvaluator {
+  const homeDir = options.homeDir === undefined ? undefined : normalizePath(options.homeDir);
+  return new Evaluator(parseRuleSet(rules, homeDir), undefined);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -217,6 +662,19 @@ function mergeRuleSets(sources: PermissionRuleSet[]): PermissionRuleSet {
 /** `~/.claude/settings.json` */
 export function userSettingsPath(homeDir: string): string {
   return join(homeDir, ".claude", "settings.json");
+}
+
+/**
+ * `~/.claude/settings.local.json` — the user-level personal layer.
+ *
+ * This is where Claude Code persists an "always allow" answered at the prompt
+ * with user scope, so on a real machine it is usually the file with the MOST
+ * rules in it. Omitting it does not degrade gracefully: it makes the user's
+ * entire standing permission config invisible while every other layer keeps
+ * working, which looks exactly like a rule-syntax bug and hides behind one.
+ */
+export function userLocalSettingsPath(homeDir: string): string {
+  return join(homeDir, ".claude", "settings.local.json");
 }
 
 /** `<project>/.claude/settings.json` */
@@ -282,15 +740,20 @@ async function readRuleSet(filePath: string): Promise<PermissionRuleSet> {
 }
 
 /**
- * Loads and merges permission rules from the three Claude Code settings
- * locations (later wins): `~/.claude/settings.json`,
+ * Loads and merges permission rules from the four Claude Code settings
+ * locations, in Claude Code's own precedence order (later wins):
+ * `~/.claude/settings.json`, `~/.claude/settings.local.json`,
  * `<project>/.claude/settings.json`, `<project>/.claude/settings.local.json`.
+ *
+ * Project layers outrank user layers, and within each scope the `.local` file
+ * — personal and not checked in — outranks the shared one.
  */
 export async function loadPermissions(cwd: string, homeDir: string): Promise<PermissionEvaluator> {
   const sources = await Promise.all([
     readRuleSet(userSettingsPath(homeDir)),
+    readRuleSet(userLocalSettingsPath(homeDir)),
     readRuleSet(projectSettingsPath(cwd)),
     readRuleSet(projectLocalSettingsPath(cwd)),
   ]);
-  return createEvaluator(mergeRuleSets(sources));
+  return createEvaluator(mergeRuleSets(sources), { homeDir });
 }

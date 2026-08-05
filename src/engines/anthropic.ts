@@ -16,14 +16,13 @@
  *    token. A failure to authenticate surfaces as a normal
  *    `{type:"error", error:{code:"auth"}}` event, never a credential prompt.
  *    `anthropic.test.ts` asserts this by scanning this file.
- *  - **Native tools, not braid's.** Unlike the OpenRouter engine, this engine
- *    does not re-implement Read/Edit/Bash/Glob/Grep — Claude keeps the SDK's own
- *    preset (`tools: {type:"preset", preset:"claude_code"}`). Those semantics are
- *    the parity *reference* the OpenRouter tool runtime was written against, so
- *    substituting braid's copies here would be a regression. `SessionOpts.tools`
- *    is therefore not a tool *definition* list on this side; the session's grant
- *    is still enforced, because `opts.permissions` is the already-intersected
- *    evaluator and every call passes through it via `canUseTool`.
+ *  - **Native tools kept, missing tools injected.** Unlike the OpenRouter engine,
+ *    this engine does not re-implement Read/Edit/Bash/Glob/Grep — Claude keeps
+ *    the SDK's own preset (`tools: {type:"preset", preset:"claude_code"}`). Those
+ *    semantics are the parity *reference* the OpenRouter tool runtime was written
+ *    against, so substituting braid's copies here would be a regression. What the
+ *    CLI does *not* have — `Delegate` above all — is injected through an
+ *    in-process MCP server (SPEC §6.2); see "Injected tools" below.
  *  - **One permission config.** `canUseTool` delegates to
  *    `opts.permissions.check()`, the same evaluator the OpenRouter engine uses,
  *    so a single `settings.json` governs both engines identically. `ask` is a
@@ -33,7 +32,42 @@
  *    inventing one would corrupt the ledger's metered/subscription distinction.
  *  - **`send()` never throws.** Every path terminates the event stream with a
  *    `done` event, mirroring the OpenRouter engine's failure discipline.
- *  - **No sibling imports.** `../types.js`, node builtins, and the SDK only.
+ *  - **No sibling imports.** `../types.js`, node builtins, the Agent SDK, and
+ *    `@modelcontextprotocol/sdk` (for the injected server) only. The one
+ *    `./openrouter.js` import is `import type` — erased at compile time, so the
+ *    OpenRouter engine is never loaded on this path; it exists so `RunToolFn`
+ *    has exactly one definition rather than two that must be kept in sync.
+ *
+ * ── Injected tools (SPEC §6.2) ──────────────────────────────────────────────
+ *
+ * `SessionOpts.tools` is the session's grant. Tools the CLI already provides
+ * are left alone; the rest are exposed to Claude through an **in-process MCP
+ * server** handed to the SDK as `Options.mcpServers`, and executed by the same
+ * `runTool` the OpenRouter engine uses. Verified against
+ * `@anthropic-ai/claude-agent-sdk@0.3.222` (claudeCodeVersion 2.1.222):
+ *
+ *  - `Options.mcpServers` accepts `{ type: "sdk", name, instance }`
+ *    (`McpSdkServerConfigWithInstance`). The SDK's `Query.connectSdkMcpServer`
+ *    calls `instance.connect(transport)` with an in-memory transport and
+ *    forwards JSON-RPC over the CLI control channel; it never inspects the
+ *    instance further, so a low-level `@modelcontextprotocol/sdk` `Server`
+ *    serves. We use one deliberately: the SDK's own `createSdkMcpServer`/`tool`
+ *    helpers take a **Zod raw shape** and convert it to JSON Schema, and braid's
+ *    `ToolDefinition.inputSchema` is already JSON Schema. Round-tripping it
+ *    through Zod would be lossy; the low-level server publishes it verbatim.
+ *  - The CLI advertises those tools as `mcp__<server>__<tool>`, so `Delegate`
+ *    reaches the model as `mcp__braid__Delegate`. `Options.toolAliases` maps the
+ *    bare braid name onto it, so a model that emits `Delegate` (which is what
+ *    braid's system prompt calls it) still routes correctly.
+ *  - `canUseTool` fires for injected tools too, with the prefixed name; it is
+ *    mapped back to the braid name before the evaluator sees it, so one rule
+ *    (`Delegate`, `mcp__opencode__*`) governs both engines. The evaluator runs
+ *    again inside `runTool` — same evaluator, same name, same verdict, so the
+ *    second gate can never turn an allow into a spurious denial.
+ *  - The call's provider-assigned id arrives as
+ *    `params._meta["claudecode/toolUseId"]` and becomes
+ *    `ToolInvocation.toolCallId`, which is what populates `spawnedBy` on a
+ *    delegated child.
  */
 
 import { createHash, randomUUID } from "node:crypto";
@@ -64,9 +98,12 @@ import type {
   SessionOpts,
   SessionRef,
   StopReason,
+  ToolDefinition,
   TurnUsage,
   UserInput,
 } from "../types.js";
+// Type-only: erased at compile time, so this never loads the OpenRouter engine.
+import type { RunToolFn, ToolInvocation } from "./openrouter.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Injected dependencies
@@ -98,7 +135,39 @@ export interface AnthropicEngineDeps {
   pathToClaudeCodeExecutable?: string;
   /** Extra roots the CLI may read (the `--add-dir` equivalent). */
   additionalDirectories?: string[];
-  /** Braid-injected MCP servers, e.g. the in-process `delegate` tool (§6.7). */
+  /**
+   * Shared tool runtime — the same function the OpenRouter engine takes.
+   *
+   * This is what makes `SessionOpts.tools` mean anything on this side. Without
+   * it the engine has nothing to execute an injected tool *with*, so it injects
+   * nothing and the session runs on Claude's native tools alone (which is the
+   * pre-§6.2 behaviour, and still a correct — if reduced — session).
+   */
+  runTool?: RunToolFn;
+  /**
+   * Does the CLI already provide a tool by this name?  Such tools are left to
+   * the CLI and never injected, because the native implementations are the
+   * parity reference braid's own copies were written against.
+   *
+   * The default answers yes for `NATIVE_TOOL_NAMES`, and — when
+   * `settingSources` includes `"user"` or `"project"` — also for anything
+   * named `mcp__…`, because those are the very settings files braid's own MCP
+   * discovery reads (`~/.claude.json`, `<project>/.mcp.json`), so the CLI
+   * connects the same servers itself. Verified live on 2026-08-05: with
+   * `settingSources: ["user", "project"]` the CLI's `system/init` reported the
+   * `hetzner` and `opencode` servers connected; with `settingSources: []` it
+   * reported neither, and braid's copies are then injected instead.
+   */
+  isNativeTool?: (name: string) => boolean;
+  /**
+   * Name of the in-process MCP server carrying the injected tools. Becomes the
+   * `mcp__<name>__<tool>` prefix Claude sees. Default `"braid"`.
+   */
+  injectedServerName?: string;
+  /**
+   * Extra MCP servers to hand the SDK. The injected-tool server is added to
+   * this map under `injectedServerName` and wins on a key collision.
+   */
   mcpServers?: Record<string, SdkMcpServerConfig>;
   /** Native sub-agent definitions for Claude-model delegation (§6.2). */
   agents?: Record<string, SdkAgentDefinition>;
@@ -110,6 +179,145 @@ export interface AnthropicEngineDeps {
   permissionMode?: SdkPermissionMode;
   /** CLI stderr sink, for `braid doctor` style diagnostics. */
   stderr?: (data: string) => void;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Injected tools
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Default `mcp__<name>__…` prefix for the in-process server. */
+const DEFAULT_INJECTED_SERVER = "braid";
+
+/** Version reported to the CLI on MCP `initialize`. Cosmetic. */
+const INJECTED_SERVER_VERSION = "1.0.0";
+
+/**
+ * Tool names the bundled Claude Code CLI provides on its own.
+ *
+ * Captured from `system/init.tools` of `@anthropic-ai/claude-agent-sdk@0.3.222`
+ * (claudeCodeVersion 2.1.222) on 2026-08-05, with the `mcp__…` entries removed
+ * — those come from the user's configured servers, not from the CLI, and are
+ * handled by the `mcp__` rule in `defaultIsNativeTool` instead. A few names the
+ * CLI ships but this install did not advertise (`BashOutput`, `KillShell`,
+ * `MultiEdit`, `TodoWrite`, `SlashCommand`) are included so a braid tool of
+ * that name would defer to the native one rather than shadow it.
+ *
+ * This is a snapshot, not a contract: a CLI upgrade can change it. It is only
+ * ever used to *skip* injection, so the failure mode of a stale entry is a
+ * braid tool that silently does not reach Claude — override `isNativeTool` if
+ * that ever bites.
+ */
+export const NATIVE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "Artifact",
+  "AskUserQuestion",
+  "Bash",
+  "BashOutput",
+  "CronCreate",
+  "CronDelete",
+  "CronList",
+  "DesignSync",
+  "Edit",
+  "EnterPlanMode",
+  "EnterWorktree",
+  "ExitPlanMode",
+  "ExitWorktree",
+  "Glob",
+  "Grep",
+  "KillShell",
+  "ListMcpResourcesTool",
+  "Monitor",
+  "MultiEdit",
+  "NotebookEdit",
+  "PowerShell",
+  "PushNotification",
+  "Read",
+  "ReadMcpResourceDirTool",
+  "ReadMcpResourceTool",
+  "RemoteTrigger",
+  "ReportFindings",
+  "ScheduleWakeup",
+  "SendMessage",
+  "Skill",
+  "SlashCommand",
+  "Task",
+  "TaskCreate",
+  "TaskGet",
+  "TaskList",
+  "TaskOutput",
+  "TaskStop",
+  "TaskUpdate",
+  "TodoWrite",
+  "ToolSearch",
+  "WebFetch",
+  "WebSearch",
+  "Workflow",
+  "Write",
+]);
+
+/** A tool braid hands to Claude through the in-process MCP server. */
+interface InjectedTool {
+  /** braid's own name — what permission rules and `runTool` are keyed on. */
+  braidName: string;
+  /** What the model sees: `mcp__<server>__<braidName>`. */
+  exposedName: string;
+  definition: ToolDefinition;
+}
+
+/** See `AnthropicEngineDeps.isNativeTool`. */
+export function defaultIsNativeTool(
+  settingSources: readonly SdkSettingSource[],
+): (name: string) => boolean {
+  const cliLoadsSharedMcp =
+    settingSources.includes("user") || settingSources.includes("project");
+  return (name) =>
+    NATIVE_TOOL_NAMES.has(name) || (cliLoadsSharedMcp && name.startsWith("mcp__"));
+}
+
+/** MCP server names are `[a-zA-Z0-9_-]`; anything else becomes `_`. */
+function sanitizeServerName(name: string): string {
+  const cleaned = name.replace(/[^a-zA-Z0-9_-]/g, "_");
+  return cleaned.length > 0 ? cleaned : DEFAULT_INJECTED_SERVER;
+}
+
+/**
+ * The slice of `@modelcontextprotocol/sdk` the injected server needs, loaded on
+ * demand so a session with nothing to inject never pays for the import.
+ */
+interface McpServerKit {
+  Server: typeof import("@modelcontextprotocol/sdk/server/index.js").Server;
+  ListToolsRequestSchema: typeof import("@modelcontextprotocol/sdk/types.js").ListToolsRequestSchema;
+  CallToolRequestSchema: typeof import("@modelcontextprotocol/sdk/types.js").CallToolRequestSchema;
+}
+
+async function loadMcpServerKit(): Promise<McpServerKit> {
+  const [server, types] = await Promise.all([
+    import("@modelcontextprotocol/sdk/server/index.js"),
+    import("@modelcontextprotocol/sdk/types.js"),
+  ]);
+  return {
+    Server: server.Server,
+    ListToolsRequestSchema: types.ListToolsRequestSchema,
+    CallToolRequestSchema: types.CallToolRequestSchema,
+  };
+}
+
+/**
+ * The id of the `tool_use` block this MCP call is servicing.
+ *
+ * The CLI threads it through `params._meta["claudecode/toolUseId"]` (verified
+ * live against 0.3.222). The fallbacks keep `ToolInvocation.toolCallId` a real,
+ * unique string if a future CLI stops sending it — a delegation tree with a
+ * synthetic parent id is still reconstructable; an empty one is not.
+ */
+function injectedToolCallId(meta: unknown, requestId: unknown): string {
+  if (meta && typeof meta === "object") {
+    const id = (meta as Record<string, unknown>)["claudecode/toolUseId"];
+    if (typeof id === "string" && id.length > 0) return id;
+  }
+  if (typeof requestId === "string" || typeof requestId === "number") {
+    return `mcp_${String(requestId)}`;
+  }
+  return `mcp_${randomUUID()}`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -193,6 +401,11 @@ class AnthropicSession implements AgentSession {
   /** The CLI's own session id, adopted from `system/init`; drives resume. */
   private sdkSessionId: string | undefined;
 
+  /** `mcp__<server>__<tool>` prefix for tools braid injects. */
+  private readonly injectedServerName: string;
+  /** Injected tools, keyed by the name the model and `canUseTool` see. */
+  private readonly injected: ReadonlyMap<string, InjectedTool>;
+
   constructor(
     private readonly deps: AnthropicEngineDeps,
     private readonly opts: SessionOpts,
@@ -207,6 +420,42 @@ class AnthropicSession implements AgentSession {
     this.prompts = new PromptStream();
     this.controller = new AbortController();
     this.unlink = () => undefined;
+
+    this.injectedServerName = sanitizeServerName(
+      deps.injectedServerName ?? DEFAULT_INJECTED_SERVER,
+    );
+    this.injected = this.selectInjectedTools();
+  }
+
+  /**
+   * Split `opts.tools` into "the CLI already has this" and "braid must supply
+   * it". Stable for the life of the session: the tool list is part of the
+   * cache-relevant prefix and must not move between query rebuilds.
+   */
+  private selectInjectedTools(): ReadonlyMap<string, InjectedTool> {
+    const injected = new Map<string, InjectedTool>();
+    // No runtime to execute them with ⇒ advertising them would produce tool
+    // calls that can only fail. Better to run on the native tools alone.
+    if (!this.deps.runTool) return injected;
+
+    const isNative =
+      this.deps.isNativeTool ?? defaultIsNativeTool(this.settingSources());
+
+    for (const definition of this.opts.tools) {
+      if (isNative(definition.name)) continue;
+      const exposedName = `mcp__${this.injectedServerName}__${definition.name}`;
+      if (injected.has(exposedName)) continue;
+      injected.set(exposedName, {
+        braidName: definition.name,
+        exposedName,
+        definition,
+      });
+    }
+    return injected;
+  }
+
+  private settingSources(): SdkSettingSource[] {
+    return this.deps.settingSources ?? ["user", "project"];
   }
 
   /**
@@ -356,7 +605,7 @@ class AnthropicSession implements AgentSession {
     );
 
     const queryFn = this.deps.query ?? (await loadSdkQuery());
-    const query = queryFn({ prompt: this.prompts, options: this.buildOptions() });
+    const query = queryFn({ prompt: this.prompts, options: await this.buildOptions() });
     this.query = query;
     return query;
   }
@@ -390,7 +639,7 @@ class AnthropicSession implements AgentSession {
    * once the CLI reports its session id. Everything cache-relevant — the system
    * prompt, the model, the tool preset — is byte-identical across rebuilds.
    */
-  private buildOptions(): SdkOptions {
+  private async buildOptions(): Promise<SdkOptions> {
     const options: SdkOptions = {
       // A bare string is a *full* custom system prompt. The alternative,
       // `{type:"preset", preset:"claude_code", append}`, prepends the CLI's own
@@ -401,10 +650,12 @@ class AnthropicSession implements AgentSession {
       model: this.opts.model.id,
       cwd: this.opts.cwd,
       // Claude keeps its native tools; braid does not substitute its own.
+      // `allowedTools`/`disallowedTools` stay unset for the same reason —
+      // either one would start subtracting from the native preset.
       tools: { type: "preset", preset: "claude_code" },
       canUseTool: this.canUseTool,
       permissionMode: this.deps.permissionMode ?? "default",
-      settingSources: this.deps.settingSources ?? ["user", "project"],
+      settingSources: this.settingSources(),
       includePartialMessages: true,
       abortController: this.controller,
     };
@@ -421,7 +672,23 @@ class AnthropicSession implements AgentSession {
     if (this.deps.additionalDirectories) {
       options.additionalDirectories = this.deps.additionalDirectories;
     }
-    if (this.deps.mcpServers) options.mcpServers = this.deps.mcpServers;
+    const injectedServer = await this.buildInjectedServer();
+    if (this.deps.mcpServers || injectedServer) {
+      const servers: Record<string, SdkMcpServerConfig> = { ...this.deps.mcpServers };
+      if (injectedServer) servers[this.injectedServerName] = injectedServer;
+      options.mcpServers = servers;
+    }
+    if (injectedServer) {
+      // The model is told about `Delegate`; the CLI advertises
+      // `mcp__braid__Delegate`. This routes the bare name onto the real one
+      // instead of failing the call as an unknown tool.
+      const aliases: Record<string, string> = {};
+      for (const tool of this.injected.values()) {
+        aliases[tool.braidName] = tool.exposedName;
+      }
+      options.toolAliases = aliases;
+    }
+
     if (this.deps.agents) options.agents = this.deps.agents;
     if (this.deps.skills) options.skills = this.deps.skills;
     if (this.deps.maxTurns !== undefined) options.maxTurns = this.deps.maxTurns;
@@ -434,25 +701,143 @@ class AnthropicSession implements AgentSession {
     return options;
   }
 
+  // ── injected tools ────────────────────────────────────────────────────────
+
+  /**
+   * Build the in-process MCP server carrying `this.injected`.
+   *
+   * A fresh instance per query: the SDK binds an instance to one transport, and
+   * a rebuilt query (the resume path) gets a new one. The *advertised* tool list
+   * is byte-identical across rebuilds, which is what prompt caching cares about.
+   *
+   * Returns `undefined` when there is nothing to inject, so a session whose
+   * grant the CLI already covers never configures an MCP server at all.
+   */
+  private async buildInjectedServer(): Promise<SdkMcpServerConfig | undefined> {
+    if (this.injected.size === 0) return undefined;
+
+    const kit = await loadMcpServerKit();
+    const server = new kit.Server(
+      { name: this.injectedServerName, version: INJECTED_SERVER_VERSION },
+      {
+        capabilities: { tools: {} },
+        instructions:
+          "Tools provided by the braid harness itself. They behave exactly as " +
+          "described in the session's system prompt, where they are referred to " +
+          "by their unprefixed names.",
+      },
+    );
+
+    const tools = [...this.injected.values()].map((tool) => ({
+      name: tool.braidName,
+      description: tool.definition.description,
+      // Published verbatim — braid's schemas are already JSON Schema, and the
+      // whole point of the low-level server is not to rewrite them.
+      inputSchema: tool.definition.inputSchema as { type: "object" },
+      ...(tool.definition.readOnly === true
+        ? { annotations: { readOnlyHint: true } }
+        : {}),
+      // Keep these out of tool-search deferral: a coordinator that cannot see
+      // `Delegate` in its prompt will never think to look for it.
+      _meta: { "anthropic/alwaysLoad": true },
+    }));
+
+    server.setRequestHandler(kit.ListToolsRequestSchema, () => ({ tools }));
+    server.setRequestHandler(kit.CallToolRequestSchema, async (request, extra) => {
+      const result = await this.callInjectedTool(
+        request.params.name,
+        request.params.arguments,
+        injectedToolCallId(request.params._meta, extra.requestId),
+      );
+      return {
+        content: [{ type: "text" as const, text: result.output }],
+        isError: result.isError,
+      };
+    });
+
+    return {
+      type: "sdk",
+      name: this.injectedServerName,
+      // The Agent SDK types `instance` as its own bundled `McpServer`, but at
+      // runtime it only ever calls `instance.connect(transport)` — which the
+      // low-level `Server` implements identically. Verified against 0.3.222.
+      instance: server as unknown as Extract<
+        SdkMcpServerConfig,
+        { type: "sdk" }
+      >["instance"],
+    };
+  }
+
+  /**
+   * Execute one injected tool call through the shared runtime.
+   *
+   * Never throws: an MCP handler that rejects surfaces to the model as a
+   * transport-level error instead of a recoverable tool result.
+   */
+  private async callInjectedTool(
+    exposedTool: string,
+    args: unknown,
+    toolCallId: string,
+  ): Promise<{ output: string; isError: boolean }> {
+    const runTool = this.deps.runTool;
+    const tool = this.injected.get(
+      `mcp__${this.injectedServerName}__${exposedTool}`,
+    );
+    if (!runTool || !tool) {
+      return { output: `Unknown tool: ${exposedTool}`, isError: true };
+    }
+
+    const invocation: ToolInvocation = {
+      toolCallId,
+      sessionRef: this.sessionRef,
+      cwd: this.opts.cwd,
+      depth: this.opts.depth,
+      permissions: this.opts.permissions,
+      // Read at call time, not at build time: `interrupt()`/`dispose()` swap the
+      // controller between queries, and a tool must observe the live one.
+      abortSignal: this.controller.signal,
+    };
+    if (this.opts.label !== undefined) invocation.label = this.opts.label;
+
+    try {
+      const result = await runTool(tool.braidName, args ?? {}, invocation);
+      return { output: result.output, isError: result.isError };
+    } catch (err) {
+      return {
+        output: `${tool.braidName} failed: ${describe(err)}`,
+        isError: true,
+      };
+    }
+  }
+
   // ── permissions ───────────────────────────────────────────────────────────
 
   /**
    * The SDK's tool gate, wired to braid's shared evaluator so one settings.json
    * governs both engines. Arrow property: the SDK calls it unbound.
+   *
+   * Injected tools arrive here under their `mcp__<server>__<tool>` name; they
+   * are mapped back to the braid name first, so a rule written as `Delegate`
+   * matches on this engine exactly as it does on the OpenRouter one. Without
+   * that mapping every injected tool would fall through to the default `ask`
+   * verdict and be denied — the "spurious denial" the double gate must not
+   * cause. The second gate, inside `runTool`, then re-checks the same name with
+   * the same evaluator and necessarily agrees.
    */
   private readonly canUseTool: CanUseTool = async (
     toolName,
     input,
   ): Promise<SdkPermissionResult> => {
+    const name = this.injected.get(toolName)?.braidName ?? toolName;
     let decision: PermissionDecision;
     try {
-      decision = this.opts.permissions.check(toolName, input);
+      decision = this.opts.permissions.check(name, input);
     } catch (err) {
       // The evaluator contract says it never throws; if it does, fail closed.
       return {
         behavior: "deny",
         message:
-          `Permission check for ${toolName} failed: ${describe(err)}. ` +
+          `Permission check for ${name} failed: ${describe(err)}. ` +
           `Denied because braid cannot confirm this call is allowed.`,
       };
     }
@@ -467,14 +852,14 @@ class AnthropicSession implements AgentSession {
     if (decision.verdict === "deny") {
       return {
         behavior: "deny",
-        message: `Permission denied for ${toolName}${rule}${reason}`,
+        message: `Permission denied for ${name}${rule}${reason}`,
       };
     }
 
     return {
       behavior: "deny",
       message:
-        `Permission for ${toolName} requires interactive approval${rule}${reason}, ` +
+        `Permission for ${name} requires interactive approval${rule}${reason}, ` +
         `which is unavailable in this non-interactive session. Denied. ` +
         `Add an allow rule in settings.json to permit it.`,
     };

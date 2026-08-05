@@ -13,7 +13,7 @@
  */
 
 import type { DelegateFn, DelegateRequest, DelegateResult, JsonSchema, ToolContext, ToolHandler, ToolResult } from "../types.js";
-import { DELEGATE_TOOL_NAME } from "./broker.js";
+import { DELEGATE_TOOL_NAME, type BrokeredDelegateRequest } from "./broker.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Description — the routing guidance a coordinator reads at call time
@@ -62,9 +62,12 @@ const DESCRIPTION = [
   "- `expect` validates the child's final message against a JSON Schema and returns the",
   "  parsed object; the child gets one corrective retry before this fails.",
   "",
-  "A failed child returns a readable failure, never an exception: read the note, which",
-  "names the cause (refusal, budget, depth cap, pool) and the recommended re-route, and",
-  "re-plan rather than reissuing the identical delegation.",
+  "A failed child returns a readable failure, never an exception, and the two kinds of",
+  "failure call for different responses. \"Declined by the harness\" (depth cap, delegation",
+  "pool, spend needing confirmation) means nothing was spawned and nothing was spent — the",
+  "identical call will be declined identically, so change the plan. \"The child ran and",
+  "failed\" (refusal, budget, protocol, provider error) means work happened; read the note,",
+  "which names the cause and the recommended re-route.",
 ].join("\n");
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -198,11 +201,28 @@ function parseInput(input: unknown): ParsedInput {
 // Rendering
 // ─────────────────────────────────────────────────────────────────────────────
 
-function formatUsage(result: DelegateResult): string {
-  const u = result.usage;
+function formatTurnUsage(u: DelegateResult["usage"]): string {
   const cost = u.costUsd !== undefined ? ` · $${u.costUsd.toFixed(4)}` : " · subscription";
   const cached = u.tokensCached > 0 ? ` · ${u.tokensCached} cached` : "";
   return `${u.tokensIn} in / ${u.tokensOut} out${cached}${cost}`;
+}
+
+function formatUsage(result: DelegateResult): string {
+  return formatTurnUsage(result.usage);
+}
+
+/**
+ * One line per model when more than one ran. The combined figure above it is a
+ * sum across models after a metered fallback, which is the wrong number to
+ * reason about cost with — this is the breakdown that isn't.
+ */
+function perModelLines(result: DelegateResult): string[] {
+  const breakdown = result.perModelUsage;
+  if (!breakdown || breakdown.length < 2) return [];
+  return [
+    "Per model:",
+    ...breakdown.map((entry) => `  ${entry.model} (${entry.engine}): ${formatTurnUsage(entry.usage)}`),
+  ];
 }
 
 function renderResultBody(result: DelegateResult): string {
@@ -219,7 +239,14 @@ function renderResultBody(result: DelegateResult): string {
  *
  * Everything the coordinator needs to re-plan is in here and nowhere else: the
  * model that actually ran (which is not always the one requested — see the
- * metered fallback), the note, the usage, and the child's own words.
+ * metered fallback), the note, the usage, the per-model breakdown when a
+ * fallback split the spend, and the child's own words.
+ *
+ * The failure wording is load-bearing. `limit` means the harness declined and
+ * no child ever existed; every other code means a child session was created and
+ * something about it went wrong. A coordinator that cannot tell those apart
+ * either retries a call that can only be declined again, or re-plans around a
+ * transient provider error it should simply have retried.
  */
 export function renderDelegateResult(result: DelegateResult, request: DelegateRequest): string {
   const who = request.agent !== undefined ? `agent "${request.agent}" on ${result.model}` : `model ${result.model}`;
@@ -227,22 +254,43 @@ export function renderDelegateResult(result: DelegateResult, request: DelegateRe
 
   if (result.ok) {
     if (request.background === true) {
-      lines.push(`Started background task ${String(result.result)} (${who}).`);
+      const id = result.taskId ?? String(result.result);
+      lines.push(`Started background task ${id} (${who}).`);
       if (result.note) lines.push(`Note: ${result.note}`);
       return lines.join("\n");
     }
     lines.push(`Delegation to ${who} completed.`);
     if (result.note) lines.push(`Note: ${result.note}`);
     lines.push(`Usage: ${formatUsage(result)}`);
+    lines.push(...perModelLines(result));
     lines.push("");
     lines.push(renderResultBody(result));
     return lines.join("\n");
   }
 
   const code = result.error?.code ?? "internal";
-  lines.push(`Delegation to ${who} failed (${code}): ${result.error?.message ?? "no detail reported"}`);
+  const detail = result.error?.message ?? "no detail reported";
+
+  if (code === "limit") {
+    // Nothing ran. Say so first, before the coordinator reaches for a retry.
+    lines.push(`Delegation declined by the harness (limit): ${detail}`);
+    lines.push(
+      "No child was spawned and nothing was spent. Reissuing this same call will be declined " +
+        "again — re-plan (do the work yourself, pick a model in the pool, or narrow the task).",
+    );
+    if (result.note) lines.push(`Note: ${result.note}`);
+    return lines.join("\n");
+  }
+
+  lines.push(`Delegation to ${who} failed (${code}): ${detail}`);
+  lines.push(
+    result.error?.retryable === true
+      ? "The child session ran and failed on a retryable error; a retry may succeed."
+      : "The child session ran and did not return a usable result; read the note before retrying.",
+  );
   if (result.note) lines.push(`Note: ${result.note}`);
   lines.push(`Usage: ${formatUsage(result)}`);
+  lines.push(...perModelLines(result));
   const body = renderResultBody(result);
   if (body.trim().length > 0) {
     lines.push("");
@@ -273,6 +321,12 @@ export function createDelegateTool(fallback?: DelegateFn): ToolHandler {
       readOnly: false,
     },
     async run(input: unknown, ctx: ToolContext): Promise<ToolResult> {
+      // Read synchronously, before the first await: one ToolContext is shared
+      // by every call in a session and `toolCallId` is refreshed per call, so
+      // the value is only reliably ours right now. This is the id that becomes
+      // the child's `SessionRef.spawnedBy` — the delegation tree's only record
+      // of WHICH call in the parent produced this child.
+      const toolCallId = ctx.toolCallId;
       const delegate = ctx.delegate ?? fallback;
       if (!delegate) {
         return {
@@ -289,9 +343,14 @@ export function createDelegateTool(fallback?: DelegateFn): ToolHandler {
         return { output: `Error: invalid Delegate input: ${parsed.error}`, isError: true };
       }
 
+      // The tool-call id is harness metadata, not model input: it is attached
+      // here, after parsing, so nothing the model wrote can reach it.
+      const request: BrokeredDelegateRequest = parsed.request;
+      if (typeof toolCallId === "string" && toolCallId.length > 0) request.spawnedBy = toolCallId;
+
       let result: DelegateResult;
       try {
-        result = await delegate(parsed.request);
+        result = await delegate(request);
       } catch (err) {
         // The broker contracts not to throw; if it ever does, the parent's loop
         // still must not die with it.
@@ -305,11 +364,14 @@ export function createDelegateTool(fallback?: DelegateFn): ToolHandler {
         usage: result.usage,
       };
       if (result.note !== undefined) meta["note"] = result.note;
-      if (parsed.request.label !== undefined) meta["label"] = parsed.request.label;
-      if (parsed.request.background === true && result.ok) meta["taskId"] = result.result;
+      if (request.label !== undefined) meta["label"] = request.label;
+      if (result.taskId !== undefined) meta["taskId"] = result.taskId;
+      if (result.perModelUsage !== undefined) meta["perModelUsage"] = result.perModelUsage;
+      if (result.sessionRef.spawnedBy !== undefined) meta["spawnedBy"] = result.sessionRef.spawnedBy;
+      if (result.error?.code !== undefined) meta["errorCode"] = result.error.code;
 
       return {
-        output: renderDelegateResult(result, parsed.request),
+        output: renderDelegateResult(result, request),
         isError: !result.ok,
         meta,
       };

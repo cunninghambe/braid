@@ -47,7 +47,7 @@ import { McpServerClient } from "./client.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 
 export { discoverMcpServers } from "./config.js";
-export type { DiscoverMcpServersResult } from "./config.js";
+export type { DiscoverMcpServersResult, McpServerConfigResolved } from "./config.js";
 export { McpServerClient, flattenToolContent } from "./client.js";
 export type { McpConnectionState, McpClientOptions } from "./client.js";
 
@@ -56,7 +56,13 @@ export interface CreateMcpRegistryOptions {
   homeDir: string;
   /** Tool-count threshold above which schema injection is deferred behind McpToolSearch. Default 40. */
   deferLoadingAbove?: number;
-  /** Per-server connect timeout in ms, forwarded to each McpServerClient. Default 15000 (see client.ts). */
+  /**
+   * Registry-wide connect timeout in ms, forwarded to each McpServerClient
+   * that doesn't set its own. Default 30000 (see client.ts). A single
+   * server can override this with a `connectTimeoutMs` field in its own
+   * config entry (see config.ts) — that per-server value always wins over
+   * this one, which in turn wins over the client's built-in default.
+   */
   connectTimeoutMs?: number;
 }
 
@@ -100,7 +106,11 @@ export async function createMcpRegistry(options: CreateMcpRegistryOptions): Prom
       );
       continue;
     }
-    clients.push(new McpServerClient(config, { connectTimeoutMs: options.connectTimeoutMs }));
+    // Precedence: this server's own `connectTimeoutMs` > the registry-wide
+    // override passed to createMcpRegistry > McpServerClient's own default.
+    clients.push(
+      new McpServerClient(config, { connectTimeoutMs: config.connectTimeoutMs ?? options.connectTimeoutMs }),
+    );
   }
 
   let cachedHandlers: ToolHandler[] | undefined;

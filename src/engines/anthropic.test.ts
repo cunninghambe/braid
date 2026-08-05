@@ -11,6 +11,9 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -22,6 +25,7 @@ import type {
   SessionOpts,
   ToolDefinition,
 } from "../types.js";
+import type { ToolInvocation } from "./openrouter.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SDK module mock
@@ -364,6 +368,27 @@ const TOOLS: ToolDefinition[] = [
     readOnly: true,
   },
 ];
+
+/** A tool the Claude Code CLI has no native equivalent of — the injection case. */
+const DELEGATE_TOOL: ToolDefinition = {
+  name: "Delegate",
+  description: "Spawn a sub-agent on another model.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      prompt: { type: "string", description: "What the sub-agent should do." },
+      model: { type: "string" },
+    },
+    required: ["prompt"],
+    additionalProperties: false,
+  },
+};
+
+const MCP_TOOL: ToolDefinition = {
+  name: "mcp__opencode__opencode_run",
+  description: "Run a non-interactive opencode session.",
+  inputSchema: { type: "object", properties: { prompt: { type: "string" } } },
+};
 
 function model(overrides: Partial<ResolvedModel> = {}): ResolvedModel {
   return {
@@ -1202,6 +1227,298 @@ describe("sessions and resume", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Injected tools (SPEC §6.2)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("injected tools", () => {
+  /** Minimal shape of the SDK's `{type:"sdk"}` MCP server config. */
+  interface SdkServerEntry {
+    type: string;
+    name: string;
+    instance: { connect(transport: Transport): Promise<void> };
+  }
+
+  /** Drive one turn and return the options the engine handed the SDK. */
+  async function optionsFor(
+    opts: Partial<SessionOpts> = {},
+    deps: Record<string, unknown> = {},
+  ): Promise<Record<string, unknown>> {
+    script([assistantMsg([{ type: "text", text: "ok" }], { stopReason: "end_turn" }), resultMsg()]);
+    await collect(await startSession(opts, deps));
+    const q = created[0];
+    if (!q) throw new Error("no query created");
+    return q.options;
+  }
+
+  function servers(options: Record<string, unknown>): Record<string, SdkServerEntry> {
+    return (options["mcpServers"] ?? {}) as Record<string, SdkServerEntry>;
+  }
+
+  /**
+   * Speak real MCP to the server the engine built, over an in-memory transport
+   * — the same JSON-RPC surface the CLI drives it with in production.
+   */
+  async function connect(options: Record<string, unknown>, name = "braid"): Promise<Client> {
+    const entry = servers(options)[name];
+    if (!entry) throw new Error(`no injected MCP server named ${name}`);
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await entry.instance.connect(serverSide);
+    const client = new Client({ name: "braid-test", version: "1.0.0" });
+    await client.connect(clientSide);
+    return client;
+  }
+
+  const noopRunTool = async (): Promise<{ output: string; isError: boolean }> => ({
+    output: "ok",
+    isError: false,
+  });
+
+  it("injects only the tools the CLI does not already provide", async () => {
+    const options = await optionsFor(
+      { tools: [...TOOLS, DELEGATE_TOOL] },
+      { runTool: noopRunTool },
+    );
+
+    const entry = servers(options)["braid"];
+    expect(entry?.type).toBe("sdk");
+    expect(entry?.name).toBe("braid");
+
+    const client = await connect(options);
+    const listed = await client.listTools();
+    // `Read` is native — the parity reference — and must not be shadowed.
+    expect(listed.tools.map((t) => t.name)).toEqual(["Delegate"]);
+    await client.close();
+  });
+
+  it("publishes braid's JSON Schema verbatim and keeps the tool out of search deferral", async () => {
+    const options = await optionsFor(
+      { tools: [DELEGATE_TOOL] },
+      { runTool: noopRunTool },
+    );
+    const client = await connect(options);
+    const [tool] = (await client.listTools()).tools;
+    if (!tool) throw new Error("no tool advertised");
+
+    expect(tool.description).toBe(DELEGATE_TOOL.description);
+    expect(tool.inputSchema).toEqual(DELEGATE_TOOL.inputSchema);
+    expect(tool._meta).toEqual({ "anthropic/alwaysLoad": true });
+    await client.close();
+  });
+
+  it("configures no MCP server when the CLI already covers the whole grant", async () => {
+    const options = await optionsFor({ tools: TOOLS }, { runTool: noopRunTool });
+    expect(options["mcpServers"]).toBeUndefined();
+    expect(options["toolAliases"]).toBeUndefined();
+  });
+
+  it("injects nothing without a runTool, rather than advertising unrunnable tools", async () => {
+    const options = await optionsFor({ tools: [DELEGATE_TOOL] });
+    expect(options["mcpServers"]).toBeUndefined();
+    expect(options["toolAliases"]).toBeUndefined();
+  });
+
+  it("aliases the bare braid name onto the prefixed MCP name", async () => {
+    const options = await optionsFor(
+      { tools: [DELEGATE_TOOL] },
+      { runTool: noopRunTool },
+    );
+    // braid's system prompt calls it `Delegate`; the CLI advertises
+    // `mcp__braid__Delegate`. Without the alias the model's call is unknown.
+    expect(options["toolAliases"]).toEqual({ Delegate: "mcp__braid__Delegate" });
+  });
+
+  it("routes a call through runTool with a complete ToolInvocation", async () => {
+    const calls: Array<{ name: string; input: unknown; invocation: ToolInvocation }> = [];
+    const runTool = async (
+      name: string,
+      input: unknown,
+      invocation: ToolInvocation,
+    ): Promise<{ output: string; isError: boolean }> => {
+      calls.push({ name, input, invocation });
+      return { output: "child said hi", isError: false };
+    };
+
+    const options = await optionsFor(
+      { tools: [DELEGATE_TOOL], cwd: "C:/work/braid", depth: 2, label: "test-writer" },
+      { runTool },
+    );
+    const client = await connect(options);
+    const result = await client.callTool({
+      name: "Delegate",
+      arguments: { prompt: "write tests" },
+      _meta: { "claudecode/toolUseId": "toolu_abc123" },
+    });
+
+    expect(result.content).toEqual([{ type: "text", text: "child said hi" }]);
+    expect(result.isError).toBe(false);
+
+    expect(calls).toHaveLength(1);
+    const call = calls[0];
+    if (!call) throw new Error("runTool was not called");
+    // The braid name, not the mcp__-prefixed one: the runtime looks tools up by
+    // the name the rest of the harness knows them by.
+    expect(call.name).toBe("Delegate");
+    expect(call.input).toEqual({ prompt: "write tests" });
+    // toolCallId is what becomes `spawnedBy` on the delegated child.
+    expect(call.invocation.toolCallId).toBe("toolu_abc123");
+    expect(call.invocation.cwd).toBe("C:/work/braid");
+    expect(call.invocation.depth).toBe(2);
+    expect(call.invocation.label).toBe("test-writer");
+    expect(call.invocation.permissions).toBe(allowAll);
+    expect(call.invocation.sessionRef.sessionId).toBe("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+    expect(call.invocation.abortSignal).toBeInstanceOf(AbortSignal);
+    await client.close();
+  });
+
+  it("still produces a usable toolCallId when the CLI sends no _meta", async () => {
+    let seen = "";
+    const runTool = async (
+      _name: string,
+      _input: unknown,
+      invocation: ToolInvocation,
+    ): Promise<{ output: string; isError: boolean }> => {
+      seen = invocation.toolCallId;
+      return { output: "ok", isError: false };
+    };
+
+    const options = await optionsFor({ tools: [DELEGATE_TOOL] }, { runTool });
+    const client = await connect(options);
+    await client.callTool({ name: "Delegate", arguments: { prompt: "x" } });
+    expect(seen.length).toBeGreaterThan(0);
+    await client.close();
+  });
+
+  it("surfaces a tool error as a recoverable result, not a transport failure", async () => {
+    const runTool = async (): Promise<{ output: string; isError: boolean }> => ({
+      output: "delegation unavailable",
+      isError: true,
+    });
+
+    const options = await optionsFor({ tools: [DELEGATE_TOOL] }, { runTool });
+    const client = await connect(options);
+    const result = await client.callTool({ name: "Delegate", arguments: { prompt: "x" } });
+    expect(result.isError).toBe(true);
+    expect(result.content).toEqual([{ type: "text", text: "delegation unavailable" }]);
+    await client.close();
+  });
+
+  it("converts a thrown runTool into an isError result the model can recover from", async () => {
+    const runTool = async (): Promise<never> => {
+      throw new Error("broker exploded");
+    };
+
+    const options = await optionsFor({ tools: [DELEGATE_TOOL] }, { runTool });
+    const client = await connect(options);
+    const result = await client.callTool({ name: "Delegate", arguments: { prompt: "x" } });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain("broker exploded");
+    await client.close();
+  });
+
+  it("leaves MCP-backed tools to the CLI when it loads the same settings files", async () => {
+    // settingSources user+project makes the CLI read ~/.claude.json and
+    // <project>/.mcp.json itself — the very sources braid's MCP discovery uses.
+    const options = await optionsFor(
+      { tools: [DELEGATE_TOOL, MCP_TOOL] },
+      { runTool: noopRunTool, settingSources: ["user", "project"] },
+    );
+    const client = await connect(options);
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["Delegate"]);
+    await client.close();
+  });
+
+  it("injects MCP-backed tools when the CLI loads no settings of its own", async () => {
+    const options = await optionsFor(
+      { tools: [DELEGATE_TOOL, MCP_TOOL] },
+      { runTool: noopRunTool, settingSources: [] },
+    );
+    const client = await connect(options);
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual([
+      "Delegate",
+      "mcp__opencode__opencode_run",
+    ]);
+    await client.close();
+  });
+
+  it("honours an injected-server name override and an isNativeTool override", async () => {
+    const options = await optionsFor(
+      { tools: [...TOOLS, DELEGATE_TOOL] },
+      {
+        runTool: noopRunTool,
+        injectedServerName: "harness",
+        isNativeTool: (name: string) => name === "Delegate",
+      },
+    );
+    expect(Object.keys(servers(options))).toEqual(["harness"]);
+    expect(options["toolAliases"]).toEqual({ Read: "mcp__harness__Read" });
+    const client = await connect(options, "harness");
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["Read"]);
+    await client.close();
+  });
+
+  it("keeps caller-supplied MCP servers alongside the injected one", async () => {
+    const options = await optionsFor(
+      { tools: [DELEGATE_TOOL] },
+      {
+        runTool: noopRunTool,
+        mcpServers: { extra: { type: "stdio", command: "echo" } },
+      },
+    );
+    expect(Object.keys(servers(options)).sort()).toEqual(["braid", "extra"]);
+  });
+
+  it("never sets allowedTools or disallowedTools, so the native preset stays whole", async () => {
+    const options = await optionsFor(
+      { tools: [...TOOLS, DELEGATE_TOOL] },
+      { runTool: noopRunTool },
+    );
+    expect(options["allowedTools"]).toBeUndefined();
+    expect(options["disallowedTools"]).toBeUndefined();
+    expect(options["tools"]).toEqual({ type: "preset", preset: "claude_code" });
+  });
+
+  it("checks an injected tool under its braid name, so one rule governs both engines", async () => {
+    const seen: string[] = [];
+    const permissions = evaluator((tool) => {
+      seen.push(tool);
+      return tool === "Delegate" ? { verdict: "allow" } : { verdict: "ask" };
+    });
+
+    const options = await optionsFor({ tools: [DELEGATE_TOOL], permissions }, { runTool: noopRunTool });
+    const check = options["canUseTool"] as (
+      tool: string,
+      input: unknown,
+    ) => Promise<{ behavior: string; message?: string }>;
+
+    // The CLI asks about the prefixed name; the evaluator must see the bare one,
+    // or every injected call falls through to `ask` and is denied.
+    await expect(check("mcp__braid__Delegate", { prompt: "x" })).resolves.toEqual({
+      behavior: "allow",
+      updatedInput: { prompt: "x" },
+    });
+    expect(seen).toEqual(["Delegate"]);
+  });
+
+  it("names the braid tool when an injected call is denied", async () => {
+    const options = await optionsFor(
+      {
+        tools: [DELEGATE_TOOL],
+        permissions: evaluator(() => ({ verdict: "deny", rule: "Delegate", reason: "no" })),
+      },
+      { runTool: noopRunTool },
+    );
+    const check = options["canUseTool"] as (
+      tool: string,
+      input: unknown,
+    ) => Promise<{ behavior: string; message: string }>;
+    const result = await check("mcp__braid__Delegate", {});
+    expect(result.behavior).toBe("deny");
+    expect(result.message).toContain("Delegate");
+    expect(result.message).not.toContain("mcp__braid__");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Credential discipline
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1279,5 +1596,65 @@ describe("registry wiring", () => {
   it("builds without touching the SDK", () => {
     createEngineRegistry({ ...registryDeps, anthropicDeps: {} });
     expect(queryMock).not.toHaveBeenCalled();
+  });
+
+  it("supplies the shared runTool to the Anthropic engine, so Delegate reaches Claude", async () => {
+    script([assistantMsg([{ type: "text", text: "ok" }], { stopReason: "end_turn" }), resultMsg()]);
+
+    const registry = createEngineRegistry({ ...registryDeps, anthropicDeps: {} });
+    const session = await registry.get("anthropic").startSession({
+      model: model(),
+      system: "You are braid.",
+      tools: [DELEGATE_TOOL],
+      permissions: allowAll,
+      cwd: "C:/work/braid",
+      depth: 0,
+    });
+    await collect(session);
+
+    const q = created[0];
+    if (!q) throw new Error("no query created");
+    // Before this wiring the registry built the engine with no runTool, so
+    // `tools` was silently discarded and `fable` had no Delegate at all.
+    const mcpServers = q.options["mcpServers"] as Record<string, unknown> | undefined;
+    expect(mcpServers && Object.keys(mcpServers)).toEqual(["braid"]);
+    expect(q.options["toolAliases"]).toEqual({ Delegate: "mcp__braid__Delegate" });
+  });
+
+  it("lets an explicit anthropicDeps.runTool win over the shared one", async () => {
+    script([assistantMsg([{ type: "text", text: "ok" }], { stopReason: "end_turn" }), resultMsg()]);
+
+    const calls: string[] = [];
+    const registry = createEngineRegistry({
+      ...registryDeps,
+      anthropicDeps: {
+        runTool: async (name: string) => {
+          calls.push(name);
+          return { output: "explicit", isError: false };
+        },
+      },
+    });
+    const session = await registry.get("anthropic").startSession({
+      model: model(),
+      system: "You are braid.",
+      tools: [DELEGATE_TOOL],
+      permissions: allowAll,
+      cwd: "C:/work/braid",
+      depth: 0,
+    });
+    await collect(session);
+
+    const q = created[0];
+    if (!q) throw new Error("no query created");
+    const entry = (q.options["mcpServers"] as Record<string, { instance: { connect(t: Transport): Promise<void> } }>)["braid"];
+    if (!entry) throw new Error("no injected server");
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await entry.instance.connect(serverSide);
+    const client = new Client({ name: "braid-test", version: "1.0.0" });
+    await client.connect(clientSide);
+    const result = await client.callTool({ name: "Delegate", arguments: { prompt: "x" } });
+    expect(result.content).toEqual([{ type: "text", text: "explicit" }]);
+    expect(calls).toEqual(["Delegate"]);
+    await client.close();
   });
 });

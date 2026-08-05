@@ -277,6 +277,94 @@ describe("rebuildMessages / messagesFromRecords", () => {
     ]);
   });
 
+  it("repairs a dangling tool call when the transcript ends mid-flight (process killed)", () => {
+    const records: TranscriptRecord[] = [
+      { kind: "header", sessionId: "s", projectHash: "p", model: "flash", cwd: "/", startedAt: "t" },
+      { kind: "turn_start", ts: "t1", input: { type: "text", text: "run a command" } },
+      {
+        kind: "event",
+        ts: "t2",
+        event: { type: "tool_call", id: "call_1", name: "Bash", input: { command: "sleep 100" } },
+      },
+      // transcript ends here — no tool_result, no done, no turn_end: the
+      // process was killed while the tool was still running.
+    ];
+    const messages = messagesFromRecords(records);
+    expect(messages).toHaveLength(3);
+    expect(messages[0]).toEqual({ role: "user", content: "run a command" });
+    expect(messages[1]).toEqual({
+      role: "assistant",
+      content: null,
+      tool_calls: [
+        { id: "call_1", type: "function", function: { name: "Bash", arguments: JSON.stringify({ command: "sleep 100" }) } },
+      ],
+    });
+    expect(messages[2]).toMatchObject({ role: "tool", tool_call_id: "call_1", name: "Bash" });
+    expect((messages[2] as { content: string }).content).toContain("interrupted");
+  });
+
+  it("repairs every dangling call when a whole batch is missing its results", () => {
+    const records: TranscriptRecord[] = [
+      { kind: "header", sessionId: "s", projectHash: "p", model: "flash", cwd: "/", startedAt: "t" },
+      { kind: "turn_start", ts: "t1", input: { type: "text", text: "do two things" } },
+      { kind: "event", ts: "t2", event: { type: "tool_call", id: "call_a", name: "Read", input: { path: "a.ts" } } },
+      { kind: "event", ts: "t3", event: { type: "tool_call", id: "call_b", name: "Read", input: { path: "b.ts" } } },
+    ];
+    const messages = messagesFromRecords(records);
+    expect(messages).toHaveLength(4); // user, assistant(a,b), tool(a), tool(b)
+    const assistant = messages[1] as { tool_calls?: Array<{ id: string }> };
+    expect(assistant.tool_calls?.map((c) => c.id)).toEqual(["call_a", "call_b"]);
+    const toolMessages = messages.slice(2) as Array<{ tool_call_id: string; content: string }>;
+    expect(toolMessages.map((m) => m.tool_call_id)).toEqual(["call_a", "call_b"]);
+    expect(toolMessages.every((m) => m.content.includes("interrupted"))).toBe(true);
+  });
+
+  it("repairs only the sibling call that is actually dangling", () => {
+    const records: TranscriptRecord[] = [
+      { kind: "header", sessionId: "s", projectHash: "p", model: "flash", cwd: "/", startedAt: "t" },
+      { kind: "turn_start", ts: "t1", input: { type: "text", text: "do two things" } },
+      { kind: "event", ts: "t2", event: { type: "tool_call", id: "call_a", name: "Read", input: { path: "a.ts" } } },
+      { kind: "event", ts: "t3", event: { type: "tool_result", id: "call_a", name: "Read", output: "1\tconst a=1;", isError: false } },
+      { kind: "event", ts: "t4", event: { type: "tool_call", id: "call_b", name: "Read", input: { path: "b.ts" } } },
+      // call_b never gets a result — interrupted right after the second call was issued.
+    ];
+    const messages = messagesFromRecords(records);
+    expect(messages).toEqual([
+      { role: "user", content: "do two things" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "call_a", type: "function", function: { name: "Read", arguments: JSON.stringify({ path: "a.ts" }) } }],
+      },
+      { role: "tool", tool_call_id: "call_a", name: "Read", content: "1\tconst a=1;" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "call_b", type: "function", function: { name: "Read", arguments: JSON.stringify({ path: "b.ts" }) } }],
+      },
+      {
+        role: "tool",
+        tool_call_id: "call_b",
+        name: "Read",
+        content: "[no result recorded: the session was interrupted before this tool call finished]",
+      },
+    ]);
+  });
+
+  it("does not touch a well-formed tool round trip that already has its result", () => {
+    // Regression guard: the repair pass must not add anything when nothing is dangling.
+    const records: TranscriptRecord[] = [
+      { kind: "header", sessionId: "s", projectHash: "p", model: "flash", cwd: "/", startedAt: "t" },
+      { kind: "turn_start", ts: "t1", input: { type: "text", text: "list files" } },
+      { kind: "event", ts: "t2", event: { type: "tool_call", id: "call_1", name: "Glob", input: { pattern: "*.ts" } } },
+      { kind: "event", ts: "t3", event: { type: "tool_result", id: "call_1", name: "Glob", output: "a.ts", isError: false } },
+      { kind: "event", ts: "t4", event: { type: "done", stopReason: "end_turn", text: "" } },
+    ];
+    const messages = messagesFromRecords(records);
+    expect(messages).toHaveLength(3);
+    expect(messages.filter((m) => m.role === "tool")).toHaveLength(1);
+  });
+
   it("does not include a system message — that is reassembled fresh by the caller", () => {
     const records: TranscriptRecord[] = [
       { kind: "header", sessionId: "s", projectHash: "p", model: "flash", cwd: "/", startedAt: "t" },

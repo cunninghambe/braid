@@ -381,11 +381,61 @@ function safeStringify(value: unknown): string {
   }
 }
 
+/** Placeholder content for a tool call whose result never made it into the transcript. */
+const INTERRUPTED_TOOL_RESULT =
+  "[no result recorded: the session was interrupted before this tool call finished]";
+
+/**
+ * Ensures every `tool_calls` entry on an assistant message is immediately
+ * followed by a matching `role: "tool"` message.
+ *
+ * A transcript can end (or a turn can be abandoned) between a `tool_call`
+ * event and its `tool_result` — most realistically because the process was
+ * killed while a tool was still running. Replayed naively, that reconstructs
+ * into an assistant message whose tool call has no response, which providers
+ * reject outright on the very next request. Any such dangling call is
+ * repaired with a synthetic tool message (rather than dropped) so the
+ * resulting array is always valid to resend, and the model still sees what it
+ * had asked for.
+ *
+ * Only the run of `tool` messages immediately following an assistant message
+ * counts as satisfying it — tool-call ids are synthesized per-turn
+ * (`call_<index>`) when the provider doesn't supply one, so they can repeat
+ * across turns; matching against the whole transcript could wrongly pair a
+ * dangling call with an unrelated later turn's result.
+ */
+function repairDanglingToolCalls(messages: OpenRouterMessage[]): OpenRouterMessage[] {
+  const out: OpenRouterMessage[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]!;
+    out.push(msg);
+    if (msg.role !== "assistant" || !msg.tool_calls || msg.tool_calls.length === 0) continue;
+
+    const satisfied = new Set<string>();
+    for (let j = i + 1; j < messages.length && messages[j]!.role === "tool"; j++) {
+      satisfied.add((messages[j] as Extract<OpenRouterMessage, { role: "tool" }>).tool_call_id);
+    }
+
+    for (const call of msg.tool_calls) {
+      if (satisfied.has(call.id)) continue;
+      out.push({
+        role: "tool",
+        tool_call_id: call.id,
+        name: call.function.name,
+        content: INTERRUPTED_TOOL_RESULT,
+      });
+    }
+  }
+  return out;
+}
+
 /**
  * Pure replay of a transcript's records into an OpenRouter message array.
  * Assistant text and tool calls accumulate turn-by-turn and flush into one
  * `assistant` message per `tool_result`/`done`/`turn_end` boundary, mirroring
- * how `OpenRouterSession` builds its own history live.
+ * how `OpenRouterSession` builds its own history live. The result always
+ * passes `repairDanglingToolCalls` before returning, so it is safe to resend
+ * even when the transcript captured an interrupted turn.
  *
  * Tool-call `arguments` are re-serialized from the already-parsed `input` on
  * the `tool_call` event (the original raw JSON string the model emitted
@@ -453,7 +503,7 @@ export function messagesFromRecords(records: TranscriptRecord[]): OpenRouterMess
     }
   }
   flushAssistant();
-  return messages;
+  return repairDanglingToolCalls(messages);
 }
 
 /** Reads a session's transcript and rebuilds its OpenRouter message array for resume. */

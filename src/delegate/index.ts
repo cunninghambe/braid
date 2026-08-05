@@ -15,8 +15,10 @@ export {
   validateAgainstSchema,
   type BackgroundTaskInfo,
   type BrokerContextInput,
+  type BrokeredDelegateRequest,
   type BrokerDeps,
   type DelegateBroker,
+  type ModelUsageEntry,
   type ParentSession,
   type ValidationOutcome,
 } from "./broker.js";

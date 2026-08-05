@@ -80,21 +80,33 @@ export class ToolContextStore {
 
   /**
    * Fetch or create the context for a session, refreshing the per-call fields
-   * (abort signal changes between turns) while preserving `cwd`, which the
-   * Shell tool owns and mutates.
+   * (abort signal and tool-call id change between calls) while preserving
+   * `cwd`, which the Shell tool owns and mutates.
+   *
+   * `toolCallId` is per-CALL, not per-session, and this one context object is
+   * shared by every call in the session — so a handler that needs it must read
+   * it synchronously at the top of `run()`, before its first `await`. That is
+   * sound because the runtime hands the context straight to `handler.run` with
+   * no intervening await (see `createToolExecutor`), so each call observes the
+   * id that was just written for it even when read-only tools run
+   * concurrently. `Delegate` reads it exactly that way.
    */
   for(inv: {
     sessionRef: { sessionId: string };
     cwd: string;
     permissions: PermissionEvaluator;
     abortSignal: AbortSignal;
+    /** Provider-assigned id of the call being executed; threads to `spawnedBy`. */
+    toolCallId?: string;
   }): ToolContext {
     const key = inv.sessionRef.sessionId;
     const existing = this.contexts.get(key);
     if (existing) {
-      // Refresh only what legitimately changes turn to turn. `cwd` is
+      // Refresh only what legitimately changes call to call. `cwd` is
       // deliberately NOT reset — Shell's persistence lives there.
       existing.abortSignal = inv.abortSignal;
+      if (inv.toolCallId !== undefined) existing.toolCallId = inv.toolCallId;
+      else delete existing.toolCallId;
       return existing;
     }
     const created: ToolContext = {
@@ -104,6 +116,7 @@ export class ToolContextStore {
       sessionRef: inv.sessionRef as ToolContext["sessionRef"],
       delegate: this.delegates.get(key),
     };
+    if (inv.toolCallId !== undefined) created.toolCallId = inv.toolCallId;
     this.contexts.set(key, created);
     return created;
   }

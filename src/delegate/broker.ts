@@ -18,15 +18,17 @@
  *
  * Dependency direction: this module imports *types* from its siblings and
  * receives their *behavior* injected (`ModelRegistry`, `EngineRegistry`,
- * `SessionBudget`). The one exception is `assembleContext`, a pure function
- * with no state of its own — imported directly so the broker is usable without
- * ceremony, and overridable via `deps.assembleSystem` for tests.
+ * `SessionBudget`). The exceptions are two stateless functions imported
+ * directly so the broker is usable without ceremony, each overridable through
+ * `deps` for tests: `assembleContext` (via `deps.assembleSystem`) and
+ * `writeSessionHeader` (via `deps.writeChildHeader`).
  */
 
 import { assembleContext, type AssembleInput } from "../context/assemble.js";
 import type { EnvInfo } from "../context/knowledge.js";
 import type { EngineRegistry } from "../engines/index.js";
 import type { ModelRegistry } from "../models/registry.js";
+import { writeSessionHeader, type WriteSessionHeaderOpts } from "../session/store.js";
 import type { SessionBudget } from "../usage/budget.js";
 import type {
   AgentDefinition,
@@ -47,6 +49,29 @@ import type {
   TurnUsage,
   UsageRecord,
 } from "../types.js";
+
+/**
+ * A `DelegateRequest` plus the harness-side metadata the broker needs but the
+ * model never supplies.
+ *
+ * `DelegateRequest` is the frozen model-facing contract, and `spawnedBy` is not
+ * part of it: the tool-call id is assigned by the provider, read off the
+ * `ToolContext` by the `Delegate` tool, and attached here. A `DelegateFn` still
+ * takes a plain `DelegateRequest` — this is a structural superset, so callers
+ * that have the id can pass it and callers that don't are unaffected.
+ */
+export interface BrokeredDelegateRequest extends DelegateRequest {
+  /**
+   * Tool-call id in the parent that is spawning this child. Set by the
+   * `Delegate` tool from `ToolContext.toolCallId`, never by the model — the
+   * tool's input schema is `additionalProperties: false` and its parser copies
+   * only known keys, so a model cannot forge an edge in the delegation tree.
+   */
+  spawnedBy?: string;
+}
+
+/** One model's share of a delegation's spend (see `DelegateResult.perModelUsage`). */
+export type ModelUsageEntry = NonNullable<DelegateResult["perModelUsage"]>[number];
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -131,6 +156,15 @@ export interface BrokerDeps {
   newTaskId?: () => string;
   /** Injectable context assembler; defaults to `assembleContext`. */
   assembleSystem?: (input: AssembleInput) => string;
+  /**
+   * Writes the child session's transcript header. Defaults to
+   * `session/store.ts`'s `writeSessionHeader`, which is what makes a delegation
+   * tree reconstructable from transcripts alone: the header is the only record
+   * carrying `parentSessionId` and `spawnedBy`. Overridable so tests (and any
+   * caller that owns its own transcript layout) don't touch the real
+   * `~/.braid/sessions` tree.
+   */
+  writeChildHeader?: (opts: WriteSessionHeaderOpts) => void | Promise<void>;
 }
 
 /** A background child, as seen by the harness (not by the model). */
@@ -177,10 +211,21 @@ interface SpawnPlan {
   adHoc: boolean;
   prompt: string;
   expect?: { type: "json_schema"; schema: JsonSchema };
+  /** Parent tool-call id, stamped onto every child this plan produces. */
+  spawnedBy?: string;
 }
 
 /** Either something spawnable, or the refusal that takes its place. */
 type Planned = { kind: "spawn"; plan: SpawnPlan } | { kind: "reject"; result: DelegateResult };
+
+/** State carried across a metered fallback's second attempt. */
+interface SpawnOpts {
+  allowFallback: boolean;
+  carriedUsage?: TurnUsage;
+  carriedNote?: string;
+  /** Spend of the models that already ran, kept unmerged for attribution. */
+  carriedPerModel?: ModelUsageEntry[];
+}
 
 export function createBroker(deps: BrokerDeps): DelegateBroker {
   const { config, parent } = deps;
@@ -190,6 +235,7 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
   const semaphore = new Semaphore(Math.max(1, config.delegation.maxConcurrent));
   const tasks = new Map<string, TaskEntry>();
   const fraction = normalizeFraction(deps.childBudgetFraction);
+  const writeHeader = deps.writeChildHeader ?? writeSessionHeader;
 
   let taskSeq = 0;
   const nextTaskId = deps.newTaskId ?? ((): string => `task-${++taskSeq}`);
@@ -203,7 +249,7 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
    * concurrency semaphore: a request that can never run must not wait behind
    * one that can.
    */
-  function plan(req: DelegateRequest): Planned {
+  function plan(req: BrokeredDelegateRequest): Planned {
     const prompt = typeof req.prompt === "string" ? req.prompt : "";
     if (prompt.trim().length === 0) {
       return rejected(
@@ -221,7 +267,7 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
     if (parent.depth >= maxDepth) {
       return rejected(
         req.agent ?? req.model ?? "(not spawned)",
-        toolFailure(
+        declined(
           `delegation depth cap reached: this session is at depth ${parent.depth} ` +
             `and delegation.maxDepth is ${maxDepth}, so no child was spawned. ` +
             `Do this work yourself, or report back to your coordinator so it can ` +
@@ -292,6 +338,7 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
     };
     if (agent) built.agentName = agent.name;
     if (req.expect) built.expect = req.expect;
+    if (typeof req.spawnedBy === "string" && req.spawnedBy.length > 0) built.spawnedBy = req.spawnedBy;
     return { kind: "spawn", plan: built };
   }
 
@@ -321,13 +368,13 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
     if (!Array.isArray(pool) || pool.length === 0) return undefined; // unrestricted
     if (selector.includes(":")) {
       if (config.delegation.allowUnregistered) return undefined;
-      return toolFailure(
+      return declined(
         `unregistered model ref "${selector}" is not selectable ` +
           `(delegation.allowUnregistered is false). Selectable models: ${pool.join(", ")}.`,
       );
     }
     if (pool.includes(selector)) return undefined;
-    return toolFailure(
+    return declined(
       `model "${selector}" is not in the delegation pool. ` +
         `Selectable models this session: ${pool.join(", ")}.`,
     );
@@ -352,8 +399,12 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
 
   async function spawn(
     p: SpawnPlan,
-    opts: { allowFallback: boolean; carriedUsage?: TurnUsage; carriedNote?: string },
+    opts: SpawnOpts,
   ): Promise<DelegateResult> {
+    // Spend attributed to models that ran on earlier attempts (a metered
+    // fallback). Nothing below adds to it until a model has actually run.
+    const carriedPerModel = opts.carriedPerModel ?? [];
+
     // Budget slice. Only metered children draw from it; a subscription child is
     // flat-rate, so slicing one would invent a cost that does not exist and
     // would trip `confirmAboveUsd` for free work.
@@ -363,20 +414,29 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
     if (slice && p.adHoc && slice.limitUsd > config.delegation.confirmAboveUsd) {
       return failure(
         p,
-        toolFailure(
+        declined(
           `ad-hoc child on "${p.model.alias}" would be given a $${slice.limitUsd.toFixed(2)} ` +
             `budget slice, above delegation.confirmAboveUsd ($${config.delegation.confirmAboveUsd.toFixed(2)}). ` +
             `Approval is interactive and this is a non-interactive run, so the delegation was refused ` +
             `rather than approved by default. Use a named agent, narrow the task, or raise the threshold.`,
         ),
-        zeroUsage(),
+        opts.carriedUsage ?? zeroUsage(),
+        undefined,
+        carriedPerModel,
       );
     }
 
     if (slice && slice.limitUsd <= 0) {
       // No headroom at all: go straight to the fallback decision rather than
       // starting a session that is exhausted before its first token.
-      return budgetOutcome(p, budgetError(p, "the session's metered budget is already exhausted"), zeroUsage(), opts);
+      return budgetOutcome(
+        p,
+        budgetError(p, "the session's metered budget is already exhausted"),
+        opts.carriedUsage ?? zeroUsage(),
+        opts,
+        undefined,
+        carriedPerModel,
+      );
     }
 
     let engine: Engine;
@@ -391,7 +451,9 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
           retryable: false,
           cause: err,
         },
-        zeroUsage(),
+        opts.carriedUsage ?? zeroUsage(),
+        undefined,
+        carriedPerModel,
       );
     }
 
@@ -442,9 +504,25 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
           retryable: false,
           cause: err,
         },
-        zeroUsage(),
+        opts.carriedUsage ?? zeroUsage(),
+        undefined,
+        carriedPerModel,
       );
     }
+
+    // The child's transcript header. Written for every child that started —
+    // succeeded, refused, or failed — because `parentSessionId` + `spawnedBy`
+    // live only here, and a delegation edge that is only in memory is an edge
+    // nobody can reconstruct afterwards.
+    await recordHeader(p, run.ref);
+
+    // Per-model attribution. `run.usage` is this attempt's spend alone; the
+    // merged `usage` below is the sum, and after a metered fallback a sum under
+    // one model name is exactly the thing that makes cost unattributable.
+    const perModel: ModelUsageEntry[] = [
+      ...carriedPerModel,
+      { model: p.model.alias, engine: p.model.engine, usage: run.usage },
+    ];
 
     // Charge exactly once. The engine contract is that a session charges its
     // own `budget`; a session that reports a cost without charging (or an
@@ -464,9 +542,16 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
     const usage = opts.carriedUsage ? mergeUsage(opts.carriedUsage, run.usage) : run.usage;
     const outcome = classify(run);
 
-    if (outcome === "refusal") return refusalResult(p, run, usage);
+    if (outcome === "refusal") return refusalResult(p, run, usage, perModel);
     if (outcome === "budget") {
-      return budgetOutcome(p, run.error ?? budgetError(p, "the child's budget slice was exhausted"), usage, opts, run.ref);
+      return budgetOutcome(
+        p,
+        run.error ?? budgetError(p, "the child's budget slice was exhausted"),
+        usage,
+        opts,
+        run.ref,
+        perModel,
+      );
     }
     if (outcome === "error") {
       return failure(
@@ -478,27 +563,31 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
         },
         usage,
         run.ref,
+        perModel,
       );
     }
 
     // Structured output: the child had its one retry inside `runChild`.
     if (p.expect && !run.validation?.ok) {
       const errors = run.validation?.errors ?? ["no response to validate"];
-      return {
-        ok: false,
-        result: run.text,
-        model: p.model.alias,
-        usage,
-        sessionRef: childRef(run.ref),
-        note: combineNotes(opts.carriedNote, undefined),
-        error: {
-          code: "protocol",
-          message:
-            `child on "${p.model.alias}" did not produce output matching the requested ` +
-            `JSON schema, after one corrective retry: ${errors.join("; ")}`,
-          retryable: false,
+      return withPerModel(
+        {
+          ok: false,
+          result: run.text,
+          model: p.model.alias,
+          usage,
+          sessionRef: childRef(run.ref, p.spawnedBy),
+          note: combineNotes(opts.carriedNote, undefined),
+          error: {
+            code: "protocol",
+            message:
+              `child on "${p.model.alias}" did not produce output matching the requested ` +
+              `JSON schema, after one corrective retry: ${errors.join("; ")}`,
+            retryable: false,
+          },
         },
-      };
+        perModel,
+      );
     }
 
     const notes: (string | undefined)[] = [opts.carriedNote];
@@ -506,14 +595,40 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
       notes.push("child stopped at its output-token limit; the result may be truncated");
     }
 
-    return {
-      ok: true,
-      result: p.expect && run.validation?.ok ? run.validation.value : run.text,
-      model: p.model.alias,
-      usage,
-      sessionRef: childRef(run.ref),
-      note: combineNotes(...notes),
+    return withPerModel(
+      {
+        ok: true,
+        result: p.expect && run.validation?.ok ? run.validation.value : run.text,
+        model: p.model.alias,
+        usage,
+        sessionRef: childRef(run.ref, p.spawnedBy),
+        note: combineNotes(...notes),
+      },
+      perModel,
+    );
+  }
+
+  /**
+   * Write the child's transcript header. Never throws and never fails a
+   * delegation: a missing header costs a reconstructable edge, not a result.
+   */
+  async function recordHeader(p: SpawnPlan, ref: SessionRef | undefined): Promise<void> {
+    if (!ref) return;
+    const header: WriteSessionHeaderOpts = {
+      sessionId: ref.sessionId,
+      projectHash: ref.projectHash || parent.ref.projectHash,
+      model: p.model.id,
+      cwd: deps.context.cwd,
+      parentSessionId: parent.ref.sessionId,
+      label: p.label,
+      homeDir: deps.context.homeDir,
     };
+    if (p.spawnedBy !== undefined) header.spawnedBy = p.spawnedBy;
+    try {
+      await writeHeader(header);
+    } catch {
+      // Transcript bookkeeping must never break delegation.
+    }
   }
 
   /**
@@ -529,8 +644,9 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
     p: SpawnPlan,
     error: HarnessError,
     usage: TurnUsage,
-    opts: { allowFallback: boolean; carriedUsage?: TurnUsage; carriedNote?: string },
+    opts: SpawnOpts,
     ref?: SessionRef,
+    perModel: ModelUsageEntry[] = [],
   ): Promise<DelegateResult> {
     const fallbackAlias = config.defaults.meteredFallback?.[p.model.alias];
 
@@ -543,32 +659,38 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
             `trade a budget stop for a different failure (for security work on a non-Anthropic ` +
             `model, an outright refusal).`
           : `already running on the fallback model, so no further reroute was attempted.`;
-      return {
-        ok: false,
-        result: "",
-        model: p.model.alias,
-        usage,
-        sessionRef: childRef(ref),
-        note: combineNotes(opts.carriedNote, `metered budget exhausted; ${why}`),
-        error,
-      };
+      return withPerModel(
+        {
+          ok: false,
+          result: "",
+          model: p.model.alias,
+          usage,
+          sessionRef: childRef(ref, p.spawnedBy),
+          note: combineNotes(opts.carriedNote, `metered budget exhausted; ${why}`),
+          error,
+        },
+        perModel,
+      );
     }
 
     const resolved = tryResolve(fallbackAlias);
     if ("error" in resolved) {
-      return {
-        ok: false,
-        result: "",
-        model: p.model.alias,
-        usage,
-        sessionRef: childRef(ref),
-        note: combineNotes(
-          opts.carriedNote,
-          `metered budget exhausted; the configured fallback "${fallbackAlias}" could not be ` +
-            `resolved (${resolved.error.message}), so nothing was rerouted.`,
-        ),
-        error,
-      };
+      return withPerModel(
+        {
+          ok: false,
+          result: "",
+          model: p.model.alias,
+          usage,
+          sessionRef: childRef(ref, p.spawnedBy),
+          note: combineNotes(
+            opts.carriedNote,
+            `metered budget exhausted; the configured fallback "${fallbackAlias}" could not be ` +
+              `resolved (${resolved.error.message}), so nothing was rerouted.`,
+          ),
+          error,
+        },
+        perModel,
+      );
     }
 
     const fallbackModel = resolved.model;
@@ -577,30 +699,43 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
     // there is still budget to spend.
     const fallbackMetered = fallbackModel.engine !== "anthropic";
     if (fallbackMetered && deps.budget && deps.budget.remainingUsd() <= 0) {
-      return {
-        ok: false,
-        result: "",
-        model: p.model.alias,
-        usage,
-        sessionRef: childRef(ref),
-        note: combineNotes(
-          opts.carriedNote,
-          `metered budget exhausted; the configured fallback "${fallbackAlias}" is also metered ` +
-            `and the session has no headroom left, so nothing was rerouted.`,
-        ),
-        error,
-      };
+      return withPerModel(
+        {
+          ok: false,
+          result: "",
+          model: p.model.alias,
+          usage,
+          sessionRef: childRef(ref, p.spawnedBy),
+          note: combineNotes(
+            opts.carriedNote,
+            `metered budget exhausted; the configured fallback "${fallbackAlias}" is also metered ` +
+              `and the session has no headroom left, so nothing was rerouted.`,
+          ),
+          error,
+        },
+        perModel,
+      );
     }
 
     const note = `metered budget exhausted; ran on ${fallbackAlias} instead of ${p.model.alias}`;
     return spawn(
       { ...p, model: fallbackModel },
-      { allowFallback: false, carriedUsage: usage, carriedNote: combineNotes(opts.carriedNote, note) },
+      {
+        allowFallback: false,
+        carriedUsage: usage,
+        carriedNote: combineNotes(opts.carriedNote, note),
+        carriedPerModel: perModel,
+      },
     );
   }
 
   /** A refusal is reported, never retried elsewhere (§6.7). */
-  function refusalResult(p: SpawnPlan, run: ChildRun, usage: TurnUsage): DelegateResult {
+  function refusalResult(
+    p: SpawnPlan,
+    run: ChildRun,
+    usage: TurnUsage,
+    perModel: ModelUsageEntry[],
+  ): DelegateResult {
     const securityCoordinator = config.defaults.securityCoordinator;
     const securityWorker = config.defaults.securitySubagent ?? config.defaults.subagent;
     const category = run.error?.category ?? "unspecified";
@@ -614,12 +749,12 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
         : `No securityCoordinator is configured, so there is no classifier-free model to re-route to; ` +
           `report this back rather than retrying.`;
 
-    return {
+    return withPerModel({
       ok: false,
       result: run.text,
       model: p.model.alias,
       usage,
-      sessionRef: childRef(run.ref),
+      sessionRef: childRef(run.ref, p.spawnedBy),
       note:
         `refused by "${p.model.alias}" (category: ${category}). Every Anthropic model carries a ` +
         `cybersecurity safety classifier that declines most security content, including benign, ` +
@@ -630,7 +765,7 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
         message: `child on "${p.model.alias}" refused the task`,
         retryable: false,
       },
-    };
+    }, perModel);
   }
 
   // ── result builders ───────────────────────────────────────────────────────
@@ -651,21 +786,35 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
     error: HarnessError,
     usage: TurnUsage,
     ref?: SessionRef,
+    perModel: ModelUsageEntry[] = [],
   ): DelegateResult {
-    return {
-      ok: false,
-      result: "",
-      model: p.model.alias,
-      usage,
-      sessionRef: childRef(ref),
-      error,
-    };
+    return withPerModel(
+      {
+        ok: false,
+        result: "",
+        model: p.model.alias,
+        usage,
+        sessionRef: childRef(ref, p.spawnedBy),
+        error,
+      },
+      perModel,
+    );
   }
 
-  /** The child's ref, linked back to the parent for transcript reconstruction. */
-  function childRef(ref: SessionRef | undefined): SessionRef {
+  /**
+   * The child's ref, linked back to the parent for transcript reconstruction:
+   * `parentSessionId` names the parent session, `spawnedBy` names the exact
+   * tool call inside it. Together they are the edge.
+   *
+   * With no child ref there is no child — nothing was spawned — so the parent's
+   * own ref is returned unstamped rather than being labelled as its own child.
+   */
+  function childRef(ref: SessionRef | undefined, spawnedBy?: string): SessionRef {
     if (!ref) return { ...parent.ref };
-    return { ...ref, parentSessionId: ref.parentSessionId ?? parent.ref.sessionId };
+    const out: SessionRef = { ...ref, parentSessionId: ref.parentSessionId ?? parent.ref.sessionId };
+    const id = ref.spawnedBy ?? spawnedBy;
+    if (id !== undefined) out.spawnedBy = id;
+    return out;
   }
 
   function budgetError(p: SpawnPlan, why: string): HarnessError {
@@ -702,7 +851,9 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
   const delegate: DelegateFn = async (req: DelegateRequest): Promise<DelegateResult> => {
     let planned: Planned;
     try {
-      planned = plan(req ?? ({} as DelegateRequest));
+      // `DelegateFn` is typed on the model-facing request; the `Delegate` tool
+      // hands over the structural superset that also carries `spawnedBy`.
+      planned = plan((req ?? {}) as BrokeredDelegateRequest);
     } catch (err) {
       return refuse(req?.agent ?? req?.model ?? "(unresolved)", {
         code: "internal",
@@ -737,13 +888,19 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
       const promise = (async (): Promise<DelegateResult> => {
         const release = await semaphore.acquire();
         try {
-          return await spawn(p, { allowFallback: true });
+          const settled = await spawn(p, { allowFallback: true });
+          // The settled result is retrieved by task id; carrying the id back
+          // keeps it self-identifying for a caller holding several at once.
+          settled.taskId = id;
+          return settled;
         } catch (err) {
-          return failure(
+          const failed = failure(
             p,
             { code: "internal", message: `background child failed: ${describe(err)}`, retryable: false, cause: err },
             zeroUsage(),
           );
+          failed.taskId = id;
+          return failed;
         } finally {
           release();
           info.status = "done";
@@ -753,9 +910,15 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
       promise.catch(() => undefined);
       tasks.set(id, { info, promise });
 
-      return {
+      const ack: DelegateResult = {
         ok: true,
-        result: id,
+        // `taskId` is the handle; `result` is prose. They were the same string
+        // once, which meant a coordinator reading the result got an opaque
+        // token and anything reading the handle had to know it was in there.
+        taskId: id,
+        result:
+          `Background task "${id}" is running on ${p.model.alias} (label: ${p.label}). ` +
+          `Its result will be delivered separately.`,
         model: p.model.alias,
         usage: zeroUsage(),
         sessionRef: { sessionId: id, projectHash: parent.ref.projectHash, parentSessionId: parent.ref.sessionId },
@@ -764,6 +927,8 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
           `continue; its result is delivered separately. Do not wait on it by polling — carry on with ` +
           `work that does not depend on it.`,
       };
+      if (p.spawnedBy !== undefined) ack.sessionRef.spawnedBy = p.spawnedBy;
+      return ack;
     }
 
     const release = await semaphore.acquire();
@@ -1180,6 +1345,28 @@ class Semaphore {
 
 function toolFailure(message: string): HarnessError {
   return { code: "tool_failure", message, retryable: false };
+}
+
+/**
+ * The harness itself declined to spawn: depth cap, pool violation, or spend
+ * that would need interactive confirmation.
+ *
+ * Deliberately NOT `tool_failure`, which says "a tool ran and broke" and invites
+ * a retry. Nothing ran here and nothing was spent, so the identical call will be
+ * declined identically — the only useful response is to re-plan.
+ */
+function declined(message: string): HarnessError {
+  return { code: "limit", message, retryable: false };
+}
+
+/**
+ * Attach a per-model breakdown when — and only when — more than one model ran.
+ * A single-model delegation already has full attribution in `model` + `usage`;
+ * repeating it as a one-element array would be noise on every ordinary result.
+ */
+function withPerModel(result: DelegateResult, entries: ModelUsageEntry[]): DelegateResult {
+  if (entries.length > 1) result.perModelUsage = entries;
+  return result;
 }
 
 function combineNotes(...notes: (string | undefined)[]): string | undefined {

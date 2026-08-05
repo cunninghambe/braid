@@ -1,9 +1,20 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createEngineRegistry } from "./index.js";
 import type { RunToolFn, ToolInvocation } from "./index.js";
-import { createOpenRouterEngine } from "./openrouter.js";
-import type { OpenRouterEngineDeps } from "./openrouter.js";
+import { createOpenRouterEngine, heuristicSummary, isContextOverflow, renderTranscript } from "./openrouter.js";
+import type {
+  CompactionMessage,
+  ContextOptions,
+  HistoryMessage,
+  OpenRouterEngineDeps,
+  SummarizeRequest,
+} from "./openrouter.js";
+import { appendEvent, appendTurnStart, rebuildMessages, writeSessionHeader } from "../session/store.js";
 import type {
   AgentEvent,
   AgentSession,
@@ -109,6 +120,16 @@ function mockFetch(responses: Array<() => Response>): void {
     const next = queue.shift();
     if (!next) throw new Error(`unexpected fetch call #${fetchCalls.length}`);
     return next();
+  });
+  globalThis.fetch = fetchSpy as unknown as typeof fetch;
+}
+
+/** Dispatch by request shape — the summarizer's call is the non-streaming one. */
+function mockFetchDispatch(handler: (body: Record<string, unknown>) => Response): void {
+  fetchSpy = vi.fn(async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    fetchCalls.push({ url, init, body });
+    return handler(body);
   });
   globalThis.fetch = fetchSpy as unknown as typeof fetch;
 }
@@ -690,6 +711,184 @@ describe("openrouter engine — cache discipline", () => {
   });
 });
 
+describe("openrouter engine — resume rehydration", () => {
+  const priorHistory: HistoryMessage[] = [
+    { role: "user", content: "earlier question" },
+    { role: "assistant", content: "earlier answer" },
+  ];
+
+  it("injects rehydrated history after the system message and before the new user turn", async () => {
+    mockFetch([() => plainTextTurn("hi")]);
+    const loadHistory = vi.fn(async (sessionId: string) => {
+      expect(sessionId).toBe("resumed-1");
+      return priorHistory;
+    });
+    const session = await startSession(
+      { loadHistory },
+      { resumeFrom: { sessionId: "resumed-1", projectHash: "ph" } },
+    );
+    await collect(session, "continue");
+
+    expect(loadHistory).toHaveBeenCalledWith("resumed-1");
+    expect(messagesOf(call(0))).toEqual([
+      { role: "system", content: "You are braid." },
+      { role: "user", content: "earlier question" },
+      { role: "assistant", content: "earlier answer" },
+      { role: "user", content: "continue" },
+    ]);
+  });
+
+  it("keeps rehydrated history in a resumed session's second request (append-only)", async () => {
+    mockFetch([() => plainTextTurn("first reply"), () => plainTextTurn("second reply")]);
+    const session = await startSession(
+      { loadHistory: async () => priorHistory },
+      { resumeFrom: { sessionId: "resumed-2", projectHash: "ph" } },
+    );
+    await collect(session, "turn one");
+    await collect(session, "turn two");
+
+    expect(fetchCalls.length).toBe(2);
+    expect(messagesOf(call(1))).toEqual([
+      { role: "system", content: "You are braid." },
+      { role: "user", content: "earlier question" },
+      { role: "assistant", content: "earlier answer" },
+      { role: "user", content: "turn one" },
+      { role: "assistant", content: "first reply" },
+      { role: "user", content: "turn two" },
+    ]);
+    // The second request's prefix is exactly the first request's messages.
+    const first = messagesOf(call(0));
+    const second = messagesOf(call(1));
+    expect(JSON.stringify(second.slice(0, first.length))).toBe(JSON.stringify(first));
+  });
+
+  it("starts with empty history when resuming without a loadHistory dep", async () => {
+    mockFetch([() => plainTextTurn("hi")]);
+    const session = await startSession({}, { resumeFrom: { sessionId: "r", projectHash: "ph" } });
+    await collect(session, "hello");
+    expect(messagesOf(call(0))).toEqual([
+      { role: "system", content: "You are braid." },
+      { role: "user", content: "hello" },
+    ]);
+  });
+
+  it("does not call loadHistory on a fresh (non-resumed) session", async () => {
+    mockFetch([() => plainTextTurn("hi")]);
+    const loadHistory = vi.fn(async () => priorHistory);
+    const session = await startSession({ loadHistory });
+    await collect(session, "hello");
+    expect(loadHistory).not.toHaveBeenCalled();
+    expect(messagesOf(call(0))).toEqual([
+      { role: "system", content: "You are braid." },
+      { role: "user", content: "hello" },
+    ]);
+  });
+
+  it("swallows a loadHistory failure, warns, and continues with empty history", async () => {
+    mockFetch([() => plainTextTurn("hi")]);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const loadHistory = async (): Promise<HistoryMessage[]> => {
+      throw new Error("disk read failed");
+    };
+    const session = await startSession(
+      { loadHistory },
+      { resumeFrom: { sessionId: "r", projectHash: "ph" } },
+    );
+    await collect(session, "hello");
+
+    expect(messagesOf(call(0))).toEqual([
+      { role: "system", content: "You are braid." },
+      { role: "user", content: "hello" },
+    ]);
+    expect(warn).toHaveBeenCalled();
+    expect(String(warn.mock.calls[0]?.[0])).toContain("disk read failed");
+    warn.mockRestore();
+  });
+});
+
+describe("openrouter engine — resume via session/store.rebuildMessages (integration)", () => {
+  let home: string;
+
+  beforeEach(async () => {
+    home = await mkdtemp(join(tmpdir(), "braid-openrouter-resume-"));
+  });
+
+  afterEach(async () => {
+    await rm(home, { recursive: true, force: true });
+  });
+
+  it("resumes a real on-disk transcript end to end, repairing a call interrupted mid-flight", async () => {
+    const projectHash = "proj-hash";
+    const sessionId = "resume-e2e";
+    await writeSessionHeader({ sessionId, projectHash, model: "flash", cwd: "/repo", homeDir: home });
+    await appendTurnStart(projectHash, sessionId, { type: "text", text: "read a.ts" }, home);
+    await appendEvent(
+      projectHash,
+      sessionId,
+      { type: "tool_call", id: "call_1", name: "Read", input: { path: "a.ts" } },
+      home,
+    );
+    await appendEvent(
+      projectHash,
+      sessionId,
+      { type: "tool_result", id: "call_1", name: "Read", output: "1\tconst x=1;", isError: false },
+      home,
+    );
+    await appendEvent(projectHash, sessionId, { type: "text_delta", text: "It's a const." }, home);
+    await appendEvent(
+      projectHash,
+      sessionId,
+      { type: "done", stopReason: "end_turn", text: "It's a const." },
+      home,
+    );
+    // A second turn interrupted mid-flight: the tool call was recorded but the
+    // process was killed before its result — no tool_result, no done.
+    await appendTurnStart(projectHash, sessionId, { type: "text", text: "now run the tests" }, home);
+    await appendEvent(
+      projectHash,
+      sessionId,
+      { type: "tool_call", id: "call_2", name: "Bash", input: { command: "npm test" } },
+      home,
+    );
+
+    mockFetch([() => plainTextTurn("continuing")]);
+    const session = await startSession(
+      { loadHistory: (id) => rebuildMessages(id, home) },
+      { resumeFrom: { sessionId, projectHash } },
+    );
+    await collect(session, "what happened?");
+
+    expect(messagesOf(call(0))).toEqual([
+      { role: "system", content: "You are braid." },
+      { role: "user", content: "read a.ts" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "call_1", type: "function", function: { name: "Read", arguments: JSON.stringify({ path: "a.ts" }) } },
+        ],
+      },
+      { role: "tool", tool_call_id: "call_1", name: "Read", content: "1\tconst x=1;" },
+      { role: "assistant", content: "It's a const." },
+      { role: "user", content: "now run the tests" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "call_2", type: "function", function: { name: "Bash", arguments: JSON.stringify({ command: "npm test" }) } },
+        ],
+      },
+      {
+        role: "tool",
+        tool_call_id: "call_2",
+        name: "Bash",
+        content: "[no result recorded: the session was interrupted before this tool call finished]",
+      },
+      { role: "user", content: "what happened?" },
+    ]);
+  });
+});
+
 describe("openrouter engine — auth, retries and failures", () => {
   it("starts a session without a key and surfaces auth failure on send", async () => {
     mockFetch([]);
@@ -923,6 +1122,795 @@ describe("engine registry", () => {
     registry.register(stub);
     expect(registry.get("anthropic")).toBe(stub);
     expect(Object.keys(registry.engines).sort()).toEqual(["anthropic", "openrouter"]);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Context management (SPEC §6.3)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const GREP: ToolDefinition = {
+  name: "Grep",
+  description: "Search files with ripgrep.",
+  inputSchema: {
+    type: "object",
+    properties: { pattern: { type: "string" } },
+    required: ["pattern"],
+  },
+  readOnly: true,
+};
+
+/** One tool round-trip that calls Grep. */
+function grepTurn(id: string, usage?: Record<string, unknown>): Response {
+  const pieces = [
+    frame(toolCallChunk(0, { id, name: "Grep", args: `{"pattern":"${id}"}` })),
+    frame(finishChunk("tool_calls")),
+  ];
+  if (usage) pieces.push(frame(usageChunk(usage)));
+  pieces.push("data: [DONE]\n\n");
+  return sseResponse(pieces);
+}
+
+/** A believable multi-line ripgrep result of roughly `chars` characters. */
+function grepOutput(tag: string, chars: number): string {
+  const lines: string[] = [];
+  let total = 0;
+  for (let i = 0; total < chars; i++) {
+    const line = `src/${tag}/file${i}.ts:${i}:  const value${i} = compute(${i});`;
+    lines.push(line);
+    total += line.length + 1;
+  }
+  return lines.join("\n");
+}
+
+/** `n` Grep round-trips, then a final text turn. */
+function toolRounds(n: number, final = "all done"): Array<() => Response> {
+  const out: Array<() => Response> = [];
+  for (let i = 0; i < n; i++) {
+    const id = `c${i}`;
+    out.push(() => grepTurn(id));
+  }
+  out.push(() => plainTextTurn(final));
+  return out;
+}
+
+function compactionDeps(
+  context: ContextOptions,
+  chars = 3000,
+): Partial<OpenRouterEngineDeps> {
+  return {
+    runTool: async (_name, input) => ({
+      output: grepOutput(String((input as { pattern?: string }).pattern ?? "x"), chars),
+      isError: false,
+    }),
+    context,
+  };
+}
+
+function windowed(contextLength?: number): Partial<SessionOpts> {
+  return {
+    model: contextLength === undefined ? model() : model({ contextLength }),
+    tools: [...TOOLS, GREP],
+  };
+}
+
+function lastMessages(): Array<Record<string, unknown>> {
+  return messagesOf(call(fetchCalls.length - 1));
+}
+
+function roles(messages: Array<Record<string, unknown>>, role: string): Array<Record<string, unknown>> {
+  return messages.filter((m) => m["role"] === role);
+}
+
+function notices(events: AgentEvent[]): string[] {
+  return events.filter((e) => e.type === "notice").map((e) => (e as { message: string }).message);
+}
+
+/** Every tool result must still answer a tool call the model can see. */
+function assertWellFormed(messages: Array<Record<string, unknown>>): void {
+  expect(messages[0]).toEqual({ role: "system", content: "You are braid." });
+  const declared = new Set<string>();
+  for (const msg of messages) {
+    if (msg["role"] === "assistant") {
+      const calls = (msg["tool_calls"] as Array<{ id: string }> | undefined) ?? [];
+      for (const c of calls) declared.add(c.id);
+    }
+    if (msg["role"] === "tool") {
+      expect(declared.has(String(msg["tool_call_id"]))).toBe(true);
+    }
+  }
+}
+
+describe("openrouter engine — microcompaction", () => {
+  it("truncates old tool results to a summary line, keeping the call intact", async () => {
+    mockFetch(toolRounds(5));
+    const session = await startSession(
+      compactionDeps({
+        microcompactAtFraction: 0.6,
+        // Disabled: this test isolates microcompaction.
+        compactAtFraction: 5,
+        minToolResultChars: 500,
+        minReclaimFraction: 0.01,
+        keepRecentToolResults: 2,
+      }),
+      windowed(4000),
+    );
+    const events = await collect(session);
+
+    const last = lastMessages();
+    assertWellFormed(last);
+    const results = roles(last, "tool");
+    expect(results).toHaveLength(5);
+
+    const contents = results.map((m) => String(m["content"]));
+    // Oldest three are one-liners; the two most recent survive verbatim.
+    expect(contents.slice(0, 3).every((c) => c.startsWith("[truncated:"))).toBe(true);
+    expect(contents.slice(3).some((c) => c.startsWith("[truncated:"))).toBe(false);
+    expect(contents[3]).toContain("src/c3/file0.ts");
+    expect(contents[0]).toMatch(
+      /^\[truncated: \d+(\.\d+)?KB of Grep output, \d+ matches; begins "src\/c0\/file0\.ts/,
+    );
+
+    // The tool_call side of the exchange is untouched — the model still knows
+    // what it asked for, and the ids still pair up.
+    expect(results[0]!["tool_call_id"]).toBe("c0");
+    expect(roles(last, "assistant")[0]).toEqual({
+      role: "assistant",
+      content: null,
+      tool_calls: [
+        {
+          id: "c0",
+          type: "function",
+          function: { name: "Grep", arguments: '{"pattern":"c0"}' },
+        },
+      ],
+    });
+
+    expect(notices(events).some((m) => m.startsWith("microcompaction: truncated"))).toBe(true);
+    expect(notices(events).some((m) => m.includes("prompt cache"))).toBe(true);
+  });
+
+  it("keeps the most recent three tool results by default", async () => {
+    mockFetch(toolRounds(6));
+    const session = await startSession(
+      compactionDeps({ microcompactAtFraction: 0.6, compactAtFraction: 5 }),
+      windowed(4000),
+    );
+    await collect(session);
+
+    const contents = roles(lastMessages(), "tool").map((m) => String(m["content"]));
+    expect(contents).toHaveLength(6);
+    expect(contents.slice(0, 3).every((c) => c.startsWith("[truncated:"))).toBe(true);
+    expect(contents.slice(3).every((c) => c.includes("const value0"))).toBe(true);
+  });
+
+  it("declines to truncate when the reclaim cannot justify the cache reset", async () => {
+    mockFetch(toolRounds(5));
+    const session = await startSession(
+      compactionDeps({
+        microcompactAtFraction: 0.6,
+        compactAtFraction: 5,
+        // A pass would have to free 90% of the window to run.
+        minReclaimFraction: 0.9,
+      }),
+      windowed(4000),
+    );
+    const events = await collect(session);
+
+    const contents = roles(lastMessages(), "tool").map((m) => String(m["content"]));
+    expect(contents.some((c) => c.startsWith("[truncated:"))).toBe(false);
+    expect(notices(events).some((m) => m.includes("microcompaction"))).toBe(false);
+  });
+
+  it("leaves short tool results alone", async () => {
+    mockFetch(toolRounds(5));
+    const session = await startSession(
+      compactionDeps(
+        {
+          microcompactAtFraction: 0.1,
+          compactAtFraction: 5,
+          minReclaimFraction: 0,
+          minToolResultChars: 4000,
+        },
+        3000,
+      ),
+      windowed(4000),
+    );
+    await collect(session);
+    const contents = roles(lastMessages(), "tool").map((m) => String(m["content"]));
+    expect(contents.some((c) => c.startsWith("[truncated:"))).toBe(false);
+  });
+});
+
+describe("openrouter engine — threshold compaction", () => {
+  const thresholdContext: ContextOptions = {
+    // Microcompaction disabled so the threshold path is measured on its own.
+    microcompactAtFraction: 5,
+    compactAtFraction: 0.8,
+    tailFraction: 0.25,
+    keepRecentMessages: 2,
+    keepRecentTurns: 1,
+  };
+
+  it("summarizes the head, keeps the tail verbatim, and says so", async () => {
+    const requests: SummarizeRequest[] = [];
+    const summarize = vi.fn(async (req: SummarizeRequest) => {
+      requests.push(req);
+      return "goal: search the tree; found 4 hits";
+    });
+
+    mockFetch(toolRounds(5));
+    const session = await startSession(
+      compactionDeps({ ...thresholdContext, summarize }),
+      windowed(4000),
+    );
+    const events = await collect(session);
+
+    expect(summarize).toHaveBeenCalledTimes(1);
+    const last = lastMessages();
+    assertWellFormed(last);
+
+    // [system, summary, ...tail]. Uncompacted this run would be 12 messages.
+    expect(last.length).toBeLessThan(12);
+    expect(last[0]).toEqual({ role: "system", content: "You are braid." });
+    expect(last[1]!["role"]).toBe("user");
+    expect(String(last[1]!["content"])).toContain("[conversation summary");
+    expect(String(last[1]!["content"])).toContain("goal: search the tree; found 4 hits");
+    // The tail is kept verbatim — same ids, same untruncated bytes.
+    expect(last.at(-2)).toMatchObject({ role: "assistant", tool_calls: [{ id: "c4" }] });
+    expect(last.at(-1)).toMatchObject({ role: "tool", tool_call_id: "c4" });
+    expect(String(last.at(-1)!["content"])).toContain("src/c4/file0.ts");
+    expect(String(last.at(-1)!["content"])).not.toContain("[truncated:");
+
+    const notice = notices(events).find((m) => m.startsWith("compacted conversation"));
+    expect(notice).toBeDefined();
+    expect(notice).toContain("of the 4.0K-token window");
+    expect(notice).toContain("prompt cache");
+  });
+
+  it("hands the summarizer the dropped messages in provider-neutral form", async () => {
+    let captured: SummarizeRequest | undefined;
+    const summarize = async (req: SummarizeRequest): Promise<string> => {
+      captured = req;
+      return "summary";
+    };
+
+    mockFetch(toolRounds(5));
+    const session = await startSession(
+      compactionDeps({ ...thresholdContext, summarize }),
+      windowed(4000),
+    );
+    await collect(session);
+
+    expect(captured).toBeDefined();
+    const req = captured as SummarizeRequest;
+    expect(req.model.alias).toBe("flash");
+    expect(req.previousSummary).toBeUndefined();
+    expect(req.approxTokens).toBeGreaterThan(500);
+    expect(req.signal.aborted).toBe(false);
+
+    // The opening user turn plus whole Grep round-trips — never half of one,
+    // and never the system message (index 0 is not compactable).
+    expect(req.messages.length).toBeGreaterThanOrEqual(5);
+    expect(req.messages.length % 2).toBe(1);
+    expect(req.messages.every((m) => m.role !== "system")).toBe(true);
+    expect(req.messages[0]).toEqual({ role: "user", text: "hello" });
+    expect(req.messages[1]).toMatchObject({
+      role: "assistant",
+      toolCalls: [{ id: "c0", name: "Grep", arguments: '{"pattern":"c0"}' }],
+    });
+    expect(req.messages[2]).toMatchObject({
+      role: "tool",
+      toolName: "Grep",
+      toolCallId: "c0",
+    });
+    expect(req.messages[2]!.text).toContain("src/c0/file0.ts");
+  });
+
+  it("folds the previous summary into the next one", async () => {
+    let n = 0;
+    const seen: Array<string | undefined> = [];
+    const summarize = async (req: SummarizeRequest): Promise<string> => {
+      seen.push(req.previousSummary);
+      n += 1;
+      return `SUMMARY ${n}`;
+    };
+
+    const d = compactionDeps({ ...thresholdContext, summarize });
+    const session = await startSession(d, windowed(4000));
+
+    mockFetch(toolRounds(5));
+    await collect(session, "first");
+    mockFetch(toolRounds(5, "second done"));
+    await collect(session, "second");
+
+    // Each pass after the first is handed the block the previous one wrote.
+    expect(seen.length).toBeGreaterThanOrEqual(2);
+    expect(seen[0]).toBeUndefined();
+    expect(seen.slice(1)).toEqual(seen.slice(1).map((_, i) => `SUMMARY ${i + 1}`));
+    const last = lastMessages();
+    assertWellFormed(last);
+    expect(String(last[1]!["content"])).toContain(`SUMMARY ${n}`);
+    // Exactly one summary block survives — they do not stack up.
+    expect(last.filter((m) => String(m["content"]).includes("[conversation summary"))).toHaveLength(1);
+  });
+
+  it("falls back to a mechanical outline when the summarizer fails", async () => {
+    const summarize = async (): Promise<string> => {
+      throw new Error("summarizer offline");
+    };
+
+    mockFetch(toolRounds(5));
+    const session = await startSession(
+      compactionDeps({ ...thresholdContext, summarize }),
+      windowed(4000),
+    );
+    const events = await collect(session);
+
+    const warn = notices(events).find((m) => m.includes("falling back"));
+    expect(warn).toBeDefined();
+    expect(warn).toContain("summarizer offline");
+
+    const summaryBlock = String(lastMessages()[1]!["content"]);
+    expect(summaryBlock).toContain("Automatic summarization was unavailable");
+    expect(summaryBlock).toMatch(/Tools used: Grep×[1-9]/);
+    expect(summaryBlock).toContain('Earliest request: "hello"');
+    expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "end_turn" });
+  });
+
+  it("does nothing when the model's context window is unknown", async () => {
+    const summarize = vi.fn(async () => "never");
+    mockFetch(toolRounds(6));
+    const session = await startSession(
+      compactionDeps({ ...thresholdContext, summarize }),
+      windowed(undefined),
+    );
+    const events = await collect(session);
+
+    expect(summarize).not.toHaveBeenCalled();
+    expect(notices(events)).toEqual([]);
+    expect(lastMessages()).toHaveLength(14);
+  });
+
+  it("uses fallbackContextLength when the catalog has none", async () => {
+    const summarize = vi.fn(async () => "fallback summary");
+    mockFetch(toolRounds(5));
+    const session = await startSession(
+      compactionDeps({ ...thresholdContext, summarize, fallbackContextLength: 4000 }),
+      windowed(undefined),
+    );
+    await collect(session);
+    expect(summarize).toHaveBeenCalledTimes(1);
+    expect(String(lastMessages()[1]!["content"])).toContain("fallback summary");
+  });
+
+  it("respects enabled: false", async () => {
+    const summarize = vi.fn(async () => "never");
+    mockFetch(toolRounds(6));
+    const session = await startSession(
+      compactionDeps({ ...thresholdContext, summarize, enabled: false }),
+      windowed(4000),
+    );
+    const events = await collect(session);
+
+    expect(summarize).not.toHaveBeenCalled();
+    expect(notices(events)).toEqual([]);
+    expect(lastMessages()).toHaveLength(14);
+  });
+
+  it("warns instead of thrashing when the recent turns alone fill the window", async () => {
+    const summarize = vi.fn(async () => "never");
+    mockFetch(toolRounds(2));
+    const session = await startSession(
+      compactionDeps(
+        {
+          microcompactAtFraction: 5,
+          compactAtFraction: 0.1,
+          tailFraction: 1,
+          summarize,
+        },
+        3000,
+      ),
+      windowed(4000),
+    );
+    const events = await collect(session);
+
+    expect(summarize).not.toHaveBeenCalled();
+    expect(notices(events).some((m) => m.includes("nothing older left to compact"))).toBe(true);
+    expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "end_turn" });
+  });
+});
+
+describe("openrouter engine — size estimation", () => {
+  const context: ContextOptions = {
+    microcompactAtFraction: 5,
+    compactAtFraction: 0.8,
+    tailFraction: 0.25,
+    keepRecentMessages: 2,
+    keepRecentTurns: 1,
+  };
+
+  it("trusts the provider's prompt_tokens over the character proxy", async () => {
+    const summarize = vi.fn(async () => "calibrated");
+    // Three rounds are well under the window by character count alone...
+    mockFetch([
+      () => grepTurn("c0"),
+      () => grepTurn("c1"),
+      // ...but the provider says the real prompt is far larger than it looks.
+      () => grepTurn("c2", { prompt_tokens: 20_000, completion_tokens: 10 }),
+      () => plainTextTurn("done"),
+    ]);
+    const session = await startSession(
+      compactionDeps({ ...context, summarize }),
+      windowed(4000),
+    );
+    await collect(session);
+    expect(summarize).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not compact when the provider reports a smaller prompt than it looks", async () => {
+    const summarize = vi.fn(async () => "never");
+    // By characters alone this crosses 80% of a 4000-token window; the
+    // provider's own numbers say otherwise, so the cache stays warm.
+    const usage = { prompt_tokens: 100, completion_tokens: 5 };
+    mockFetch([
+      () => grepTurn("c0", usage),
+      () => grepTurn("c1", usage),
+      () => grepTurn("c2", usage),
+      () => grepTurn("c3", usage),
+      () => grepTurn("c4", usage),
+      () => plainTextTurn("done", usage),
+    ]);
+    const session = await startSession(
+      compactionDeps({ ...context, summarize }),
+      windowed(4000),
+    );
+    await collect(session);
+
+    expect(summarize).not.toHaveBeenCalled();
+    expect(roles(lastMessages(), "tool")).toHaveLength(5);
+  });
+});
+
+describe("openrouter engine — default summarizer", () => {
+  function summaryResponse(content: string, usage?: Record<string, unknown>): Response {
+    const body: Record<string, unknown> = {
+      id: "gen-summary",
+      choices: [{ index: 0, message: { role: "assistant", content } }],
+    };
+    if (usage) body["usage"] = usage;
+    return new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  it("summarizes with one non-streaming call to the same model, metered", async () => {
+    const streams = toolRounds(5);
+    const queue = [...streams];
+    mockFetchDispatch((body) => {
+      if (body["stream"] === false) {
+        return summaryResponse("COMPACT SUMMARY", {
+          prompt_tokens: 1200,
+          completion_tokens: 80,
+          cost: 0.002,
+        });
+      }
+      const next = queue.shift();
+      if (!next) throw new Error("unexpected streaming request");
+      return next();
+    });
+
+    const charged: number[] = [];
+    const budget: CostBudget = {
+      limitUsd: 10,
+      spentUsd: () => 0,
+      remainingUsd: () => 10,
+      charge(usd) {
+        charged.push(usd);
+        return true;
+      },
+    };
+
+    const session = await startSession(
+      compactionDeps({
+        microcompactAtFraction: 5,
+        compactAtFraction: 0.8,
+        tailFraction: 0.25,
+        keepRecentMessages: 2,
+        keepRecentTurns: 1,
+      }),
+      { ...windowed(4000), budget },
+    );
+    const events = await collect(session);
+
+    const summaryCall = fetchCalls.find((c) => c.body["stream"] === false);
+    expect(summaryCall).toBeDefined();
+    expect(summaryCall!.url).toBe("https://openrouter.ai/api/v1/chat/completions");
+    expect(summaryCall!.body["model"]).toBe("deepseek/deepseek-v4-flash-0731");
+    expect(summaryCall!.body["tools"]).toBeUndefined();
+    expect(summaryCall!.body["max_tokens"]).toBe(1024);
+    const summaryMessages = messagesOf(summaryCall!);
+    expect(summaryMessages).toHaveLength(2);
+    expect(String(summaryMessages[0]!["content"])).toContain("compacting the transcript");
+    expect(String(summaryMessages[1]!["content"])).toContain("[assistant calls Grep");
+    expect(String(summaryMessages[1]!["content"])).toContain("src/c0/file0.ts");
+
+    // The summary lands in the live prefix, and its cost is visible.
+    expect(String(lastMessages()[1]!["content"])).toContain("COMPACT SUMMARY");
+    const usageEvents = events.filter((e) => e.type === "usage");
+    expect(usageEvents).toHaveLength(1);
+    expect(usageEvents[0]).toMatchObject({ usage: { tokensIn: 1200, tokensOut: 80 } });
+    expect(charged).toEqual([0.002]);
+  });
+
+  it("falls back to the outline when the summarizer call is rejected", async () => {
+    const queue = [...toolRounds(5)];
+    mockFetchDispatch((body) => {
+      if (body["stream"] === false) return errorResponse(500, "summarizer exploded");
+      const next = queue.shift();
+      if (!next) throw new Error("unexpected streaming request");
+      return next();
+    });
+
+    const session = await startSession(
+      compactionDeps({
+        microcompactAtFraction: 5,
+        compactAtFraction: 0.8,
+        tailFraction: 0.25,
+        keepRecentMessages: 2,
+        keepRecentTurns: 1,
+      }),
+      windowed(4000),
+    );
+    const events = await collect(session);
+
+    expect(notices(events).some((m) => m.includes("HTTP 500"))).toBe(true);
+    expect(String(lastMessages()[1]!["content"])).toContain(
+      "Automatic summarization was unavailable",
+    );
+    expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "end_turn" });
+  });
+});
+
+describe("openrouter engine — context_overflow", () => {
+  const noAutoCompact: Partial<OpenRouterEngineDeps> = {
+    context: { compactOnOverflow: false },
+  };
+
+  it("maps a 400 whose body names the context window", async () => {
+    mockFetch([
+      () =>
+        errorResponse(
+          400,
+          JSON.stringify({
+            error: {
+              message:
+                "This endpoint's maximum context length is 163840 tokens. " +
+                "However, you requested about 190000 tokens.",
+            },
+          }),
+        ),
+    ]);
+    const events = await collect(await startSession(noAutoCompact));
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(events.find((e) => e.type === "error")).toMatchObject({
+      error: { code: "context_overflow", retryable: false },
+    });
+    expect((events.find((e) => e.type === "error") as { error: { message: string } }).error.message)
+      .toContain("exceeds the model's context window");
+  });
+
+  it("maps 413 unconditionally and leaves other 400s as protocol errors", async () => {
+    mockFetch([() => errorResponse(413, "Request Entity Too Large")]);
+    let events = await collect(await startSession(noAutoCompact));
+    expect(events.find((e) => e.type === "error")).toMatchObject({
+      error: { code: "context_overflow" },
+    });
+
+    fetchCalls = [];
+    mockFetch([() => errorResponse(400, "tool 'Grep' has an invalid schema")]);
+    events = await collect(await startSession(noAutoCompact));
+    expect(events.find((e) => e.type === "error")).toMatchObject({
+      error: { code: "protocol" },
+    });
+  });
+
+  it("maps an in-band overflow reported inside the stream", async () => {
+    mockFetch([
+      () =>
+        sseResponse([
+          frame({
+            error: { code: 400, message: "prompt is too long: 210000 tokens > 200000 maximum" },
+          }),
+          "data: [DONE]\n\n",
+        ]),
+    ]);
+    const events = await collect(await startSession(noAutoCompact));
+    expect(events.find((e) => e.type === "error")).toMatchObject({
+      error: { code: "context_overflow", retryable: false },
+    });
+  });
+
+  it("compacts and retries once when the provider reports an overflow", async () => {
+    const summarize = vi.fn(async () => "recovered summary");
+    const queue: Array<() => Response> = [
+      () => grepTurn("c0"),
+      () => grepTurn("c1"),
+      () => errorResponse(400, "maximum context length exceeded"),
+      () => plainTextTurn("carried on"),
+    ];
+    mockFetch(queue);
+
+    const session = await startSession(
+      compactionDeps({
+        // Both thresholds off: only the overflow path can compact here.
+        microcompactAtFraction: 5,
+        compactAtFraction: 5,
+        tailFraction: 0.3,
+        keepRecentMessages: 2,
+        keepRecentTurns: 1,
+        summarize,
+      }),
+      windowed(4000),
+    );
+    const events = await collect(session);
+
+    expect(summarize).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+    expect(notices(events).some((m) => m.includes("compacting the conversation and retrying"))).toBe(
+      true,
+    );
+
+    // The retry carries the compacted prefix, and the run completes normally.
+    const retry = messagesOf(call(3));
+    assertWellFormed(retry);
+    expect(String(retry[1]!["content"])).toContain("recovered summary");
+    expect(retry.length).toBeLessThan(messagesOf(call(2)).length);
+    expect(events.find((e) => e.type === "error")).toBeUndefined();
+    expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "end_turn", text: "carried on" });
+  });
+
+  it("surfaces the error instead of retrying when compaction cannot help", async () => {
+    mockFetch([() => errorResponse(400, "maximum context length exceeded")]);
+    // A two-message conversation has no head to compact.
+    const session = await startSession({ context: { fallbackContextLength: 4000 } });
+    const events = await collect(session);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(events.find((e) => e.type === "error")).toMatchObject({
+      error: { code: "context_overflow" },
+    });
+    expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "error" });
+  });
+});
+
+describe("openrouter engine — cache discipline under compaction", () => {
+  it("keeps a byte-identical prefix across turns when the threshold is never crossed", async () => {
+    // A real window (1049K, as the live catalog reports for flash) against a
+    // conversation nowhere near it: nothing may be rewritten.
+    const summarize = vi.fn(async () => "never");
+    mockFetch(toolRounds(5));
+    const session = await startSession(
+      compactionDeps({ summarize }),
+      windowed(1_049_000),
+    );
+    const first = await collect(session, "first");
+
+    mockFetch(toolRounds(3, "second done"));
+    const second = await collect(session, "second");
+
+    expect(summarize).not.toHaveBeenCalled();
+    expect(notices(first)).toEqual([]);
+    expect(notices(second)).toEqual([]);
+    expect(fetchCalls.length).toBe(10);
+
+    // Every request's message array is a byte-exact prefix of the next one's.
+    for (let i = 1; i < fetchCalls.length; i++) {
+      const prev = messagesOf(call(i - 1));
+      const next = messagesOf(call(i));
+      expect(next.length).toBeGreaterThan(prev.length);
+      expect(JSON.stringify(next.slice(0, prev.length))).toBe(JSON.stringify(prev));
+    }
+    // ... including the system message and the serialized tool list.
+    expect(new Set(fetchCalls.map((c) => JSON.stringify(messagesOf(c)[0]))).size).toBe(1);
+    expect(new Set(fetchCalls.map((c) => JSON.stringify(c.body["tools"]))).size).toBe(1);
+    expect(roles(lastMessages(), "tool").every((m) => !String(m["content"]).startsWith("[truncated:"))).toBe(
+      true,
+    );
+  });
+
+  it("resets the prefix exactly once per compaction, never incrementally", async () => {
+    const summarize = vi.fn(async () => "one summary");
+    mockFetch(toolRounds(6));
+    const session = await startSession(
+      compactionDeps({
+        microcompactAtFraction: 5,
+        compactAtFraction: 0.8,
+        tailFraction: 0.25,
+        keepRecentMessages: 2,
+        keepRecentTurns: 1,
+        summarize,
+      }),
+      windowed(4000),
+    );
+    const events = await collect(session);
+
+    // One compaction for six rounds: large step, not a rewrite per turn.
+    expect(summarize).toHaveBeenCalledTimes(1);
+    expect(notices(events).filter((m) => m.startsWith("compacted conversation"))).toHaveLength(1);
+
+    // The prefix is append-only on either side of the single reset.
+    let rewrites = 0;
+    for (let i = 1; i < fetchCalls.length; i++) {
+      const prev = JSON.stringify(messagesOf(call(i - 1)));
+      const next = messagesOf(call(i));
+      if (JSON.stringify(next.slice(0, messagesOf(call(i - 1)).length)) !== prev) rewrites++;
+    }
+    expect(rewrites).toBe(1);
+  });
+});
+
+describe("openrouter engine — compaction helpers", () => {
+  it("recognizes the phrasings providers use for an oversized prompt", () => {
+    for (const body of [
+      "This endpoint's maximum context length is 163840 tokens",
+      "context_length_exceeded",
+      "Input validation error: `inputs` tokens exceed the model's context window",
+      "prompt is too long: 210000 tokens > 200000 maximum",
+      "Please reduce the length of the messages or completion",
+      "input length and `max_tokens` exceed context limit",
+      "Request too large for model",
+    ]) {
+      expect(isContextOverflow(body)).toBe(true);
+    }
+    for (const body of ["", "invalid tool schema", "model not found", "rate limit exceeded"]) {
+      expect(isContextOverflow(body)).toBe(false);
+    }
+  });
+
+  it("renders a transcript and elides the middle when it overflows the budget", () => {
+    const messages: CompactionMessage[] = [
+      { role: "user", text: "find the bug" },
+      {
+        role: "assistant",
+        text: "looking",
+        toolCalls: [{ id: "c0", name: "Grep", arguments: '{"pattern":"x"}' }],
+      },
+      { role: "tool", text: "a".repeat(200), toolName: "Grep", toolCallId: "c0" },
+    ];
+
+    const full = renderTranscript(messages, 10_000);
+    expect(full).toContain("[user]\nfind the bug");
+    expect(full).toContain('[assistant calls Grep {"pattern":"x"}]');
+    expect(full).toContain("[result of Grep]");
+
+    const clipped = renderTranscript(messages, 120);
+    expect(clipped).toContain("characters elided");
+    expect(clipped.length).toBeLessThan(full.length);
+  });
+
+  it("produces a usable outline without a model", () => {
+    const messages: CompactionMessage[] = [
+      { role: "user", text: "refactor the parser" },
+      {
+        role: "assistant",
+        text: "",
+        toolCalls: [{ id: "c0", name: "Read", arguments: '{"path":"src/parse.ts"}' }],
+      },
+      { role: "tool", text: "1\tcode", toolName: "Read", toolCallId: "c0" },
+      { role: "assistant", text: "the parser is recursive descent" },
+    ];
+
+    const outline = heuristicSummary(messages, "earlier: set up the repo");
+    expect(outline).toContain("earlier: set up the repo");
+    expect(outline).toContain('Earliest request: "refactor the parser"');
+    expect(outline).toContain("Tools used: Read×1");
+    expect(outline).toContain("Paths referenced: src/parse.ts");
+    expect(outline).toContain('Last assistant note: "the parser is recursive descent"');
+    // Deterministic: the same input always yields the same block.
+    expect(heuristicSummary(messages, "earlier: set up the repo")).toBe(outline);
   });
 });
 
