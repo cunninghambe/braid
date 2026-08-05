@@ -9,6 +9,7 @@ import { editTool } from "./edit.js";
 import { globTool } from "./glob.js";
 import { grepTool } from "./grep.js";
 import { shellTool } from "./shell.js";
+import { skillTool } from "./skill.js";
 
 export { readTool, confinePath } from "./read.js";
 export { writeTool } from "./write.js";
@@ -16,8 +17,9 @@ export { editTool } from "./edit.js";
 export { globTool } from "./glob.js";
 export { grepTool } from "./grep.js";
 export { shellTool } from "./shell.js";
+export { skillTool, createSkillTool } from "./skill.js";
 
-export const builtinTools: ToolHandler[] = [readTool, writeTool, editTool, globTool, grepTool, shellTool];
+export const builtinTools: ToolHandler[] = [readTool, writeTool, editTool, globTool, grepTool, shellTool, skillTool];
 
 export type ToolExecutor = (name: string, input: unknown) => Promise<ToolResult>;
 

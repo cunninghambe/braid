@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 
 import type { ParsedArgs } from "./args.js";
 import { buildHarness, selectCoordinator, type Harness } from "./wire.js";
+import { startRepl } from "./repl.js";
 import { loadPermissions, createEvaluator } from "../permissions/evaluator.js";
 import type { PermissionEvaluator } from "../types.js";
 import { discoverSkills } from "../context/skills.js";
@@ -197,11 +198,81 @@ async function cmdUsage(args: ParsedArgs, home: string): Promise<number> {
 
 async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<number> {
   if (!args.prompt) {
-    process.stderr.write(
-      "braid: interactive REPL is not implemented yet (milestone M4).\n" +
-        'Use headless mode: braid -p "your prompt"\n',
-    );
-    return 2;
+    // Interactive REPL: assemble the exact same pieces the headless path
+    // below builds (permissions, harness, coordinator model, system context,
+    // session ids, budget), then hand off to startRepl for the multi-turn
+    // loop. harness.dispose() still runs in this function's own finally.
+    const permissions = applyCliPermissions(await loadPermissions(args.cwd, home), args);
+    const harness = await buildHarness({ cwd: args.cwd, homeDir: home, permissions });
+
+    try {
+      warn(harness.warnings);
+      if (args.allowAll) {
+        process.stderr.write("braid: --dangerously-allow-all is active; no tool call will be gated.\n");
+      }
+
+      let model: ResolvedModel;
+      try {
+        model = selectCoordinator(harness.config, harness.models, {
+          explicit: args.model,
+          security: args.security,
+        });
+      } catch (e) {
+        process.stderr.write(`braid: ${(e as Error).message}\n`);
+        return 1;
+      }
+
+      const now = new Date();
+      const [{ skills, warnings: skillWarnings }, claudeMd, memory, env] = await Promise.all([
+        discoverSkills(args.cwd, home),
+        loadClaudeMdChain(args.cwd, home),
+        loadMemoryIndex(memoryDir(home)),
+        buildEnvInfo(args.cwd, now),
+      ]);
+      warn(skillWarnings);
+
+      const maxDepth = harness.config.delegation.maxDepth;
+      const system = assembleContext({
+        cwd: args.cwd,
+        homeDir: home,
+        now,
+        skills,
+        models: harness.models.list(),
+        depth: 0,
+        maxDepth,
+        claudeMd: claudeMd.chain,
+        memoryIndex: memory.content,
+        env,
+      });
+
+      const sessionId = randomUUID();
+      const projectHash = computeProjectHash(args.cwd);
+
+      const budget =
+        model.engine === "openrouter"
+          ? createSessionBudget({
+              limitUsd: harness.config.openrouter.maxCostPerSessionUsd,
+              dayLimitUsd: harness.config.openrouter.maxCostPerDayUsd,
+              spentTodayUsd: (await summarize({ scope: "today", groupBy: "model", homeDir: home })).total.costUsd ?? 0,
+            })
+          : undefined;
+
+      return await startRepl({
+        harness,
+        model,
+        system,
+        permissions,
+        cwd: args.cwd,
+        sessionId,
+        projectHash,
+        home,
+        skills,
+        budget,
+        label: args.agent,
+      });
+    } finally {
+      await harness.dispose();
+    }
   }
 
   const permissions = applyCliPermissions(await loadPermissions(args.cwd, home), args);
