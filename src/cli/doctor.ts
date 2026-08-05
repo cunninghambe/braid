@@ -1,0 +1,197 @@
+/**
+ * `braid doctor` — verify the environment before anything else fails mysteriously.
+ *
+ * Deliberately depends only on Node builtins so it keeps working even when a
+ * subsystem is broken: doctor is what you run *because* something is broken.
+ */
+
+import { access, readFile, stat } from "node:fs/promises";
+import { homedir, platform } from "node:os";
+import { join } from "node:path";
+import { spawn } from "node:child_process";
+
+export interface CheckResult {
+  name: string;
+  status: "ok" | "warn" | "fail";
+  detail: string;
+}
+
+async function exists(p: string): Promise<boolean> {
+  try {
+    await access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function which(cmd: string): Promise<string | undefined> {
+  const isWin = platform() === "win32";
+  const probe = isWin ? "where" : "which";
+  return new Promise((resolve) => {
+    const child = spawn(probe, [cmd], { shell: false });
+    let out = "";
+    child.stdout.on("data", (d) => (out += String(d)));
+    child.on("error", () => resolve(undefined));
+    child.on("close", (code) => {
+      const first = out.split(/\r?\n/).find((l) => l.trim().length > 0);
+      resolve(code === 0 && first ? first.trim() : undefined);
+    });
+  });
+}
+
+async function countSkills(dir: string): Promise<number> {
+  try {
+    const { readdir } = await import("node:fs/promises");
+    const entries = await readdir(dir, { withFileTypes: true });
+    let n = 0;
+    for (const e of entries) {
+      if (e.isDirectory() && (await exists(join(dir, e.name, "SKILL.md")))) n++;
+    }
+    return n;
+  } catch {
+    return 0;
+  }
+}
+
+export async function runDoctor(cwd: string): Promise<CheckResult[]> {
+  const home = homedir();
+  const checks: CheckResult[] = [];
+
+  // Runtime
+  const [major] = process.versions.node.split(".");
+  checks.push({
+    name: "node",
+    status: Number(major) >= 20 ? "ok" : "fail",
+    detail: `v${process.versions.node}${Number(major) >= 20 ? "" : " (requires >= 20)"}`,
+  });
+
+  // OpenRouter auth — needed by the OpenRouter engine only.
+  const orKey = process.env["OPENROUTER_API_KEY"];
+  checks.push({
+    name: "OPENROUTER_API_KEY",
+    status: orKey ? "ok" : "warn",
+    detail: orKey
+      ? `set (${orKey.slice(0, 6)}…, ${orKey.length} chars)`
+      : "not set — OpenRouter models (flash, kimi) cannot run. Anthropic models are unaffected.",
+  });
+
+  // Anthropic auth is owned by the claude CLI; braid never handles it.
+  const claudeBin = await which("claude");
+  checks.push({
+    name: "claude CLI",
+    status: claudeBin ? "ok" : "warn",
+    detail: claudeBin
+      ? `${claudeBin} (subscription auth stays inside this client)`
+      : "not found — Anthropic-engine models (fable, opus, sonnet) unavailable",
+  });
+
+  // Ripgrep: bundled, but confirm the binary actually resolves.
+  let rgDetail = "not resolved";
+  let rgStatus: CheckResult["status"] = "warn";
+  try {
+    const mod = (await import("@vscode/ripgrep")) as { rgPath?: string };
+    if (mod.rgPath && (await exists(mod.rgPath))) {
+      rgDetail = `bundled: ${mod.rgPath}`;
+      rgStatus = "ok";
+    } else if (mod.rgPath) {
+      rgDetail = `declared but missing on disk: ${mod.rgPath}`;
+      rgStatus = "fail";
+    }
+  } catch (e) {
+    rgDetail = `@vscode/ripgrep not loadable: ${(e as Error).message}`;
+    rgStatus = "fail";
+  }
+  const systemRg = await which("rg");
+  checks.push({
+    name: "ripgrep",
+    status: rgStatus,
+    detail: rgDetail + (systemRg ? ` (system rg also at ${systemRg})` : " (no system rg on PATH)"),
+  });
+
+  // Shared knowledge sources — these are consumed in place, not copied.
+  const userSkills = join(home, ".claude", "skills");
+  const projectSkills = join(cwd, ".claude", "skills");
+  const userSkillCount = await countSkills(userSkills);
+  const projectSkillCount = await countSkills(projectSkills);
+  checks.push({
+    name: "skills",
+    status: userSkillCount + projectSkillCount > 0 ? "ok" : "warn",
+    detail: `${userSkillCount} user, ${projectSkillCount} project (plugin skills counted at load)`,
+  });
+
+  const settings = join(home, ".claude", "settings.json");
+  checks.push({
+    name: "permissions",
+    status: (await exists(settings)) ? "ok" : "warn",
+    detail: (await exists(settings))
+      ? `${settings} (shared with Claude Code)`
+      : "no ~/.claude/settings.json — every tool call defaults to 'ask'",
+  });
+
+  // MCP servers come from Claude Code's own config.
+  const claudeJson = join(home, ".claude.json");
+  let mcpDetail = "no ~/.claude.json";
+  let mcpStatus: CheckResult["status"] = "warn";
+  if (await exists(claudeJson)) {
+    try {
+      const raw = await readFile(claudeJson, "utf8");
+      const parsed = JSON.parse(raw) as { mcpServers?: Record<string, unknown> };
+      const names = Object.keys(parsed.mcpServers ?? {});
+      mcpDetail = names.length ? `${names.length} server(s): ${names.join(", ")}` : "none configured";
+      mcpStatus = names.length ? "ok" : "warn";
+    } catch (e) {
+      mcpDetail = `unparseable: ${(e as Error).message}`;
+      mcpStatus = "fail";
+    }
+  }
+  checks.push({ name: "mcp servers", status: mcpStatus, detail: mcpDetail });
+
+  const authCache = join(home, ".claude", "mcp-needs-auth-cache.json");
+  if (await exists(authCache)) {
+    try {
+      const raw = JSON.parse(await readFile(authCache, "utf8")) as unknown;
+      const pending = Array.isArray(raw) ? raw.length : Object.keys(raw as object).length;
+      if (pending > 0) {
+        checks.push({
+          name: "mcp auth",
+          status: "warn",
+          detail: `${pending} server(s) need interactive authorization — authorize them in Claude Code; braid cannot run an OAuth flow`,
+        });
+      }
+    } catch {
+      /* non-fatal */
+    }
+  }
+
+  // Braid's own state directory.
+  const braidHome = join(home, ".braid");
+  let stateDetail = "not created yet (will be created on first run)";
+  if (await exists(braidHome)) {
+    const ledger = join(braidHome, "usage", "ledger.jsonl");
+    if (await exists(ledger)) {
+      const s = await stat(ledger);
+      stateDetail = `${braidHome} (ledger ${s.size} bytes)`;
+    } else {
+      stateDetail = `${braidHome} (no ledger yet)`;
+    }
+  }
+  checks.push({ name: "braid state", status: "ok", detail: stateDetail });
+
+  return checks;
+}
+
+export function formatDoctor(checks: CheckResult[]): string {
+  const icon = { ok: "PASS", warn: "WARN", fail: "FAIL" } as const;
+  const width = Math.max(...checks.map((c) => c.name.length));
+  const lines = checks.map((c) => `  ${icon[c.status]}  ${c.name.padEnd(width)}  ${c.detail}`);
+  const failed = checks.filter((c) => c.status === "fail").length;
+  const warned = checks.filter((c) => c.status === "warn").length;
+  const summary =
+    failed > 0
+      ? `\n${failed} failure(s), ${warned} warning(s) — braid will not run correctly until failures are fixed.`
+      : warned > 0
+        ? `\nNo failures, ${warned} warning(s) — some models or features are unavailable.`
+        : `\nAll checks passed.`;
+  return `braid doctor\n\n${lines.join("\n")}\n${summary}`;
+}

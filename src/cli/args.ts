@@ -1,0 +1,159 @@
+/**
+ * Argument parsing for the braid CLI.
+ *
+ * Deliberately dependency-free: the surface is small, and a hand-rolled parser
+ * keeps startup fast and avoids a commander/yargs dependency in the hot path.
+ */
+
+export interface ParsedArgs {
+  command: "run" | "models" | "skills" | "agents" | "usage" | "doctor" | "help" | "version";
+  /** Headless prompt (-p/--print). When absent in `run`, the REPL is requested. */
+  prompt?: string;
+  /** Coordinator model selector (-m/--model). */
+  model?: string;
+  /** Start a security-domain session (--security): security coordinator + worker. */
+  security: boolean;
+  /** Run as a named agent from the registry (--agent). */
+  agent?: string;
+  outputFormat: "text" | "json";
+  /** Continue the most recent session (-c/--continue). */
+  continueSession: boolean;
+  /** Resume a specific session id (resume <id>). */
+  resumeId?: string;
+  /** usage scope flags. */
+  scope: "session" | "today" | "month";
+  groupBy: "model" | "agent";
+  /** models --refresh: force a catalog re-fetch. */
+  refresh: boolean;
+  /** models --cards: print capability cards with their as-of dates. */
+  cards: boolean;
+  /** skills show <name> */
+  target?: string;
+  cwd: string;
+  /** Extra positional args, unparsed. */
+  rest: string[];
+}
+
+const HELP = `braid — one coding harness for Claude (subscription) and OpenRouter models
+
+Usage:
+  braid                          Interactive REPL (default coordinator)
+  braid -p "<prompt>"            Headless run, prints the result
+  braid -m <alias> -p "<...>"    Run with a specific coordinator model
+  braid --security -p "<...>"    Security session (security coordinator + worker)
+  braid --agent <name> -p "..."  Run as a named agent
+  braid -c | braid resume <id>   Continue / resume a session
+
+Commands:
+  models [--refresh] [--cards]   Show the model registry and resolved slugs
+  skills [list|show <name>]      Show discovered skills
+  agents                         Show the agent registry
+  usage [--session|--today|--month] [--by agent]
+  doctor                         Verify environment, auth, and config
+
+Options:
+  -p, --print <prompt>           Headless mode
+  -m, --model <alias>            Coordinator model
+      --security                 Use the security-domain coordinator/worker
+      --agent <name>             Run as a named agent
+      --output-format <fmt>      text (default) | json
+  -c, --continue                 Continue the most recent session
+  -h, --help                     Show this help
+  -v, --version                  Show version
+`;
+
+export function helpText(): string {
+  return HELP;
+}
+
+export function parseArgs(argv: string[], cwd: string): ParsedArgs {
+  const out: ParsedArgs = {
+    command: "run",
+    security: false,
+    outputFormat: "text",
+    continueSession: false,
+    scope: "session",
+    groupBy: "model",
+    refresh: false,
+    cards: false,
+    cwd,
+    rest: [],
+  };
+
+  const positional: string[] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === undefined) continue;
+
+    switch (a) {
+      case "-p":
+      case "--print":
+        out.prompt = argv[++i] ?? "";
+        continue;
+      case "-m":
+      case "--model":
+        out.model = argv[++i];
+        continue;
+      case "--security":
+        out.security = true;
+        continue;
+      case "--agent":
+        out.agent = argv[++i];
+        continue;
+      case "--output-format":
+        out.outputFormat = argv[++i] === "json" ? "json" : "text";
+        continue;
+      case "-c":
+      case "--continue":
+        out.continueSession = true;
+        continue;
+      case "--refresh":
+        out.refresh = true;
+        continue;
+      case "--cards":
+        out.cards = true;
+        continue;
+      case "--session":
+        out.scope = "session";
+        continue;
+      case "--today":
+        out.scope = "today";
+        continue;
+      case "--month":
+        out.scope = "month";
+        continue;
+      case "--by":
+        out.groupBy = argv[++i] === "agent" ? "agent" : "model";
+        continue;
+      case "-h":
+      case "--help":
+        out.command = "help";
+        return out;
+      case "-v":
+      case "--version":
+        out.command = "version";
+        return out;
+      default:
+        if (a.startsWith("-")) {
+          out.rest.push(a);
+          continue;
+        }
+        positional.push(a);
+    }
+  }
+
+  const head = positional[0];
+  if (head === "models" || head === "skills" || head === "agents" || head === "usage" || head === "doctor") {
+    out.command = head;
+    out.target = positional[2] ?? positional[1];
+  } else if (head === "resume") {
+    out.command = "run";
+    out.resumeId = positional[1];
+  } else if (head !== undefined && out.prompt === undefined) {
+    // Bare positional is treated as the prompt: `braid "fix the test"`
+    out.prompt = positional.join(" ");
+  }
+
+  return out;
+}
