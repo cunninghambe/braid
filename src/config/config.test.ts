@@ -1,0 +1,179 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { defaultConfig } from "./defaults.js";
+import { loadConfig, mergeBraidConfig, projectConfigPath, userConfigPath } from "./load.js";
+
+let homeDir: string;
+let projectDir: string;
+let originalHome: string | undefined;
+let originalUserProfile: string | undefined;
+
+beforeEach(async () => {
+  homeDir = await mkdtemp(join(tmpdir(), "braid-home-"));
+  projectDir = await mkdtemp(join(tmpdir(), "braid-project-"));
+  originalHome = process.env.HOME;
+  originalUserProfile = process.env.USERPROFILE;
+  // os.homedir() reads these at call time (POSIX: HOME, Windows: USERPROFILE), so
+  // pointing them at temp dirs redirects loadConfig()'s user-config lookup without
+  // ever touching the real ~/.braid on the machine running the tests.
+  process.env.HOME = homeDir;
+  process.env.USERPROFILE = homeDir;
+});
+
+afterEach(async () => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = originalUserProfile;
+  await rm(homeDir, { recursive: true, force: true });
+  await rm(projectDir, { recursive: true, force: true });
+});
+
+async function writeFileEnsuringDir(path: string, content: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, content, "utf8");
+}
+
+describe("loadConfig", () => {
+  it("returns the built-in defaults when no config files exist", async () => {
+    const { config, sources, warnings } = await loadConfig(projectDir);
+    expect(config).toEqual(defaultConfig);
+    expect(sources).toEqual(["<built-in defaults>"]);
+    expect(warnings).toEqual([]);
+  });
+
+  it("merges the user config over the defaults", async () => {
+    await writeFileEnsuringDir(
+      userConfigPath(),
+      `{ "delegation": { "maxDepth": 9 } }`,
+    );
+
+    const { config, sources } = await loadConfig(projectDir);
+    expect(config.delegation.maxDepth).toBe(9);
+    // Untouched sibling fields survive the merge.
+    expect(config.delegation.maxConcurrent).toBe(defaultConfig.delegation.maxConcurrent);
+    expect(config.delegation.pool).toEqual(defaultConfig.delegation.pool);
+    expect(sources).toEqual(["<built-in defaults>", userConfigPath()]);
+  });
+
+  it("merges the project config over the user config, project wins", async () => {
+    await writeFileEnsuringDir(userConfigPath(), `{ "delegation": { "maxDepth": 9 } }`);
+    await writeFileEnsuringDir(projectConfigPath(projectDir), `{ "delegation": { "maxDepth": 4 } }`);
+
+    const { config, sources } = await loadConfig(projectDir);
+    expect(config.delegation.maxDepth).toBe(4);
+    expect(sources).toEqual(["<built-in defaults>", userConfigPath(), projectConfigPath(projectDir)]);
+  });
+
+  it("merges models per-alias: a user override only touches the fields it sets", async () => {
+    await writeFileEnsuringDir(
+      userConfigPath(),
+      `{ "models": { "flash": { "card": "custom card text" } } }`,
+    );
+
+    const { config } = await loadConfig(projectDir);
+    expect(config.models.flash?.card).toBe("custom card text");
+    // Everything else on "flash" is untouched.
+    expect(config.models.flash?.engine).toBe(defaultConfig.models.flash?.engine);
+    expect(config.models.flash?.id).toBe(defaultConfig.models.flash?.id);
+    expect(config.models.flash?.track).toBe(defaultConfig.models.flash?.track);
+    expect(config.models.flash?.domains).toEqual(defaultConfig.models.flash?.domains);
+    // Other aliases are entirely untouched.
+    expect(config.models.kimi).toEqual(defaultConfig.models.kimi);
+  });
+
+  it("tolerates jsonc comments and trailing commas", async () => {
+    await writeFileEnsuringDir(
+      userConfigPath(),
+      [
+        "{",
+        "  // line comment before a field",
+        '  "openrouter": {',
+        "    /* block comment */",
+        '    "maxCostPerSessionUsd": 42, // trailing comment',
+        "  },",
+        "}",
+      ].join("\n"),
+    );
+
+    const { config, warnings } = await loadConfig(projectDir);
+    expect(config.openrouter.maxCostPerSessionUsd).toBe(42);
+    expect(warnings).toEqual([]);
+  });
+
+  it("reports a parse error with file and line, and falls back to the lower-precedence config", async () => {
+    const badPath = userConfigPath();
+    await writeFileEnsuringDir(
+      badPath,
+      ["{", '  "delegation": {', '    "maxDepth": 9,', "    not valid json here", "  }", "}"].join("\n"),
+    );
+
+    const { config, sources, warnings } = await loadConfig(projectDir);
+
+    // Falls back to defaults rather than crashing or partially applying the file.
+    expect(config).toEqual(defaultConfig);
+    expect(sources).toEqual(["<built-in defaults>"]);
+    expect(warnings.length).toBeGreaterThan(0);
+    expect(warnings.some((w) => w.startsWith(badPath))).toBe(true);
+    // Line number is reported (line 4, where "not valid json here" is).
+    expect(warnings.some((w) => /:4:\d+:/.test(w))).toBe(true);
+  });
+
+  it("treats missing files as normal, not an error", async () => {
+    // Neither user nor project config exists in this fixture.
+    const { warnings, sources } = await loadConfig(projectDir);
+    expect(warnings).toEqual([]);
+    expect(sources).toEqual(["<built-in defaults>"]);
+  });
+
+  it("does not error when the project config is missing but the user config exists", async () => {
+    await writeFileEnsuringDir(userConfigPath(), `{ "delegation": { "confirmAboveUsd": 2 } }`);
+    const { config, warnings } = await loadConfig(projectDir);
+    expect(config.delegation.confirmAboveUsd).toBe(2);
+    expect(warnings).toEqual([]);
+  });
+});
+
+describe("mergeBraidConfig", () => {
+  it("deep-merges nested plain objects", () => {
+    const merged = mergeBraidConfig(defaultConfig, {
+      openrouter: { catalogTtlHours: 1 },
+    });
+    expect(merged.openrouter.catalogTtlHours).toBe(1);
+    expect(merged.openrouter.apiKeyEnv).toBe(defaultConfig.openrouter.apiKeyEnv);
+  });
+
+  it("replaces arrays wholesale rather than concatenating", () => {
+    const merged = mergeBraidConfig(defaultConfig, {
+      delegation: { pool: ["flash"] },
+    });
+    expect(merged.delegation.pool).toEqual(["flash"]);
+  });
+
+  it("merges per-alias model params without discarding sibling params", () => {
+    const merged = mergeBraidConfig(defaultConfig, {
+      models: { kimi: { params: { temperature: 0.5 } } },
+    });
+    expect(merged.models.kimi?.params?.temperature).toBe(0.5);
+    expect(merged.models.kimi?.params?.reasoning).toEqual(
+      (defaultConfig.models.kimi?.params as { reasoning: unknown })?.reasoning,
+    );
+  });
+
+  it("adds a brand-new alias without disturbing existing ones", () => {
+    const merged = mergeBraidConfig(defaultConfig, {
+      models: { custom: { engine: "openrouter", id: "vendor/custom-model" } },
+    });
+    expect(merged.models.custom).toEqual({ engine: "openrouter", id: "vendor/custom-model" });
+    expect(merged.models.flash).toEqual(defaultConfig.models.flash);
+  });
+
+  it("leaves the base config untouched (no mutation)", () => {
+    const before = JSON.parse(JSON.stringify(defaultConfig));
+    mergeBraidConfig(defaultConfig, { delegation: { maxDepth: 99 } });
+    expect(defaultConfig).toEqual(before);
+  });
+});

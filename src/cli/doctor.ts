@@ -40,6 +40,32 @@ async function which(cmd: string): Promise<string | undefined> {
   });
 }
 
+/**
+ * Read a persisted (non-process) environment variable.
+ *
+ * On Windows, `setx` writes to HKCU\Environment; processes started earlier keep
+ * their original block, so `process.env` can lack a value the user genuinely
+ * set. We read the registry to distinguish "never set" from "set but stale
+ * process". Returns undefined on non-Windows or when absent.
+ */
+async function readPersistedEnv(name: string): Promise<string | undefined> {
+  if (platform() !== "win32") return undefined;
+  return new Promise((resolve) => {
+    const child = spawn("reg", ["query", "HKCU\\Environment", "/v", name], { shell: false });
+    let out = "";
+    child.stdout.on("data", (d) => (out += String(d)));
+    child.on("error", () => resolve(undefined));
+    child.on("close", () => {
+      // Output line looks like:  NAME    REG_SZ    value
+      const line = out.split(/\r?\n/).find((l) => l.includes(name) && l.includes("REG_"));
+      if (!line) return resolve(undefined);
+      const parts = line.trim().split(/\s{2,}/);
+      const value = parts[parts.length - 1];
+      resolve(value && value !== name ? value.trim() : undefined);
+    });
+  });
+}
+
 async function countSkills(dir: string): Promise<number> {
   try {
     const { readdir } = await import("node:fs/promises");
@@ -68,13 +94,27 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
 
   // OpenRouter auth — needed by the OpenRouter engine only.
   const orKey = process.env["OPENROUTER_API_KEY"];
-  checks.push({
-    name: "OPENROUTER_API_KEY",
-    status: orKey ? "ok" : "warn",
-    detail: orKey
-      ? `set (${orKey.slice(0, 6)}…, ${orKey.length} chars)`
-      : "not set — OpenRouter models (flash, kimi) cannot run. Anthropic models are unaffected.",
-  });
+  if (orKey) {
+    checks.push({
+      name: "OPENROUTER_API_KEY",
+      status: "ok",
+      detail: `set (${orKey.slice(0, 8)}…, ${orKey.length} chars)`,
+    });
+  } else {
+    // Windows-specific trap: `setx` persists the variable but does not update
+    // already-running processes, so a user who just set it sees "not set" and
+    // reasonably concludes it failed. Detect the persisted value and say so.
+    const persisted = await readPersistedEnv("OPENROUTER_API_KEY");
+    checks.push({
+      name: "OPENROUTER_API_KEY",
+      status: "warn",
+      detail: persisted
+        ? `set in your user environment (${persisted.length} chars) but NOT visible to this process — ` +
+          `restart the terminal, or run: $env:OPENROUTER_API_KEY = ` +
+          `[Environment]::GetEnvironmentVariable('OPENROUTER_API_KEY','User')`
+        : "not set — OpenRouter models (flash, kimi) cannot run. Anthropic models are unaffected.",
+    });
+  }
 
   // Anthropic auth is owned by the claude CLI; braid never handles it.
   const claudeBin = await which("claude");

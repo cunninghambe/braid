@@ -1,0 +1,177 @@
+/**
+ * Config loading: built-in defaults -> ~/.braid/config.jsonc -> <project>/braid.config.jsonc,
+ * later wins. See SPEC.md §6.10.
+ *
+ * Parsing uses jsonc-parser so comments and trailing commas are allowed. A file that fails to
+ * parse is reported (file + line + column) and skipped entirely — the loader falls back to
+ * whatever was accumulated from lower-precedence sources rather than crashing or partially
+ * applying a broken file. Missing files are normal and produce no warning.
+ */
+
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { parse as parseJsonc, printParseErrorCode, type ParseError } from "jsonc-parser";
+
+import type { BraidConfig } from "../types.js";
+import { defaultConfig } from "./defaults.js";
+
+export interface LoadConfigResult {
+  config: BraidConfig;
+  /** Sources that actually contributed, in merge order, starting with "<built-in defaults>". */
+  sources: string[];
+  warnings: string[];
+}
+
+/** Path to the user-level config file: ~/.braid/config.jsonc */
+export function userConfigPath(): string {
+  return join(homedir(), ".braid", "config.jsonc");
+}
+
+/** Path to the project-level config file: <project>/braid.config.jsonc */
+export function projectConfigPath(cwd: string): string {
+  return join(cwd, "braid.config.jsonc");
+}
+
+/**
+ * Load and merge Braid config for a given project directory.
+ *
+ * `cwd` is the project root to look for `braid.config.jsonc` in (typically
+ * `process.cwd()`, passed explicitly so this stays testable).
+ */
+export async function loadConfig(cwd: string): Promise<LoadConfigResult> {
+  const warnings: string[] = [];
+  const sources: string[] = ["<built-in defaults>"];
+  let config: BraidConfig = defaultConfig;
+
+  const userPath = userConfigPath();
+  const userValue = await readJsoncFile(userPath, warnings);
+  if (userValue !== undefined) {
+    config = mergeBraidConfig(config, userValue);
+    sources.push(userPath);
+  }
+
+  const projectPath = projectConfigPath(cwd);
+  const projectValue = await readJsoncFile(projectPath, warnings);
+  if (projectValue !== undefined) {
+    config = mergeBraidConfig(config, projectValue);
+    sources.push(projectPath);
+  }
+
+  validateConfig(config, warnings);
+
+  return { config, sources, warnings };
+}
+
+/**
+ * Read and parse a single .jsonc file. Returns `undefined` (with a warning pushed) when the
+ * file is missing, unreadable, or fails to parse — callers should treat `undefined` as "skip
+ * this layer, keep the lower-precedence result."
+ */
+async function readJsoncFile(path: string, warnings: string[]): Promise<unknown> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (err) {
+    if (isErrnoException(err) && err.code === "ENOENT") {
+      return undefined; // missing file is normal, not an error
+    }
+    warnings.push(`${path}: could not be read (${errorMessage(err)}); ignoring this config layer`);
+    return undefined;
+  }
+
+  const errors: ParseError[] = [];
+  const value: unknown = parseJsonc(text, errors, {
+    allowTrailingComma: true,
+    disallowComments: false,
+    allowEmptyContent: true,
+  });
+
+  if (errors.length > 0) {
+    for (const e of errors) {
+      const { line, column } = offsetToLineColumn(text, e.offset);
+      warnings.push(`${path}:${line}:${column}: ${printParseErrorCode(e.error)}`);
+    }
+    warnings.push(`${path}: failed to parse; falling back to lower-precedence config`);
+    return undefined;
+  }
+
+  if (value === undefined) {
+    // Empty/whitespace-only file: nothing to merge, but not an error.
+    return undefined;
+  }
+
+  return value;
+}
+
+function offsetToLineColumn(text: string, offset: number): { line: number; column: number } {
+  let line = 1;
+  let lastNewlineIndex = -1;
+  const end = Math.min(offset, text.length);
+  for (let i = 0; i < end; i++) {
+    if (text[i] === "\n") {
+      line++;
+      lastNewlineIndex = i;
+    }
+  }
+  const column = offset - lastNewlineIndex;
+  return { line, column };
+}
+
+function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
+  return err instanceof Error && "code" in err;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Deep merge
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Deep-merge a parsed override (of unknown shape, from JSONC) onto a base BraidConfig.
+ * Plain objects merge key-by-key, recursively (this is what makes `models` merge
+ * per-alias, and per-alias entries merge per-field, "for free" — no special-casing
+ * needed for the `models` map since it's just nested plain objects).
+ * Arrays and primitives in the override replace the base value wholesale.
+ */
+export function mergeBraidConfig(base: BraidConfig, override: unknown): BraidConfig {
+  return deepMerge(base, override) as BraidConfig;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function deepMerge(base: unknown, override: unknown): unknown {
+  if (override === undefined) return base;
+  if (!isPlainObject(override) || !isPlainObject(base)) {
+    // Arrays, primitives, null, or a type mismatch: override wins outright.
+    return override;
+  }
+  const result: Record<string, unknown> = { ...base };
+  for (const key of Object.keys(override)) {
+    result[key] = deepMerge(base[key], override[key]);
+  }
+  return result;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Light post-merge validation — never throws, only warns. The resolver does the
+// authoritative validation of individual model entries; this catches obviously
+// malformed user config early so a typo doesn't surface as a confusing failure
+// three layers down.
+// ─────────────────────────────────────────────────────────────────────────────
+
+function validateConfig(config: BraidConfig, warnings: string[]): void {
+  for (const [alias, entry] of Object.entries(config.models)) {
+    if (entry.engine !== "anthropic" && entry.engine !== "openrouter") {
+      warnings.push(`models.${alias}.engine: expected "anthropic" or "openrouter", got ${JSON.stringify(entry.engine)}`);
+    }
+    if (typeof entry.id !== "string" || entry.id.length === 0) {
+      warnings.push(`models.${alias}.id: expected a non-empty string`);
+    }
+  }
+}
