@@ -14,12 +14,14 @@
  */
 
 import type {
+  DelegateFn,
   PermissionEvaluator,
   ResolvedModel,
   ToolContext,
   ToolHandler,
   ToolResult,
 } from "../types.js";
+import { delegateTool } from "../delegate/index.js";
 import { builtinTools, createToolExecutor } from "../tools/index.js";
 import { createEngineRegistry, type EngineRegistry, type RunToolFn } from "../engines/index.js";
 import { createRegistry, type ModelRegistry } from "../models/registry.js";
@@ -31,9 +33,11 @@ export interface Harness {
   config: BraidConfig;
   models: ModelRegistry;
   engines: EngineRegistry;
-  /** Built-in tools plus any MCP-backed tools discovered at startup. */
+  /** Built-in tools plus Delegate plus any MCP-backed tools. */
   tools: ToolHandler[];
   mcp?: McpRegistry;
+  /** Per-session tool contexts; also where a session's broker is attached. */
+  contexts: ToolContextStore;
   /** Everything non-fatal that happened while assembling the harness. */
   warnings: string[];
   dispose(): Promise<void>;
@@ -53,13 +57,26 @@ export interface BuildHarnessOptions {
  * Keyed by session id so sibling sub-agents get independent working
  * directories: a `cd` inside one delegated child must not move another.
  */
-class ToolContextStore {
+export class ToolContextStore {
   private readonly contexts = new Map<string, ToolContext>();
+  /** Per-session delegation entry points, attached after the session exists. */
+  private readonly delegates = new Map<string, DelegateFn>();
 
   constructor(
     private readonly defaultCwd: string,
     private readonly permissions: PermissionEvaluator,
   ) {}
+
+  /**
+   * Attach a broker to a session. Must happen before the first tool call:
+   * a broker needs the session's ref, model, depth, and grant, none of which
+   * exist when the harness is built.
+   */
+  attachDelegate(sessionId: string, delegate: DelegateFn): void {
+    this.delegates.set(sessionId, delegate);
+    const ctx = this.contexts.get(sessionId);
+    if (ctx) ctx.delegate = delegate;
+  }
 
   /**
    * Fetch or create the context for a session, refreshing the per-call fields
@@ -85,6 +102,7 @@ class ToolContextStore {
       permissions: inv.permissions ?? this.permissions,
       abortSignal: inv.abortSignal,
       sessionRef: inv.sessionRef as ToolContext["sessionRef"],
+      delegate: this.delegates.get(key),
     };
     this.contexts.set(key, created);
     return created;
@@ -129,7 +147,11 @@ export async function buildHarness(opts: BuildHarnessOptions): Promise<Harness> 
   const models = await createRegistry(config);
   warnings.push(...models.warnings);
 
-  const tools: ToolHandler[] = [...builtinTools];
+  // Delegate ships alongside the built-ins. Its handler reads
+  // `ctx.delegate`, which stays undefined until a session attaches its broker
+  // — so an unattached session gets a clean "delegation unavailable" result
+  // rather than a missing tool.
+  const tools: ToolHandler[] = [...builtinTools, delegateTool];
   let mcp: McpRegistry | undefined;
 
   if (!opts.withoutMcp && config.mcp.enabled) {
@@ -154,6 +176,11 @@ export async function buildHarness(opts: BuildHarnessOptions): Promise<Harness> 
   const engines = createEngineRegistry({
     runTool,
     openrouter: { apiKeyEnv: config.openrouter.apiKeyEnv },
+    // The Anthropic engine drives the locally installed `claude` CLI through
+    // the Agent SDK. Braid passes no credentials here and never sets the
+    // subprocess environment — the CLI inherits the ambient one and uses
+    // whatever auth it already has. That is the entire subscription story.
+    anthropicDeps: {},
   });
 
   return {
@@ -162,6 +189,7 @@ export async function buildHarness(opts: BuildHarnessOptions): Promise<Harness> 
     engines,
     tools,
     mcp,
+    contexts: store,
     warnings,
     async dispose() {
       await mcp?.dispose();

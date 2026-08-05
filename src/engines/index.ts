@@ -8,9 +8,13 @@
  */
 
 import type { Engine, EngineId } from "../types.js";
+import { createAnthropicEngine } from "./anthropic.js";
+import type { AnthropicEngineDeps } from "./anthropic.js";
 import { createOpenRouterEngine } from "./openrouter.js";
 import type { OpenRouterEngineDeps, RunToolFn, ToolInvocation } from "./openrouter.js";
 
+export { createAnthropicEngine } from "./anthropic.js";
+export type { AnthropicEngineDeps, SdkQueryFn } from "./anthropic.js";
 export { createOpenRouterEngine } from "./openrouter.js";
 export type { FetchLike, OpenRouterEngineDeps, RunToolFn, ToolInvocation } from "./openrouter.js";
 
@@ -33,6 +37,14 @@ export interface EngineDependencies {
    * OpenRouter path is usable on its own (and in tests) before it lands.
    */
   anthropic?: Engine;
+
+  /**
+   * Wiring for the Anthropic engine, when the caller wants the registry to
+   * build it rather than passing a pre-built instance. Ignored when
+   * `anthropic` is set. `{}` is meaningful: it selects every default,
+   * including the real Claude Agent SDK.
+   */
+  anthropicDeps?: AnthropicEngineDeps;
 }
 
 export interface EngineRegistry {
@@ -92,5 +104,6 @@ export function createEngineRegistry(deps: EngineDependencies): EngineRegistry {
     createOpenRouterEngine({ ...deps.openrouter, runTool: deps.runTool }),
   ];
   if (deps.anthropic) engines.push(deps.anthropic);
+  else if (deps.anthropicDeps) engines.push(createAnthropicEngine(deps.anthropicDeps));
   return new Registry(engines);
 }

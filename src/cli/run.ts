@@ -17,6 +17,7 @@ import { discoverSkills } from "../context/skills.js";
 import { discoverAgents } from "../context/agents.js";
 import { loadClaudeMdChain, loadMemoryIndex, buildEnvInfo } from "../context/knowledge.js";
 import { assembleContext } from "../context/assemble.js";
+import { createBroker } from "../delegate/index.js";
 import { appendUsage, summarize, formatUsageTable } from "../usage/ledger.js";
 import { createSessionBudget } from "../usage/budget.js";
 import {
@@ -345,6 +346,20 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
       homeDir: home,
     });
 
+    // Attach delegation before the first tool call: the broker needs the
+    // session's ref, model, depth, and grant, none of which exist earlier.
+    const { agents } = await discoverAgents(args.cwd, home);
+    const toolDefs = harness.tools.map((t) => t.definition);
+    const broker = createBroker({
+      config: harness.config,
+      models: harness.models,
+      engines: harness.engines,
+      agents,
+      parent: { ref, model, depth: 0, tools: toolDefs, permissions, label: args.agent },
+      context: { cwd: args.cwd, homeDir: home, now, skills, claudeMd: claudeMd.chain, memoryIndex: memory.content, env },
+      budget,
+      onUsage: (record) => void appendUsage(record, home),
+    });
     const engine = harness.engines.get(model.engine);
     const session = await engine.startSession({
       model,
@@ -356,6 +371,12 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
       budget,
       label: args.agent,
     });
+
+    // Attach the broker under the ENGINE's session id, not braid's: tool
+    // contexts are keyed by whatever id the engine stamps on its invocations,
+    // and the engine mints its own. Keying on braid's id silently yields an
+    // unattached context, which the Delegate tool reports as "unavailable".
+    harness.contexts.attachDelegate(session.ref.sessionId, broker.delegate);
 
     // Interrupt cleanly on Ctrl-C rather than leaving a half-written transcript.
     const onSigint = () => void session.interrupt();

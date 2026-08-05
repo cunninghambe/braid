@@ -1,0 +1,1188 @@
+/**
+ * Broker + Delegate tool tests.
+ *
+ * No network, no real engines: every child runs on a scripted `FakeEngine`
+ * that implements the same contract the OpenRouter engine does (events out,
+ * `opts.budget` charged, `send()` never throws unless we tell it to). What is
+ * under test is the broker's judgment — resolution, intersection, slicing,
+ * limits, and above all the failure contract — not any provider's wire format.
+ */
+
+import { describe, expect, it } from "vitest";
+
+import { createBroker, createDelegateTool, renderDelegateResult, type BrokerDeps } from "./index.js";
+import { defaultConfig } from "../config/defaults.js";
+import { createEvaluator } from "../permissions/evaluator.js";
+import { createSessionBudget, type SessionBudget } from "../usage/budget.js";
+import type { EngineRegistry } from "../engines/index.js";
+import type { ModelRegistry } from "../models/registry.js";
+import type { EnvInfo } from "../context/knowledge.js";
+import type {
+  AgentDefinition,
+  AgentEvent,
+  AgentSession,
+  BraidConfig,
+  DelegateRequest,
+  DelegateResult,
+  Engine,
+  EngineId,
+  PermissionEvaluator,
+  ResolvedModel,
+  SessionOpts,
+  SessionRef,
+  StopReason,
+  ToolContext,
+  ToolDefinition,
+  UserInput,
+} from "../types.js";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Fakes
+// ─────────────────────────────────────────────────────────────────────────────
+
+function model(alias: string, engine: EngineId, id = `${alias}-id`): ResolvedModel {
+  return { alias, engine, id, configuredId: id, params: {} };
+}
+
+const FLASH = model("flash", "openrouter", "deepseek/deepseek-v4-flash");
+const KIMI = model("kimi", "openrouter", "moonshotai/kimi-k3");
+const SONNET = model("sonnet", "anthropic", "claude-sonnet-5");
+const FABLE = model("fable", "anthropic", "claude-fable-5");
+
+function fakeRegistry(models: ResolvedModel[], allowUnregistered = false): ModelRegistry {
+  const byAlias = new Map(models.map((m) => [m.alias, m] as const));
+  return {
+    warnings: [],
+    list: () => [...byAlias.values()],
+    resolve(selector: string): ResolvedModel {
+      const hit = byAlias.get(selector);
+      if (hit) return hit;
+      const sep = selector.indexOf(":");
+      if (sep > 0 && allowUnregistered) {
+        const prefix = selector.slice(0, sep);
+        const id = selector.slice(sep + 1);
+        return {
+          alias: selector,
+          engine: prefix === "anthropic" ? "anthropic" : "openrouter",
+          id,
+          configuredId: id,
+          params: {},
+        };
+      }
+      throw new Error(`Unknown model alias "${selector}".`);
+    },
+  };
+}
+
+interface Behavior {
+  /** Events per turn; the last entry repeats if the child is asked again. */
+  turns?: AgentEvent[][];
+  throwOnStart?: string;
+  throwOnSend?: string;
+  /** Mimics the real engine charging its own budget slice. */
+  chargeUsd?: number;
+  onStart?: (opts: SessionOpts) => Promise<void> | void;
+}
+
+class FakeEngine implements Engine {
+  readonly starts: SessionOpts[] = [];
+  readonly sends: UserInput[] = [];
+
+  constructor(
+    readonly id: EngineId,
+    private readonly behaviors: Record<string, Behavior> = {},
+    private readonly fallback: Behavior = { turns: [[done("done")]] },
+  ) {}
+
+  async startSession(opts: SessionOpts): Promise<AgentSession> {
+    const b = this.behaviors[opts.model.alias] ?? this.fallback;
+    this.starts.push(opts);
+    if (b.onStart) await b.onStart(opts);
+    if (b.throwOnStart) throw new Error(b.throwOnStart);
+
+    const engine = this;
+    const ref: SessionRef = {
+      sessionId: `child-${opts.model.alias}-${this.starts.length}`,
+      projectHash: "proj",
+    };
+    let turn = 0;
+
+    return {
+      ref,
+      model: opts.model,
+      send(input: UserInput): AsyncIterable<AgentEvent> {
+        engine.sends.push(input);
+        if (b.throwOnSend) throw new Error(b.throwOnSend);
+        const scripted = b.turns ?? [[done("")]];
+        const index = Math.min(turn, scripted.length - 1);
+        const events = scripted[index] ?? [done("")];
+        turn += 1;
+        if (b.chargeUsd !== undefined && opts.budget) opts.budget.charge(b.chargeUsd);
+        return (async function* stream(): AsyncGenerator<AgentEvent> {
+          for (const ev of events) yield ev;
+        })();
+      },
+      async interrupt(): Promise<void> {},
+      async dispose(): Promise<void> {},
+    };
+  }
+}
+
+function fakeEngines(list: Engine[]): EngineRegistry {
+  const map = new Map(list.map((e) => [e.id, e] as const));
+  return {
+    get engines() {
+      return Object.fromEntries(map) as Partial<Record<EngineId, Engine>>;
+    },
+    get(id: EngineId): Engine {
+      const e = map.get(id);
+      if (!e) throw new Error(`no engine registered for "${id}"`);
+      return e;
+    },
+    tryGet: (id: EngineId) => map.get(id),
+    has: (id: EngineId) => map.has(id),
+    register: (e: Engine) => void map.set(e.id, e),
+  };
+}
+
+// ── event helpers ────────────────────────────────────────────────────────────
+
+function done(text: string, stopReason: StopReason = "end_turn"): AgentEvent {
+  return { type: "done", stopReason, text };
+}
+
+function usage(costUsd?: number): AgentEvent {
+  const u = { tokensIn: 100, tokensOut: 20, tokensCached: 10, ...(costUsd !== undefined ? { costUsd } : {}) };
+  return { type: "usage", usage: u };
+}
+
+function refusalEvents(): AgentEvent[] {
+  return [
+    {
+      type: "error",
+      error: { code: "refusal", category: "cyber", message: "declined: security content", retryable: false },
+    },
+    done("", "refusal"),
+  ];
+}
+
+function budgetExhaustedEvents(): AgentEvent[] {
+  return [usage(0.4), done("partial work", "budget_exhausted")];
+}
+
+// ── deps ─────────────────────────────────────────────────────────────────────
+
+const PARENT_TOOLS: ToolDefinition[] = ["Read", "Grep", "Write", "Shell", "Delegate"].map((name) => ({
+  name,
+  description: `${name} tool`,
+  inputSchema: { type: "object" },
+}));
+
+const ENV: EnvInfo = { cwd: "/repo", platform: "linux", isGitRepo: true, gitBranch: "main", date: "2026-08-05" };
+
+function config(overrides: Partial<BraidConfig["delegation"]> = {}, defaults: Partial<BraidConfig["defaults"]> = {}): BraidConfig {
+  const base = structuredClone(defaultConfig);
+  base.delegation = { ...base.delegation, ...overrides };
+  base.defaults = { ...base.defaults, ...defaults };
+  return base;
+}
+
+interface DepsOverrides {
+  config?: BraidConfig;
+  engines?: Engine[];
+  models?: ResolvedModel[];
+  allowUnregisteredRefs?: boolean;
+  agents?: AgentDefinition[];
+  depth?: number;
+  parentModel?: ResolvedModel;
+  tools?: ToolDefinition[];
+  permissions?: PermissionEvaluator;
+  budget?: SessionBudget;
+  childBudgetFraction?: number;
+  newTaskId?: () => string;
+}
+
+function makeDeps(o: DepsOverrides = {}): BrokerDeps {
+  const models = o.models ?? [FLASH, KIMI, SONNET, FABLE];
+  const permissions =
+    o.permissions ?? createEvaluator({ allow: PARENT_TOOLS.map((t) => t.name), deny: [], ask: [] });
+  const deps: BrokerDeps = {
+    config: o.config ?? config(),
+    models: fakeRegistry(models, o.allowUnregisteredRefs ?? false),
+    engines: fakeEngines(o.engines ?? [new FakeEngine("openrouter"), new FakeEngine("anthropic")]),
+    agents: o.agents ?? [],
+    parent: {
+      ref: { sessionId: "parent-1", projectHash: "proj" },
+      model: o.parentModel ?? FABLE,
+      depth: o.depth ?? 0,
+      tools: o.tools ?? PARENT_TOOLS,
+      permissions,
+      label: "coordinator",
+    },
+    context: {
+      cwd: "/repo",
+      homeDir: "/home/u",
+      now: new Date("2026-08-05T00:00:00.000Z"),
+      skills: [],
+      claudeMd: [],
+      env: ENV,
+    },
+  };
+  if (o.budget) deps.budget = o.budget;
+  if (o.childBudgetFraction !== undefined) deps.childBudgetFraction = o.childBudgetFraction;
+  if (o.newTaskId) deps.newTaskId = o.newTaskId;
+  return deps;
+}
+
+function agentDef(over: Partial<AgentDefinition> = {}): AgentDefinition {
+  return {
+    name: "bulk-refactor",
+    description: "Mechanical multi-file edits.",
+    model: "flash",
+    tools: ["Read", "Grep"],
+    systemPrompt: "You perform mechanical refactors exactly as instructed.",
+    source: "project",
+    path: "/repo/.claude/agents/bulk-refactor.md",
+    ...over,
+  };
+}
+
+function tick(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function deferred(): { promise: Promise<void>; release: () => void } {
+  let release = (): void => {};
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Resolution
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("resolution", () => {
+  it("runs a named agent on its own model, with its system prompt, at depth + 1", async () => {
+    const or = new FakeEngine("openrouter", { flash: { turns: [[done("refactored 12 files")]] } });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")], agents: [agentDef()] }));
+
+    const result = await broker.delegate({ agent: "bulk-refactor", prompt: "rename getUserData" });
+
+    expect(result.ok).toBe(true);
+    expect(result.result).toBe("refactored 12 files");
+    expect(result.model).toBe("flash");
+    expect(or.starts).toHaveLength(1);
+    const opts = or.starts[0]!;
+    expect(opts.model.alias).toBe("flash");
+    expect(opts.depth).toBe(1);
+    expect(opts.label).toBe("bulk-refactor");
+    expect(opts.system).toContain("You perform mechanical refactors exactly as instructed.");
+    expect(opts.system).toContain("AGENT DEFINITION");
+  });
+
+  it("resolves a named agent with model: inherit onto the parent's model", async () => {
+    const anthropic = new FakeEngine("anthropic", { fable: { turns: [[done("thought about it")]] } });
+    const broker = createBroker(
+      makeDeps({
+        engines: [new FakeEngine("openrouter"), anthropic],
+        agents: [agentDef({ name: "thinker", model: "inherit" })],
+        parentModel: FABLE,
+      }),
+    );
+
+    const result = await broker.delegate({ agent: "thinker", prompt: "ponder" });
+
+    expect(result.ok).toBe(true);
+    expect(result.model).toBe("fable");
+    expect(anthropic.starts[0]!.model.alias).toBe("fable");
+  });
+
+  it("reports an unknown agent name without spawning anything", async () => {
+    const or = new FakeEngine("openrouter");
+    const broker = createBroker(makeDeps({ engines: [or], agents: [agentDef()] }));
+
+    const result = await broker.delegate({ agent: "nope", prompt: "x" });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.message).toContain('unknown agent "nope"');
+    expect(result.error?.message).toContain("bulk-refactor");
+    expect(or.starts).toHaveLength(0);
+  });
+
+  it("runs an ad-hoc child with the coordinator-authored system prompt", async () => {
+    const or = new FakeEngine("openrouter", { flash: { turns: [[done("tests written")]] } });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")] }));
+
+    const result = await broker.delegate({
+      model: "flash",
+      system: "You are a test-writing specialist. You only add tests.",
+      prompt: "regression tests for discounts.ts",
+      label: "test-writer",
+    });
+
+    expect(result.ok).toBe(true);
+    expect(or.starts[0]!.system).toContain("You are a test-writing specialist.");
+    expect(or.starts[0]!.label).toBe("test-writer");
+  });
+
+  it("gives an ad-hoc child with no system prompt a general-purpose worker role", async () => {
+    const or = new FakeEngine("openrouter");
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")] }));
+
+    await broker.delegate({ model: "flash", prompt: "do the thing" });
+
+    expect(or.starts[0]!.system).toContain("general-purpose Braid worker");
+  });
+
+  it("falls back to defaults.subagent when neither agent nor model is named", async () => {
+    const or = new FakeEngine("openrouter");
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")] }));
+
+    const result = await broker.delegate({ prompt: "do the thing" });
+
+    expect(result.ok).toBe(true);
+    expect(result.model).toBe("flash"); // defaults.subagent
+  });
+
+  it("refuses an empty prompt rather than spawning a child with nothing to do", async () => {
+    const or = new FakeEngine("openrouter");
+    const broker = createBroker(makeDeps({ engines: [or] }));
+
+    const result = await broker.delegate({ model: "flash", prompt: "   " });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.message).toContain("non-empty `prompt`");
+    expect(or.starts).toHaveLength(0);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tool grants
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("tool grants", () => {
+  it("intersects the requested grant with the parent's and drops what the parent lacks", async () => {
+    const or = new FakeEngine("openrouter");
+    const intersects: (string[] | undefined)[] = [];
+    const base = createEvaluator({ allow: ["Read", "Grep"], deny: [], ask: [] });
+    const spy: PermissionEvaluator = {
+      check: (t, i) => base.check(t, i),
+      intersect(allowed) {
+        intersects.push(allowed);
+        return base.intersect(allowed);
+      },
+    };
+
+    const broker = createBroker(
+      makeDeps({
+        engines: [or, new FakeEngine("anthropic")],
+        tools: PARENT_TOOLS.filter((t) => t.name === "Read" || t.name === "Grep"),
+        permissions: spy,
+      }),
+    );
+
+    // "Bash" is not in the parent's grant at all.
+    await broker.delegate({ model: "flash", tools: ["Read", "Bash"], prompt: "look around" });
+
+    const childTools = or.starts[0]!.tools.map((t) => t.name);
+    expect(childTools).toEqual(["Read"]);
+    expect(childTools).not.toContain("Bash");
+    expect(intersects).toEqual([["Read"]]);
+
+    // …and the narrowing is enforced by the evaluator too, not just the list.
+    const perms = or.starts[0]!.permissions;
+    expect(perms.check("Read", {}).verdict).toBe("allow");
+    expect(perms.check("Bash", {}).verdict).toBe("deny");
+    expect(perms.check("Grep", {}).verdict).toBe("deny");
+  });
+
+  it("never widens: a child requesting a tool the parent lacks gets it silently dropped", async () => {
+    const or = new FakeEngine("openrouter");
+    const parentGrant = PARENT_TOOLS.filter((t) => t.name === "Read");
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")], tools: parentGrant }));
+
+    const result = await broker.delegate({
+      model: "flash",
+      tools: ["Read", "Write", "Shell", "Delegate"],
+      prompt: "x",
+    });
+
+    expect(result.ok).toBe(true);
+    expect(or.starts[0]!.tools.map((t) => t.name)).toEqual(["Read"]);
+    // Nothing in the result hints that the extra tools were ever requested —
+    // the child simply never learns about capabilities it cannot have.
+    expect(result.error).toBeUndefined();
+  });
+
+  it("inherits the parent's whole grant when no tools are requested", async () => {
+    const or = new FakeEngine("openrouter");
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")] }));
+
+    await broker.delegate({ model: "flash", prompt: "x" });
+
+    expect(or.starts[0]!.tools.map((t) => t.name)).toEqual(PARENT_TOOLS.map((t) => t.name));
+  });
+
+  it("uses a named agent's own tools as the request", async () => {
+    const or = new FakeEngine("openrouter");
+    const broker = createBroker(
+      makeDeps({ engines: [or, new FakeEngine("anthropic")], agents: [agentDef({ tools: ["Read", "Shell"] })] }),
+    );
+
+    await broker.delegate({ agent: "bulk-refactor", prompt: "x" });
+
+    expect(or.starts[0]!.tools.map((t) => t.name)).toEqual(["Read", "Shell"]);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Context
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("child context", () => {
+  it("gives a non-leaf child the model catalog and the Delegate tool", async () => {
+    const or = new FakeEngine("openrouter");
+    const broker = createBroker(
+      makeDeps({ engines: [or, new FakeEngine("anthropic")], config: config({ maxDepth: 3 }), depth: 0 }),
+    );
+
+    await broker.delegate({ model: "flash", prompt: "x" });
+
+    const opts = or.starts[0]!;
+    expect(opts.system).toContain("MODEL CATALOG");
+    expect(opts.tools.map((t) => t.name)).toContain("Delegate");
+  });
+
+  it("omits the model catalog and the Delegate tool once the child is at maxDepth", async () => {
+    const or = new FakeEngine("openrouter");
+    const broker = createBroker(
+      makeDeps({ engines: [or, new FakeEngine("anthropic")], config: config({ maxDepth: 2 }), depth: 1 }),
+    );
+
+    await broker.delegate({ model: "flash", prompt: "x" });
+
+    const opts = or.starts[0]!;
+    expect(opts.depth).toBe(2);
+    expect(opts.system).not.toContain("MODEL CATALOG");
+    expect(opts.tools.map((t) => t.name)).not.toContain("Delegate");
+    // Everything else is still there.
+    expect(opts.system).toContain("SKILLS INDEX");
+    expect(opts.system).toContain("ENVIRONMENT");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Limits
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("limits", () => {
+  it("refuses to spawn at the depth cap and explains the cap", async () => {
+    const or = new FakeEngine("openrouter");
+    const broker = createBroker(
+      makeDeps({ engines: [or, new FakeEngine("anthropic")], config: config({ maxDepth: 2 }), depth: 2 }),
+    );
+
+    const result = await broker.delegate({ model: "flash", prompt: "x" });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("tool_failure");
+    expect(result.error?.message).toContain("depth cap");
+    expect(result.error?.message).toContain("maxDepth is 2");
+    expect(or.starts).toHaveLength(0);
+  });
+
+  it("queues delegations past maxConcurrent instead of running them all at once", async () => {
+    const gate = deferred();
+    let started = 0;
+    const or = new FakeEngine("openrouter", {
+      flash: {
+        turns: [[done("ok")]],
+        onStart: async () => {
+          started += 1;
+          if (started === 1) await gate.promise;
+        },
+      },
+    });
+    const broker = createBroker(
+      makeDeps({ engines: [or, new FakeEngine("anthropic")], config: config({ maxConcurrent: 1 }) }),
+    );
+
+    const first = broker.delegate({ model: "flash", prompt: "one" });
+    const second = broker.delegate({ model: "flash", prompt: "two" });
+
+    await tick();
+    expect(or.starts).toHaveLength(1); // the second is queued behind the semaphore
+
+    gate.release();
+    const results = await Promise.all([first, second]);
+
+    expect(results.every((r) => r.ok)).toBe(true);
+    expect(or.starts).toHaveLength(2);
+  });
+
+  it("runs delegations concurrently when the cap allows it", async () => {
+    const gate = deferred();
+    const or = new FakeEngine("openrouter", {
+      flash: { turns: [[done("ok")]], onStart: () => gate.promise },
+    });
+    const broker = createBroker(
+      makeDeps({ engines: [or, new FakeEngine("anthropic")], config: config({ maxConcurrent: 4 }) }),
+    );
+
+    const runs = [
+      broker.delegate({ model: "flash", prompt: "one" }),
+      broker.delegate({ model: "flash", prompt: "two" }),
+      broker.delegate({ model: "flash", prompt: "three" }),
+    ];
+
+    await tick();
+    expect(or.starts).toHaveLength(3);
+
+    gate.release();
+    expect((await Promise.all(runs)).every((r) => r.ok)).toBe(true);
+  });
+
+  it("refuses a model outside the delegation pool and lists the pool", async () => {
+    const or = new FakeEngine("openrouter");
+    const anthropic = new FakeEngine("anthropic");
+    const broker = createBroker(
+      makeDeps({ engines: [or, anthropic], config: config({ pool: ["flash", "kimi"] }) }),
+    );
+
+    const result = await broker.delegate({ model: "sonnet", prompt: "review this" });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.message).toContain('model "sonnet" is not in the delegation pool');
+    expect(result.error?.message).toContain("flash, kimi");
+    expect(anthropic.starts).toHaveLength(0);
+  });
+
+  it("does not pool-check an inherited model — the parent is already running on it", async () => {
+    const anthropic = new FakeEngine("anthropic", { fable: { turns: [[done("ok")]] } });
+    const broker = createBroker(
+      makeDeps({
+        engines: [new FakeEngine("openrouter"), anthropic],
+        config: config({ pool: ["flash"] }),
+        agents: [agentDef({ name: "peer", model: "inherit" })],
+        parentModel: FABLE,
+      }),
+    );
+
+    const result = await broker.delegate({ agent: "peer", prompt: "x" });
+
+    expect(result.ok).toBe(true);
+    expect(result.model).toBe("fable");
+  });
+
+  it("refuses an unregistered explicit ref when allowUnregistered is false", async () => {
+    const or = new FakeEngine("openrouter");
+    const broker = createBroker(
+      makeDeps({ engines: [or], config: config({ allowUnregistered: false, pool: ["flash"] }) }),
+    );
+
+    const result = await broker.delegate({ model: "openrouter:qwen/qwen3-coder", prompt: "x" });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.message).toContain("allowUnregistered");
+    expect(or.starts).toHaveLength(0);
+  });
+
+  it("allows an unregistered explicit ref when allowUnregistered is true", async () => {
+    const or = new FakeEngine("openrouter", {}, { turns: [[done("ok")]] });
+    const broker = createBroker(
+      makeDeps({
+        engines: [or, new FakeEngine("anthropic")],
+        config: config({ allowUnregistered: true, pool: ["flash"] }),
+        allowUnregisteredRefs: true,
+      }),
+    );
+
+    const result = await broker.delegate({ model: "openrouter:qwen/qwen3-coder", prompt: "x" });
+
+    expect(result.ok).toBe(true);
+    expect(or.starts[0]!.model.id).toBe("qwen/qwen3-coder");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Budget
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("budget", () => {
+  function budget(limitUsd = 5, dayLimitUsd = 20): SessionBudget {
+    return createSessionBudget({ limitUsd, dayLimitUsd });
+  }
+
+  it("carves a slice from the parent's remaining headroom", async () => {
+    const or = new FakeEngine("openrouter");
+    const parentBudget = budget(5);
+    const broker = createBroker(
+      makeDeps({ engines: [or, new FakeEngine("anthropic")], budget: parentBudget, childBudgetFraction: 0.1 }),
+    );
+
+    await broker.delegate({ model: "flash", prompt: "x" });
+
+    expect(or.starts[0]!.budget?.limitUsd).toBeCloseTo(0.5, 10);
+  });
+
+  it("propagates the child's charges to the parent, exactly once", async () => {
+    const or = new FakeEngine("openrouter", {
+      flash: { turns: [[usage(0.02), done("ok")]], chargeUsd: 0.02 }, // engine charges, like the real one
+    });
+    const parentBudget = budget(5);
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")], budget: parentBudget }));
+
+    const result = await broker.delegate({ model: "flash", prompt: "x" });
+
+    expect(result.ok).toBe(true);
+    expect(parentBudget.spentUsd()).toBeCloseTo(0.02, 10);
+    expect(result.usage.costUsd).toBeCloseTo(0.02, 10);
+  });
+
+  it("reconciles the charge when the engine reports a cost without charging the slice", async () => {
+    const or = new FakeEngine("openrouter", {
+      flash: { turns: [[usage(0.03), done("ok")]] }, // reports cost, charges nothing
+    });
+    const parentBudget = budget(5);
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")], budget: parentBudget }));
+
+    await broker.delegate({ model: "flash", prompt: "x" });
+
+    expect(parentBudget.spentUsd()).toBeCloseTo(0.03, 10);
+  });
+
+  it("does not budget a subscription child — flat-rate work has no slice", async () => {
+    const anthropic = new FakeEngine("anthropic", { sonnet: { turns: [[done("reviewed")]] } });
+    const broker = createBroker(
+      makeDeps({ engines: [new FakeEngine("openrouter"), anthropic], budget: budget(5) }),
+    );
+
+    await broker.delegate({ model: "sonnet", prompt: "review this diff" });
+
+    expect(anthropic.starts[0]!.budget).toBeUndefined();
+  });
+
+  it("fails an ad-hoc child closed when its slice exceeds confirmAboveUsd", async () => {
+    const or = new FakeEngine("openrouter");
+    const broker = createBroker(
+      makeDeps({
+        engines: [or, new FakeEngine("anthropic")],
+        config: config({ confirmAboveUsd: 0.1 }),
+        budget: budget(5),
+        childBudgetFraction: 0.5, // $2.50 slice
+      }),
+    );
+
+    const result = await broker.delegate({ model: "flash", prompt: "x" });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("tool_failure");
+    expect(result.error?.message).toContain("confirmAboveUsd");
+    expect(result.error?.message).toContain("non-interactive");
+    expect(or.starts).toHaveLength(0);
+  });
+
+  it("does not apply confirmAboveUsd to a named agent — the cost was approved when the agent was written", async () => {
+    const or = new FakeEngine("openrouter", { flash: { turns: [[done("ok")]] } });
+    const broker = createBroker(
+      makeDeps({
+        engines: [or, new FakeEngine("anthropic")],
+        config: config({ confirmAboveUsd: 0.1 }),
+        budget: budget(5),
+        childBudgetFraction: 0.5,
+        agents: [agentDef()],
+      }),
+    );
+
+    const result = await broker.delegate({ agent: "bulk-refactor", prompt: "x" });
+
+    expect(result.ok).toBe(true);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The failure contract
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("failure contract", () => {
+  it("returns a refusal as a readable result, re-routes to the security coordinator, and does not retry", async () => {
+    const or = new FakeEngine("openrouter");
+    const anthropic = new FakeEngine("anthropic", { sonnet: { turns: [refusalEvents()] } });
+    const broker = createBroker(makeDeps({ engines: [or, anthropic] }));
+
+    const result = await broker.delegate({ model: "sonnet", prompt: "threat-model the auth flow" });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("refusal");
+    expect(result.note).toContain("kimi"); // defaults.securityCoordinator
+    expect(result.note).toContain("flash"); // defaults.securitySubagent
+    expect(result.note).toContain("cyber");
+    expect(result.note).toContain("NOT retried");
+    // The whole point: no silent retry anywhere, on any engine.
+    expect(anthropic.starts).toHaveLength(1);
+    expect(or.starts).toHaveLength(0);
+  });
+
+  it("reroutes a budget-exhausted metered child through defaults.meteredFallback and says so", async () => {
+    const or = new FakeEngine("openrouter", { flash: { turns: [budgetExhaustedEvents()] } });
+    const anthropic = new FakeEngine("anthropic", { sonnet: { turns: [[usage(), done("finished on sonnet")]] } });
+    const broker = createBroker(
+      makeDeps({
+        engines: [or, anthropic],
+        budget: createSessionBudget({ limitUsd: 5, dayLimitUsd: 20 }),
+        agents: [agentDef()],
+      }),
+    );
+
+    const result = await broker.delegate({ agent: "bulk-refactor", prompt: "x" });
+
+    expect(result.ok).toBe(true);
+    expect(result.model).toBe("sonnet");
+    expect(result.result).toBe("finished on sonnet");
+    expect(result.note).toBe("metered budget exhausted; ran on sonnet instead of flash");
+    expect(anthropic.starts).toHaveLength(1);
+    // Usage from both attempts is reported — the failed one was still spent.
+    expect(result.usage.tokensIn).toBe(200);
+    expect(result.usage.costUsd).toBeCloseTo(0.4, 10);
+  });
+
+  it("returns a clean budget error for a model with no fallback, stating why", async () => {
+    const or = new FakeEngine("openrouter", { kimi: { turns: [budgetExhaustedEvents()] } });
+    const anthropic = new FakeEngine("anthropic");
+    const broker = createBroker(
+      makeDeps({
+        engines: [or, anthropic],
+        budget: createSessionBudget({ limitUsd: 5, dayLimitUsd: 20 }),
+        agents: [agentDef({ name: "sec", model: "kimi" })],
+      }),
+    );
+
+    const result = await broker.delegate({ agent: "sec", prompt: "threat model" });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("budget_exhausted");
+    expect(result.model).toBe("kimi");
+    expect(result.note).toContain("no defaults.meteredFallback entry is configured");
+    expect(result.note).toContain("refusal");
+    // Nothing was rerouted — that is the point of kimi having no fallback.
+    expect(anthropic.starts).toHaveLength(0);
+    expect(or.starts).toHaveLength(1);
+  });
+
+  it("never propagates a throw from startSession", async () => {
+    const or = new FakeEngine("openrouter", { flash: { throwOnStart: "socket hang up" } });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")] }));
+
+    const result = await broker.delegate({ model: "flash", prompt: "x" });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("internal");
+    expect(result.error?.message).toContain("socket hang up");
+  });
+
+  it("never propagates a throw from send()", async () => {
+    const or = new FakeEngine("openrouter", { flash: { throwOnSend: "stream exploded" } });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")] }));
+
+    const result = await broker.delegate({ model: "flash", prompt: "x" });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.message).toContain("stream exploded");
+  });
+
+  it("never propagates a throw from mid-stream", async () => {
+    const boom = (async function* (): AsyncGenerator<AgentEvent> {
+      yield { type: "text_delta", text: "partial" };
+      throw new Error("mid-stream failure");
+    })();
+    const engine: Engine = {
+      id: "openrouter",
+      async startSession(opts) {
+        return {
+          ref: { sessionId: "c1", projectHash: "p" },
+          model: opts.model,
+          send: () => boom,
+          async interrupt() {},
+          async dispose() {},
+        };
+      },
+    };
+    const broker = createBroker(makeDeps({ engines: [engine, new FakeEngine("anthropic")] }));
+
+    const result = await broker.delegate({ model: "flash", prompt: "x" });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.message).toContain("mid-stream failure");
+  });
+
+  it("returns an engine error as a structured failure", async () => {
+    const or = new FakeEngine("openrouter", {
+      flash: {
+        turns: [
+          [
+            { type: "error", error: { code: "rate_limit", message: "429 from provider", retryable: true } },
+            done("", "error"),
+          ],
+        ],
+      },
+    });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")] }));
+
+    const result = await broker.delegate({ model: "flash", prompt: "x" });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("rate_limit");
+    expect(result.error?.retryable).toBe(true);
+  });
+
+  it("reports a missing engine rather than throwing", async () => {
+    const broker = createBroker(makeDeps({ engines: [new FakeEngine("anthropic")] }));
+
+    const result = await broker.delegate({ model: "flash", prompt: "x" });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("model_unavailable");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Background children
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("background children", () => {
+  it("returns a task id immediately and delivers the result later", async () => {
+    const gate = deferred();
+    const or = new FakeEngine("openrouter", {
+      flash: { turns: [[usage(0.01), done("found the regression in discounts.ts")]], onStart: () => gate.promise },
+    });
+    const broker = createBroker(
+      makeDeps({ engines: [or, new FakeEngine("anthropic")], newTaskId: () => "task-1" }),
+    );
+
+    const ack = await broker.delegate({ model: "flash", prompt: "bisect", background: true, label: "log-digger" });
+
+    expect(ack.ok).toBe(true);
+    expect(ack.result).toBe("task-1");
+    expect(ack.note).toContain("background task");
+
+    expect(broker.pendingTasks()).toEqual([
+      { id: "task-1", label: "log-digger", model: "flash", status: "running" },
+    ]);
+
+    gate.release();
+    const settled = await broker.awaitTask("task-1");
+
+    expect(settled.ok).toBe(true);
+    expect(settled.result).toBe("found the regression in discounts.ts");
+    expect(settled.usage.costUsd).toBeCloseTo(0.01, 10);
+    expect(broker.pendingTasks()).toEqual([]);
+  });
+
+  it("resolves awaitTask for an unknown id instead of rejecting", async () => {
+    const broker = createBroker(makeDeps());
+
+    const result = await broker.awaitTask("task-404");
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.message).toContain('no background task with id "task-404"');
+  });
+
+  it("keeps a background failure structured too", async () => {
+    const or = new FakeEngine("openrouter", { flash: { throwOnStart: "gone" } });
+    const broker = createBroker(
+      makeDeps({ engines: [or, new FakeEngine("anthropic")], newTaskId: () => "task-9" }),
+    );
+
+    await broker.delegate({ model: "flash", prompt: "x", background: true });
+    const settled = await broker.awaitTask("task-9");
+
+    expect(settled.ok).toBe(false);
+    expect(settled.error?.message).toContain("gone");
+  });
+
+  it("will not start a background child inside the reserved wrap-up margin", async () => {
+    const or = new FakeEngine("openrouter");
+    const parentBudget = createSessionBudget({ limitUsd: 1, dayLimitUsd: 20 });
+    parentBudget.charge(0.98); // past the 95% reserve
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")], budget: parentBudget }));
+
+    const result = await broker.delegate({ model: "flash", prompt: "x", background: true });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("budget_exhausted");
+    expect(result.error?.message).toContain("reserved wrap-up margin");
+    expect(or.starts).toHaveLength(0);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Structured output
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("structured output", () => {
+  const schema = {
+    type: "object",
+    properties: { file: { type: "string" }, findings: { type: "array", items: { type: "string" } } },
+    required: ["file", "findings"],
+  };
+
+  it("returns the parsed object when the child's output validates", async () => {
+    const or = new FakeEngine("openrouter", {
+      flash: { turns: [[done('{"file":"a.ts","findings":["null check"]}')]] },
+    });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")] }));
+
+    const result = await broker.delegate({
+      model: "flash",
+      prompt: "audit a.ts",
+      expect: { type: "json_schema", schema },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.result).toEqual({ file: "a.ts", findings: ["null check"] });
+    expect(or.sends).toHaveLength(1);
+  });
+
+  it("unwraps a fenced JSON block", async () => {
+    const or = new FakeEngine("openrouter", {
+      flash: { turns: [[done('Here you go:\n```json\n{"file":"a.ts","findings":[]}\n```\n')]] },
+    });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")] }));
+
+    const result = await broker.delegate({
+      model: "flash",
+      prompt: "audit",
+      expect: { type: "json_schema", schema },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.result).toEqual({ file: "a.ts", findings: [] });
+  });
+
+  it("gives the child exactly one retry, with the validation errors appended", async () => {
+    const or = new FakeEngine("openrouter", {
+      flash: {
+        turns: [
+          [done("I looked at the file and found a null check problem.")],
+          [done('{"file":"a.ts","findings":["null check"]}')],
+        ],
+      },
+    });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")] }));
+
+    const result = await broker.delegate({
+      model: "flash",
+      prompt: "audit a.ts",
+      expect: { type: "json_schema", schema },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.result).toEqual({ file: "a.ts", findings: ["null check"] });
+    expect(or.sends).toHaveLength(2);
+    const retry = or.sends[1]!;
+    expect(retry.type).toBe("text");
+    const retryText = retry.type === "text" ? retry.text : "";
+    expect(retryText).toContain("did not satisfy the JSON schema");
+    expect(retryText).toContain("Validation errors:");
+    expect(retryText).toContain('"required"');
+  });
+
+  it("fails after the single retry rather than looping", async () => {
+    const or = new FakeEngine("openrouter", {
+      flash: { turns: [[done("nope")], [done('{"file":"a.ts"}')]] },
+    });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")] }));
+
+    const result = await broker.delegate({
+      model: "flash",
+      prompt: "audit",
+      expect: { type: "json_schema", schema },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("protocol");
+    expect(result.error?.message).toContain("one corrective retry");
+    expect(result.error?.message).toContain('missing required property "findings"');
+    expect(or.sends).toHaveLength(2); // exactly one retry, never two
+    expect(result.result).toBe('{"file":"a.ts"}'); // raw text is preserved for debugging
+  });
+
+  it("reports a type mismatch inside a property", async () => {
+    const or = new FakeEngine("openrouter", {
+      flash: { turns: [[done('{"file":42,"findings":[]}')], [done('{"file":42,"findings":[]}')]] },
+    });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")] }));
+
+    const result = await broker.delegate({
+      model: "flash",
+      prompt: "audit",
+      expect: { type: "json_schema", schema },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.message).toContain("$.file: expected string, got integer");
+  });
+
+  it("does not retry a refusal just because expect was set", async () => {
+    const anthropic = new FakeEngine("anthropic", { sonnet: { turns: [refusalEvents()] } });
+    const broker = createBroker(makeDeps({ engines: [new FakeEngine("openrouter"), anthropic] }));
+
+    const result = await broker.delegate({
+      model: "sonnet",
+      prompt: "audit",
+      expect: { type: "json_schema", schema },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("refusal");
+    expect(anthropic.sends).toHaveLength(1);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The Delegate tool
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("Delegate tool", () => {
+  function ctxWith(delegate?: ToolContext["delegate"]): ToolContext {
+    const ctx: ToolContext = {
+      cwd: "/repo",
+      permissions: createEvaluator({ allow: ["Delegate"], deny: [], ask: [] }),
+      sessionRef: { sessionId: "parent-1", projectHash: "proj" },
+    };
+    if (delegate) ctx.delegate = delegate;
+    return ctx;
+  }
+
+  function okResult(over: Partial<DelegateResult> = {}): DelegateResult {
+    return {
+      ok: true,
+      result: "child says hi",
+      model: "flash",
+      usage: { tokensIn: 100, tokensOut: 20, tokensCached: 10, costUsd: 0.0123 },
+      sessionRef: { sessionId: "child-1", projectHash: "proj" },
+      ...over,
+    };
+  }
+
+  it("declares an input schema matching DelegateRequest", () => {
+    const tool = createDelegateTool();
+    const schema = tool.definition.inputSchema;
+    const props = schema["properties"] as Record<string, unknown>;
+
+    expect(Object.keys(props).sort()).toEqual(
+      ["agent", "background", "expect", "label", "model", "prompt", "system", "tools"].sort(),
+    );
+    expect(schema["required"]).toEqual(["prompt"]);
+    expect(tool.definition.name).toBe("Delegate");
+  });
+
+  it("tells the coordinator when to delegate, when not to, and how security routing works", () => {
+    const description = createDelegateTool().definition.description;
+
+    expect(description).toContain("DELEGATE WHEN");
+    expect(description).toContain("DO NOT DELEGATE WHEN");
+    expect(description).toContain("kimi");
+    expect(description).toContain("flash");
+    expect(description).toMatch(/refus/i);
+    expect(description).toMatch(/narrow/i);
+  });
+
+  it("renders a successful delegation with the child's model, note, and usage", async () => {
+    const tool = createDelegateTool(async () => okResult({ note: "ran on sonnet instead of flash" }));
+
+    const res = await tool.run({ model: "flash", prompt: "x" }, ctxWith());
+
+    expect(res.isError).toBe(false);
+    expect(res.output).toContain("model flash");
+    expect(res.output).toContain("Note: ran on sonnet instead of flash");
+    expect(res.output).toContain("100 in / 20 out");
+    expect(res.output).toContain("$0.0123");
+    expect(res.output).toContain("child says hi");
+  });
+
+  it("renders a structured result as JSON", async () => {
+    const tool = createDelegateTool(async () => okResult({ result: { file: "a.ts", findings: [] } }));
+
+    const res = await tool.run({ prompt: "x" }, ctxWith());
+
+    expect(res.output).toContain('"file": "a.ts"');
+  });
+
+  it("renders a failed delegation as an error result the model can act on", async () => {
+    const tool = createDelegateTool(async () =>
+      okResult({
+        ok: false,
+        result: "",
+        error: { code: "refusal", message: "declined", retryable: false },
+        note: "re-route to kimi",
+      }),
+    );
+
+    const res = await tool.run({ model: "sonnet", prompt: "x" }, ctxWith());
+
+    expect(res.isError).toBe(true);
+    expect(res.output).toContain("failed (refusal)");
+    expect(res.output).toContain("Note: re-route to kimi");
+  });
+
+  it("prefers ctx.delegate over the injected fallback", async () => {
+    const tool = createDelegateTool(async () => okResult({ model: "fallback" }));
+
+    const res = await tool.run({ prompt: "x" }, ctxWith(async () => okResult({ model: "from-ctx" })));
+
+    expect(res.output).toContain("from-ctx");
+  });
+
+  it("explains itself when no delegate is available", async () => {
+    const tool = createDelegateTool();
+
+    const res = await tool.run({ prompt: "x" }, ctxWith());
+
+    expect(res.isError).toBe(true);
+    expect(res.output).toContain("maximum delegation depth");
+  });
+
+  it("rejects malformed input without throwing", async () => {
+    const tool = createDelegateTool(async () => okResult());
+
+    for (const bad of [null, "string", { prompt: 42 }, { prompt: "" }, { prompt: "x", tools: "Read" }, { prompt: "x", background: "yes" }]) {
+      const res = await tool.run(bad, ctxWith());
+      expect(res.isError).toBe(true);
+      expect(res.output).toContain("invalid Delegate input");
+    }
+  });
+
+  it("survives a broker that throws, against its contract", async () => {
+    const tool = createDelegateTool(async () => {
+      throw new Error("broker bug");
+    });
+
+    const res = await tool.run({ prompt: "x" }, ctxWith());
+
+    expect(res.isError).toBe(true);
+    expect(res.output).toContain("broker bug");
+  });
+
+  it("names the background task in the rendered output", () => {
+    const request: DelegateRequest = { model: "flash", prompt: "x", background: true };
+    const rendered = renderDelegateResult(okResult({ result: "task-1", note: "background task started" }), request);
+
+    expect(rendered).toContain("Started background task task-1");
+  });
+
+  it("end-to-end: the tool drives a real broker", async () => {
+    const or = new FakeEngine("openrouter", { flash: { turns: [[usage(0.005), done("did the work")]] } });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")] }));
+    const tool = createDelegateTool(broker.delegate);
+
+    const res = await tool.run({ model: "flash", tools: ["Read"], prompt: "do the work" }, ctxWith());
+
+    expect(res.isError).toBe(false);
+    expect(res.output).toContain("did the work");
+    expect(res.meta?.["model"]).toBe("flash");
+    expect(or.starts[0]!.tools.map((t) => t.name)).toEqual(["Read"]);
+  });
+});
