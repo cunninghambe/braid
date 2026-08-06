@@ -288,7 +288,7 @@ const DEFAULT_ALWAYS_LOAD_LIMIT = 40;
  * Captured from `system/init.tools` of `@anthropic-ai/claude-agent-sdk@0.3.222`
  * (claudeCodeVersion 2.1.222) on 2026-08-05, with the `mcp__…` entries removed
  * — those come from the user's configured servers, not from the CLI, and are
- * handled by the `mcp__` rule in `defaultIsNativeTool` instead. A few names the
+ * handled by `parseMcpToolName` + `selectInjectedTools` instead. A few names the
  * CLI ships but this install did not advertise (`BashOutput`, `KillShell`,
  * `MultiEdit`, `TodoWrite`, `SlashCommand`) are included so a braid tool of
  * that name would defer to the native one rather than shadow it.
