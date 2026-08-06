@@ -11,6 +11,8 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { parseArgs } from "./args.js";
@@ -21,11 +23,30 @@ import {
   resumeModelSwitchNotice,
   trackSessionIdentity,
 } from "./run.js";
-import { budgetSnapshotFromBudget, formatBudgetLine, type BudgetSnapshot } from "./repl.js";
+import {
+  budgetSnapshotFromBudget,
+  createLineReader,
+  formatApprovalPrompt,
+  formatBudgetLine,
+  parseApprovalAnswer,
+  renderApprovalValue,
+  summarizeApprovalInput,
+  type BudgetSnapshot,
+} from "./repl.js";
+import { ToolContextStore, createRunTool } from "./wire.js";
+import { approvalScopeFor } from "../tools/index.js";
+import type { ToolInvocation } from "../engines/index.js";
 import { computeProjectHash, writeSessionHeader } from "../session/store.js";
 import type { ModelRegistry } from "../models/registry.js";
 import type { SessionBudget } from "../usage/budget.js";
-import type { PermissionEvaluator, ResolvedModel, SessionRef } from "../types.js";
+import type {
+  ApprovalDecision,
+  ApprovalRequest,
+  PermissionEvaluator,
+  ResolvedModel,
+  SessionRef,
+  ToolHandler,
+} from "../types.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Fakes
@@ -595,5 +616,279 @@ describe("budgetSnapshotFromBudget", () => {
     expect(formatBudgetLine(budgetSnapshotFromBudget(budget))).toBe(
       "$0.43/$5.00 session · $2.10/$20.00 today",
     );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Approval plumbing: ToolContextStore + createRunTool
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** A tool that records every call, so "did the handler run?" is observable. */
+function recordingTool(name = "Bash"): ToolHandler & { calls: unknown[] } {
+  const calls: unknown[] = [];
+  return {
+    calls,
+    definition: { name, description: "test", inputSchema: { type: "object" } },
+    async run(input) {
+      calls.push(input);
+      return { output: "ran", isError: false };
+    },
+  };
+}
+
+const askAlways: PermissionEvaluator = {
+  check: () => ({ verdict: "ask" as const, rule: "Bash(*)" }),
+  intersect: () => askAlways,
+};
+
+let nextToolCallId = 0;
+
+function invocation(sessionId: string, cwd = "/tmp", permissions: PermissionEvaluator = askAlways): ToolInvocation {
+  return {
+    toolCallId: `call-${++nextToolCallId}`,
+    sessionRef: { sessionId, projectHash: "test-project" },
+    cwd,
+    depth: 0,
+    permissions,
+    abortSignal: new AbortController().signal,
+  };
+}
+
+describe("ToolContextStore: interactive approval", () => {
+  it("hands the attached approver to that session's context", () => {
+    const store = new ToolContextStore("/tmp", allowAll);
+    const approve = async (): Promise<ApprovalDecision> => ({ granted: true });
+
+    store.attachApproval("repl-1", approve);
+    const ctx = store.for(invocation("repl-1"));
+
+    expect(ctx.requestApproval).toBe(approve);
+  });
+
+  it("attaches to a context that already exists (the id can settle after the first call)", () => {
+    const store = new ToolContextStore("/tmp", allowAll);
+    const ctx = store.for(invocation("repl-1"));
+    expect(ctx.requestApproval).toBeUndefined();
+
+    const approve = async (): Promise<ApprovalDecision> => ({ granted: true });
+    store.attachApproval("repl-1", approve);
+
+    expect(ctx.requestApproval).toBe(approve);
+    expect(store.for(invocation("repl-1")).requestApproval).toBe(approve);
+  });
+
+  it("gives no approver to any other session — a sub-agent cannot escalate by being asked", async () => {
+    const store = new ToolContextStore("/tmp", allowAll);
+    store.attachApproval("parent-1", async () => ({ granted: true }));
+    const tool = recordingTool();
+    const runTool = createRunTool(() => [tool], store);
+
+    const child = store.for(invocation("child-1"));
+    expect(child.requestApproval).toBeUndefined();
+
+    const result = await runTool("Bash", { command: "rm -rf /" }, invocation("child-1"));
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain("interactive approval");
+    expect(result.output).toContain("unavailable");
+    expect(tool.calls).toHaveLength(0);
+  });
+
+  it("gives a headless session no approver at all, so ask stays a deny", async () => {
+    const store = new ToolContextStore("/tmp", allowAll);
+    const tool = recordingTool();
+    const runTool = createRunTool(() => [tool], store);
+
+    const result = await runTool("Bash", { command: "echo hi" }, invocation("headless-1"));
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain("unavailable in this non-interactive run");
+    expect(tool.calls).toHaveLength(0);
+  });
+
+  it("keeps one remembered-approval memory per session, and drops it on forget", () => {
+    const store = new ToolContextStore("/tmp", allowAll);
+    const scope = approvalScopeFor("Bash", { command: "echo hi" });
+
+    const mine = store.approvalMemory("repl-1");
+    expect(store.approvalMemory("repl-1")).toBe(mine);
+    expect(store.approvalMemory("child-1")).not.toBe(mine);
+
+    mine.remember(scope);
+    expect(store.approvalMemory("repl-1").has(scope)).toBe(true);
+    expect(store.approvalMemory("child-1").has(scope)).toBe(false);
+
+    store.forget("repl-1");
+    expect(store.approvalMemory("repl-1").has(scope)).toBe(false);
+    expect(store.for(invocation("repl-1")).requestApproval).toBeUndefined();
+  });
+});
+
+describe("createRunTool: approval across calls", () => {
+  it("prompts once per distinct command and remembers 'always' between calls", async () => {
+    const store = new ToolContextStore("/tmp", allowAll);
+    const requests: ApprovalRequest[] = [];
+    store.attachApproval("repl-1", async (request) => {
+      requests.push(request);
+      return { granted: true, remember: "session" };
+    });
+    const tool = recordingTool();
+    const runTool = createRunTool(() => [tool], store);
+
+    await runTool("Bash", { command: "git status" }, invocation("repl-1"));
+    await runTool("Bash", { command: "git status" }, invocation("repl-1"));
+    await runTool("Bash", { command: "git push" }, invocation("repl-1"));
+
+    // Two prompts for two distinct commands; the repeat rode the memory, and
+    // every one of the three calls actually ran.
+    expect(requests.map((r) => (r.input as { command: string }).command)).toEqual(["git status", "git push"]);
+    expect(tool.calls).toHaveLength(3);
+  });
+
+  it("does not leak a parent's remembered approval to a child session", async () => {
+    const store = new ToolContextStore("/tmp", allowAll);
+    store.attachApproval("repl-1", async () => ({ granted: true, remember: "session" }));
+    const tool = recordingTool();
+    const runTool = createRunTool(() => [tool], store);
+
+    await runTool("Bash", { command: "git status" }, invocation("repl-1"));
+    const child = await runTool("Bash", { command: "git status" }, invocation("child-1"));
+
+    expect(child.isError).toBe(true);
+    expect(child.output).toContain("unavailable in this non-interactive run");
+    expect(tool.calls).toHaveLength(1);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Approval prompt rendering and answer parsing
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("parseApprovalAnswer", () => {
+  it("accepts y/yes and a/always, case- and space-insensitively", () => {
+    expect(parseApprovalAnswer("y")).toBe("yes");
+    expect(parseApprovalAnswer("  Y  ")).toBe("yes");
+    expect(parseApprovalAnswer("YES")).toBe("yes");
+    expect(parseApprovalAnswer("a")).toBe("always");
+    expect(parseApprovalAnswer("Always")).toBe("always");
+  });
+
+  it("treats everything else — including empty input and EOF — as no", () => {
+    for (const answer of ["n", "no", "", "   ", "maybe", "yolo", "yep", "ya", "1", null]) {
+      expect(parseApprovalAnswer(answer)).toBe("no");
+    }
+  });
+});
+
+describe("renderApprovalValue / summarizeApprovalInput", () => {
+  it("shows a short single-line value exactly as it will run", () => {
+    expect(renderApprovalValue("git status --porcelain")).toBe("git status --porcelain");
+  });
+
+  it("truncates a 4KB Write to an excerpt plus its real size", () => {
+    const content = `line one\n${"x".repeat(4000)}\nlast line`;
+    const rendered = renderApprovalValue(content);
+
+    expect(rendered.length).toBeLessThan(300);
+    expect(rendered).toContain(`${content.length} chars`);
+    expect(rendered).toContain("3 lines");
+    expect(rendered).not.toContain("x".repeat(300));
+  });
+
+  it("renders one line per argument and counts the overflow", () => {
+    const lines = summarizeApprovalInput({ a: 1, b: 2, c: 3 }, 200, 2);
+    expect(lines).toEqual(["a: 1", "b: 2", "… and 1 more argument(s)"]);
+  });
+
+  it("handles argument-less and non-object inputs", () => {
+    expect(summarizeApprovalInput({})).toEqual(["(no arguments)"]);
+    expect(summarizeApprovalInput("bare")).toEqual(["input: bare"]);
+  });
+});
+
+describe("formatApprovalPrompt", () => {
+  const request = (decision: ApprovalRequest["decision"]): ApprovalRequest => ({
+    toolName: "Bash",
+    input: { command: "git push --force" },
+    decision,
+  });
+
+  it("names the tool, the arguments, the rule, and exactly what 'a' would remember", () => {
+    const scope = approvalScopeFor("Bash", { command: "git push --force" });
+    const text = formatApprovalPrompt(request({ verdict: "ask", rule: "Bash(git *)" }), scope);
+
+    expect(text).toContain("braid needs approval to run Bash");
+    expect(text).toContain("command: git push --force");
+    expect(text).toContain("rule: Bash(git *)");
+    expect(text).toContain("remember Bash(git push --force) for this session");
+    expect(text).toContain("[y] run once");
+    expect(text.trimEnd().endsWith("approve?")).toBe(true);
+  });
+
+  it("says so when nothing matched and braid is asking by default", () => {
+    const scope = approvalScopeFor("Bash", { command: "git push --force" });
+    const text = formatApprovalPrompt(request({ verdict: "ask" }), scope);
+
+    expect(text).toContain("rule: none matched — braid asks by default");
+  });
+
+  it("stays short even when the tool input is enormous", () => {
+    const input = { file_path: "/tmp/big.txt", content: "y".repeat(4096) };
+    const scope = approvalScopeFor("Write", input);
+    const text = formatApprovalPrompt({ toolName: "Write", input, decision: { verdict: "ask" } }, scope);
+
+    expect(text.length).toBeLessThan(600);
+    expect(text).toContain("4096 chars");
+    expect(text.split("\n").length).toBeLessThan(10);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The shared line reader — one consumer for the prompt and for approvals
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("createLineReader", () => {
+  function readerOver(...chunks: string[]) {
+    const input = new PassThrough();
+    const rl = createInterface({ input, terminal: false });
+    const reader = createLineReader(rl);
+    for (const chunk of chunks) input.write(chunk);
+    input.end();
+    return { reader, rl };
+  }
+
+  it("keeps every piped line, including ones that arrive mid-turn", async () => {
+    const { reader } = readerOver("do the thing\ny\n/exit\n");
+
+    const first = await reader.read();
+    // The gap a streaming turn would occupy: lines keep arriving with nobody
+    // asking for them, and none may be lost.
+    await new Promise((r) => setTimeout(r, 20));
+    const answer = await reader.read();
+    await new Promise((r) => setTimeout(r, 20));
+    const third = await reader.read();
+
+    expect([first, answer, third]).toEqual(["do the thing", "y", "/exit"]);
+  });
+
+  it("returns null once input has ended, instead of hanging", async () => {
+    const { reader } = readerOver("only\n");
+
+    expect(await reader.read()).toBe("only");
+    expect(await reader.read()).toBeNull();
+    expect(await reader.read()).toBeNull();
+  });
+
+  it("leaves the line buffered when a reader loses a race (Ctrl-C during an approval)", async () => {
+    const { reader } = readerOver("answer-that-arrived-too-late\n");
+
+    // Exactly what the approval prompt does: race the line against a cancel,
+    // and do NOT take when the cancel wins.
+    const cancelled = Promise.resolve("cancelled" as const);
+    const winner = await Promise.race([reader.waitForLine().then(() => "line" as const), cancelled]);
+    expect(winner).toBe("cancelled");
+
+    // The abandoned read must not have consumed anything.
+    expect(await reader.read()).toBe("answer-that-arrived-too-late");
   });
 });

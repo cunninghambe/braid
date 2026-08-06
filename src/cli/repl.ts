@@ -16,9 +16,12 @@
  * exists so the harness has a real, working multi-turn entry point.
  */
 
-import { createInterface } from "node:readline/promises";
+import { createInterface, type Interface } from "node:readline/promises";
 
 import type {
+  ApprovalDecision,
+  ApprovalFn,
+  ApprovalRequest,
   PermissionEvaluator,
   ResolvedModel,
   SessionRef,
@@ -26,6 +29,7 @@ import type {
   StopReason,
   TurnUsage,
 } from "../types.js";
+import { approvalScopeFor, type ApprovalScope } from "../tools/index.js";
 import type { Harness } from "./wire.js";
 import {
   appendEvent,
@@ -70,6 +74,11 @@ const HELP_TEXT = `Slash commands:
 
 Ctrl-C during a reply interrupts that turn and returns to the prompt.
 Ctrl-C at an empty prompt, or Ctrl-D, exits.
+
+When a tool call needs approval the reply pauses and asks:
+  y  run it once      n  refuse it      a  run it and stop asking for that
+                                           exact command/path this session
+Anything else (including Ctrl-C, which also ends the turn) counts as no.
 `;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -192,6 +201,161 @@ function formatResumeList(entries: SessionListEntry[], currentSessionId: string)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Line input — ONE reader, shared by the main prompt and by approval questions
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * A single serialized consumer of the readline instance's lines.
+ *
+ * An approval question is asked from *inside* a streaming turn, i.e. from
+ * inside the `for await` over `session.send()`. Two things must therefore be
+ * true at once: the question reads from the same terminal the prompt does, and
+ * no line ever goes missing between them. Two mechanisms that look like they
+ * would work do not:
+ *
+ *   - `rl.question()` alongside `for await (const line of rl)`. The async
+ *     iterator installs a buffering `'line'` listener that keeps draining the
+ *     stream while the turn runs, so a piped answer is swallowed by the
+ *     iterator's buffer and the question waits forever.
+ *   - `rl.question()` for everything, iterator dropped. readline resumes the
+ *     input stream immediately and emits `'line'` eagerly; any line that
+ *     arrives while no question is outstanding — which is the whole duration of
+ *     a turn — is emitted to nobody and lost. Verified: piping "a\nb\nc" into a
+ *     question loop that awaits between reads yields "a" and then EOF.
+ *
+ * So there is exactly one consumer, the iterator, drained into a small buffer
+ * that both readers take from. `waitForLine`/`take` are split so that a reader
+ * which loses a race (Ctrl-C during an approval) leaves the line in the buffer
+ * for the next reader instead of consuming and discarding it.
+ */
+export interface LineReader {
+  /** Resolves once a line is buffered or input has ended. */
+  waitForLine(): Promise<void>;
+  /** Synchronously take a buffered line; null when input has ended. */
+  take(): string | null;
+  /** waitForLine + take. Only safe where the caller cannot be cancelled. */
+  read(): Promise<string | null>;
+}
+
+export function createLineReader(rl: Interface): LineReader {
+  const lines = rl[Symbol.asyncIterator]();
+  const buffer: string[] = [];
+  let pending: Promise<void> | undefined;
+  let ended = false;
+
+  const pump = (): Promise<void> => {
+    if (!pending) {
+      pending = lines.next().then(
+        (result) => {
+          pending = undefined;
+          if (result.done) ended = true;
+          else buffer.push(result.value);
+        },
+        () => {
+          pending = undefined;
+          ended = true;
+        },
+      );
+    }
+    return pending;
+  };
+
+  const reader: LineReader = {
+    async waitForLine(): Promise<void> {
+      while (buffer.length === 0 && !ended) await pump();
+    },
+    take(): string | null {
+      return buffer.length > 0 ? (buffer.shift() as string) : null;
+    },
+    async read(): Promise<string | null> {
+      await reader.waitForLine();
+      return reader.take();
+    },
+  };
+  return reader;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Interactive approval (SPEC §6.5) — rendering and answer parsing
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Per-field budget in an approval summary. A 4KB Write must not scroll the prompt away. */
+const APPROVAL_MAX_VALUE_CHARS = 200;
+/** Fields shown before the rest are counted rather than printed. */
+const APPROVAL_MAX_FIELDS = 8;
+
+/**
+ * Render one argument value for the prompt: short single-line values verbatim
+ * (a command line must be readable exactly as it will run), everything else
+ * truncated to a quoted excerpt plus its real size, so the human can tell a
+ * one-line file from a four-kilobyte one without seeing all of it.
+ */
+export function renderApprovalValue(value: unknown, maxChars: number = APPROVAL_MAX_VALUE_CHARS): string {
+  if (typeof value === "string") {
+    if (value.length <= maxChars && !/[\r\n]/.test(value)) return value;
+    const lines = value.split(/\r?\n/).length;
+    const size = `${value.length} chars${lines > 1 ? `, ${lines} lines` : ""}`;
+    return `${JSON.stringify(value.slice(0, maxChars))}… (${size})`;
+  }
+  if (value === null || typeof value !== "object") return String(value);
+  let json: string;
+  try {
+    json = JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+  return json.length <= maxChars ? json : `${json.slice(0, maxChars)}… (${json.length} chars)`;
+}
+
+/** One `name: value` line per argument, truncated per `renderApprovalValue`. */
+export function summarizeApprovalInput(
+  input: unknown,
+  maxChars: number = APPROVAL_MAX_VALUE_CHARS,
+  maxFields: number = APPROVAL_MAX_FIELDS,
+): string[] {
+  if (input === null || typeof input !== "object") {
+    return [`input: ${renderApprovalValue(input, maxChars)}`];
+  }
+  const entries = Object.entries(input as Record<string, unknown>);
+  if (entries.length === 0) return ["(no arguments)"];
+  const shown = entries.slice(0, maxFields).map(([k, v]) => `${k}: ${renderApprovalValue(v, maxChars)}`);
+  if (entries.length > maxFields) shown.push(`… and ${entries.length - maxFields} more argument(s)`);
+  return shown;
+}
+
+/**
+ * The prompt itself. It names the tool, summarizes the arguments, states which
+ * rule produced the `ask`, and — because `a` is the answer people reach for
+ * without reading — spells out the exact scope `a` would remember.
+ */
+export function formatApprovalPrompt(request: ApprovalRequest, scope: ApprovalScope): string {
+  const rule = request.decision.rule
+    ? `rule: ${request.decision.rule}`
+    : "rule: none matched — braid asks by default";
+  const reason = request.decision.reason ? `\n  reason: ${request.decision.reason}` : "";
+  const args = summarizeApprovalInput(request.input)
+    .map((l) => `  ${l}`)
+    .join("\n");
+  return (
+    `\nbraid needs approval to run ${request.toolName}\n` +
+    `${args}\n` +
+    `  ${rule}${reason}\n` +
+    `  [y] run once   [n] refuse   [a] run and remember ${scope.label} for this session\n` +
+    `approve? `
+  );
+}
+
+export type ApprovalAnswer = "yes" | "no" | "always";
+
+/** y/yes and a/always are the only affirmatives. Everything else, EOF included, is no. */
+export function parseApprovalAnswer(line: string | null): ApprovalAnswer {
+  const answer = (line ?? "").trim().toLowerCase();
+  if (answer === "y" || answer === "yes") return "yes";
+  if (answer === "a" || answer === "always") return "always";
+  return "no";
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Slash commands
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -274,14 +438,91 @@ export async function startRepl(options: ReplOptions): Promise<number> {
     budget,
     label,
     resumeFrom,
+    // Forwards to `requestApproval`, declared below. The engine needs an
+    // approver for the tools it gates ITSELF — the Claude CLI's native Bash,
+    // Read, Edit and friends never reach the shared tool runtime, so
+    // `ToolContext.requestApproval` never sees them. Without this the prompt
+    // was unreachable on any Anthropic coordinator, which is the default one.
+    // The indirection exists only because the approver closes over `session`,
+    // which does not exist until this call returns; it is never invoked before
+    // then.
+    requestApproval: (request) => requestApproval(request),
   });
 
   const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "> " });
+  const reader = createLineReader(rl);
 
   let turnActive = false;
   let exiting = false;
+  /** Set only while an approval question is outstanding, so Ctrl-C can end it. */
+  let cancelApproval: (() => void) | undefined;
+
+  /**
+   * The interactive half of SPEC §6.5's `ask`. This is the only reason an
+   * `ask` is not a deny here: there is a human on the other end of `rl`.
+   *
+   * Runs *during* a turn — the engine is blocked inside a tool call waiting on
+   * this promise — which is why it reads through the shared `reader` rather
+   * than opening a second consumer of stdin.
+   */
+  const requestApproval: ApprovalFn = async (request: ApprovalRequest): Promise<ApprovalDecision> => {
+    const scope = approvalScopeFor(request.toolName, request.input, request.decision);
+    process.stdout.write(formatApprovalPrompt(request, scope));
+
+    let cancelled = false;
+    const cancelledSignal = new Promise<void>((resolve) => {
+      cancelApproval = () => {
+        cancelled = true;
+        resolve();
+      };
+    });
+
+    try {
+      // Whichever settles first wins; a line that arrives after a Ctrl-C stays
+      // in the reader's buffer and is picked up by the main prompt.
+      await Promise.race([reader.waitForLine(), cancelledSignal]);
+    } finally {
+      cancelApproval = undefined;
+    }
+
+    if (cancelled) return { granted: false, reason: "cancelled with Ctrl-C" };
+
+    switch (parseApprovalAnswer(reader.take())) {
+      case "always":
+        process.stdout.write(`braid: approved — remembering ${scope.label} for the rest of this session.\n`);
+        return { granted: true, remember: "session" };
+      case "yes":
+        process.stdout.write("braid: approved (this call only).\n");
+        return { granted: true };
+      default:
+        process.stdout.write("braid: refused.\n");
+        return { granted: false, reason: "the user declined at the approval prompt" };
+    }
+  };
+
+  /**
+   * Register the approver under the session's CURRENT id. Called again as the
+   * turn runs because the Anthropic engine rewrites `session.ref.sessionId`
+   * when the CLI reports the id it actually used, and tool contexts are keyed
+   * by whatever id the engine stamps on its invocations.
+   */
+  const syncApproval = (): void => {
+    harness.contexts.attachApproval(session.ref.sessionId, requestApproval);
+  };
+  syncApproval();
 
   const onSigint = (): void => {
+    if (cancelApproval) {
+      // Answer the pending question with a refusal first: without this the
+      // engine stays parked on a promise nobody will ever resolve and the
+      // interrupt has nothing to interrupt.
+      const cancel = cancelApproval;
+      cancelApproval = undefined;
+      process.stdout.write("\n^C — approval cancelled; interrupting…\n");
+      cancel();
+      void session.interrupt();
+      return;
+    }
     if (turnActive) {
       process.stdout.write("\n^C — interrupting…\n");
       void session.interrupt();
@@ -302,7 +543,9 @@ export async function startRepl(options: ReplOptions): Promise<number> {
 
   try {
     rl.prompt();
-    for await (const rawLine of rl) {
+    for (;;) {
+      const rawLine = await reader.read();
+      if (rawLine === null) break;
       const line = rawLine.trim();
 
       if (line.length === 0) {
@@ -321,6 +564,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
       }
 
       turnActive = true;
+      syncApproval();
       process.stdout.write("\n");
 
       const userInput = { type: "text" as const, text: line };
@@ -342,6 +586,10 @@ export async function startRepl(options: ReplOptions): Promise<number> {
               process.stderr.write(`\x1b[2m${ev.text}\x1b[0m`);
               break;
             case "tool_call":
+              // Emitted before the tool actually runs, so this is the last
+              // moment the approver can be re-registered under an id the
+              // engine may have settled mid-turn.
+              syncApproval();
               process.stderr.write(`\n· ${ev.name}\n`);
               break;
             case "notice":

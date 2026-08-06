@@ -14,6 +14,7 @@
  */
 
 import type {
+  ApprovalFn,
   DelegateFn,
   PermissionEvaluator,
   ResolvedModel,
@@ -22,7 +23,7 @@ import type {
   ToolResult,
 } from "../types.js";
 import { delegateTool } from "../delegate/index.js";
-import { builtinTools, createToolExecutor } from "../tools/index.js";
+import { ApprovalMemory, builtinTools, createToolExecutor } from "../tools/index.js";
 import { createEngineRegistry, type EngineRegistry, type RunToolFn } from "../engines/index.js";
 import { createRegistry, type ModelRegistry } from "../models/registry.js";
 import { loadConfig } from "../config/load.js";
@@ -36,7 +37,7 @@ export interface Harness {
   /** Built-in tools plus Delegate plus any MCP-backed tools. */
   tools: ToolHandler[];
   mcp?: McpRegistry;
-  /** Per-session tool contexts; also where a session's broker is attached. */
+  /** Per-session tool contexts; also where a session's broker and approver are attached. */
   contexts: ToolContextStore;
   /** Everything non-fatal that happened while assembling the harness. */
   warnings: string[];
@@ -61,6 +62,10 @@ export class ToolContextStore {
   private readonly contexts = new Map<string, ToolContext>();
   /** Per-session delegation entry points, attached after the session exists. */
   private readonly delegates = new Map<string, DelegateFn>();
+  /** Per-session approval prompts. Only a session with a human at a terminal has one. */
+  private readonly approvals = new Map<string, ApprovalFn>();
+  /** Per-session memory of approvals the human chose to remember. */
+  private readonly approvalMemories = new Map<string, ApprovalMemory>();
 
   constructor(
     private readonly defaultCwd: string,
@@ -76,6 +81,41 @@ export class ToolContextStore {
     this.delegates.set(sessionId, delegate);
     const ctx = this.contexts.get(sessionId);
     if (ctx) ctx.delegate = delegate;
+  }
+
+  /**
+   * Attach an interactive approver to ONE session, by id.
+   *
+   * Per-session and opt-in is the whole security property. Nothing attaches an
+   * approver by default, so a headless run and every delegated child keep
+   * `ctx.requestApproval === undefined` and an `ask` verdict stays a deny for
+   * them — a sub-agent cannot escalate by asking, because there is nobody
+   * listening on its channel. Only the REPL, which owns a real terminal,
+   * registers one, and only under its own session id.
+   *
+   * Safe to call repeatedly: the Anthropic engine can reconcile its session id
+   * mid-turn (the CLI reports the id it really used), and the REPL re-attaches
+   * under the current id so the approver survives that renaming.
+   */
+  attachApproval(sessionId: string, requestApproval: ApprovalFn): void {
+    this.approvals.set(sessionId, requestApproval);
+    const ctx = this.contexts.get(sessionId);
+    if (ctx) ctx.requestApproval = requestApproval;
+  }
+
+  /**
+   * The session's remembered-approval set, created on first use.
+   *
+   * Lives here rather than in the executor because `createRunTool` builds a
+   * fresh executor per call — anything held in that closure would be forgotten
+   * between two calls of the same turn.
+   */
+  approvalMemory(sessionId: string): ApprovalMemory {
+    const existing = this.approvalMemories.get(sessionId);
+    if (existing) return existing;
+    const created = new ApprovalMemory();
+    this.approvalMemories.set(sessionId, created);
+    return created;
   }
 
   /**
@@ -115,6 +155,7 @@ export class ToolContextStore {
       abortSignal: inv.abortSignal,
       sessionRef: inv.sessionRef as ToolContext["sessionRef"],
       delegate: this.delegates.get(key),
+      requestApproval: this.approvals.get(key),
     };
     if (inv.toolCallId !== undefined) created.toolCallId = inv.toolCallId;
     this.contexts.set(key, created);
@@ -123,6 +164,10 @@ export class ToolContextStore {
 
   forget(sessionId: string): void {
     this.contexts.delete(sessionId);
+    this.approvals.delete(sessionId);
+    // Remembered approvals die with the session that granted them — that is
+    // what makes `remember: "session"` mean the session and not the process.
+    this.approvalMemories.delete(sessionId);
   }
 }
 
@@ -138,7 +183,11 @@ export function createRunTool(
 ): RunToolFn {
   return async (name, input, invocation): Promise<ToolResult> => {
     const ctx = store.for(invocation);
-    const executor = createToolExecutor(getHandlers(), ctx);
+    const executor = createToolExecutor(
+      getHandlers(),
+      ctx,
+      store.approvalMemory(invocation.sessionRef.sessionId),
+    );
     return executor(name, input);
   };
 }

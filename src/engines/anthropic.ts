@@ -1041,6 +1041,28 @@ class AnthropicSession implements AgentSession {
       };
     }
 
+    // `ask`. Route it to the session's approver when there is one.
+    //
+    // This engine gates the CLI's NATIVE tools here, before `runTool` — so the
+    // approval path in the shared runtime never sees them. Denying outright
+    // made the prompt unreachable on the default coordinator (`fable` is an
+    // Anthropic model), which is exactly the case the approval loop exists for.
+    // Absent an approver — headless, delegated child, daemon — this still
+    // denies, and that absence is what keeps a sub-agent from escalating.
+    const approve = this.opts.requestApproval;
+    if (approve) {
+      try {
+        const outcome = await approve({ toolName: name, input, decision });
+        if (outcome.granted) return { behavior: "allow", updatedInput: input };
+        const why = outcome.reason ? `: ${outcome.reason}` : "";
+        return { behavior: "deny", message: `Permission for ${name} was declined${why}` };
+      } catch {
+        // A prompt that fails (stream closed, terminal gone) must not become
+        // an allow.
+        return { behavior: "deny", message: `Permission for ${name} could not be confirmed. Denied.` };
+      }
+    }
+
     return {
       behavior: "deny",
       message:

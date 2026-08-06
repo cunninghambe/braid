@@ -81,6 +81,16 @@ export interface SessionOpts {
   sessionId?: string;
   resumeFrom?: SessionRef;
   abortSignal?: AbortSignal;
+  /**
+   * Resolve an `ask` verdict with a human, for tools the ENGINE gates itself.
+   *
+   * `ToolContext.requestApproval` covers tools that run through the shared
+   * runtime. The Anthropic engine also gates the CLI's native tools before
+   * `runTool` is ever called, so those need the approver here or the prompt is
+   * unreachable on an Anthropic coordinator — which is the default one.
+   * Absent means nobody can be asked and `ask` stays a deny.
+   */
+  requestApproval?: ApprovalFn;
 }
 
 export interface SessionRef {
@@ -212,7 +222,31 @@ export interface ToolContext {
    * delegation tree reconstructable from transcripts.
    */
   toolCallId?: string;
+  /**
+   * Resolve an `ask` verdict with a human.
+   *
+   * Absent means there is nobody to ask — a headless run, a delegated child,
+   * a daemon session — and the runtime must treat `ask` as deny. Present only
+   * where a real prompt can be shown, which is why this lives on the context
+   * rather than being inferred from a mode flag: the same evaluator and the
+   * same rules then produce an interactive prompt in the REPL and a clean
+   * refusal everywhere else, with no second code path to keep in sync.
+   */
+  requestApproval?: ApprovalFn;
 }
+
+export interface ApprovalRequest {
+  toolName: string;
+  input: unknown;
+  /** The `ask` decision that triggered this, including the matched rule. */
+  decision: PermissionDecision;
+}
+
+export type ApprovalDecision =
+  | { granted: true; remember?: "session" }
+  | { granted: false; reason?: string };
+
+export type ApprovalFn = (request: ApprovalRequest) => Promise<ApprovalDecision>;
 
 export interface ToolHandler {
   definition: ToolDefinition;

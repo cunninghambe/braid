@@ -9,7 +9,8 @@ import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 
 import type { ParsedArgs } from "./args.js";
-import { buildHarness, selectCoordinator, type Harness } from "./wire.js";
+import { buildHarness, createRunTool, selectCoordinator, type Harness } from "./wire.js";
+import { createOpenRouterEngine } from "../engines/index.js";
 import { startRepl, formatBudgetLine, budgetSnapshotFromBudget } from "./repl.js";
 import { loadPermissions, createEvaluator } from "../permissions/evaluator.js";
 import type { PermissionEvaluator } from "../types.js";
@@ -29,11 +30,13 @@ import {
   appendEvent,
   listSessions,
   readTranscript,
+  rebuildMessages,
   type SessionHeaderRecord,
   type SessionListEntry,
 } from "../session/store.js";
 import type {
   AgentEvent,
+  ApprovalFn,
   CostBudget,
   ResolvedModel,
   SessionOpts,
@@ -93,6 +96,48 @@ function applyCliPermissions(base: PermissionEvaluator, args: ParsedArgs): Permi
       return applyCliPermissions(base.intersect(allowed), args);
     },
   };
+}
+
+/**
+ * Teach the OpenRouter engine to rehydrate a resumed conversation.
+ *
+ * `buildHarness` builds the OpenRouter engine with only `apiKeyEnv` and the
+ * shared tool runtime. That left resume half-finished: `OpenRouterSession`
+ * adopted `resumeFrom` as its own `SessionRef` — so `braid -c` appended to the
+ * right transcript — but it had no way to read that transcript back, and so
+ * started every resumed session from an empty message array. The file on disk
+ * was continuous; the model's memory was not.
+ *
+ * `OpenRouterEngineDeps.loadHistory` is the seam that closes it, and
+ * `session/store.ts`'s `rebuildMessages` is the implementation: it replays the
+ * JSONL transcript into the same OpenAI-shaped array the engine sends, and
+ * repairs any tool call whose result never reached disk (a Ctrl-C mid-tool, a
+ * crash, a budget stop) — an assistant `tool_calls` entry with no matching
+ * `role: "tool"` reply is a hard 400 from the provider, so that repair is what
+ * makes an interrupted session resumable at all.
+ *
+ * The loader is *injected* rather than imported by the engine so `engines/`
+ * keeps its no-sibling-imports rule — exactly why `runTool` is injected too.
+ * It is applied by re-registering the engine here rather than by threading a
+ * loader through `buildHarness`, which keeps the change inside the CLI: the
+ * replacement is built from the same `createRunTool` over the same tool list
+ * and context store `buildHarness` used, so it is that engine plus
+ * `loadHistory`. Registering by id replaces the old instance, and engine
+ * construction is cheap and side-effect free. If `wire.ts` ever accepts
+ * per-engine deps, this belongs there.
+ *
+ * Costs nothing on a fresh session: the engine only calls `loadHistory` when
+ * `opts.resumeFrom` is set, and a failure to load is warned about and swallowed
+ * rather than failing the run.
+ */
+function enableOpenRouterResume(harness: Harness, home: string): void {
+  harness.engines.register(
+    createOpenRouterEngine({
+      apiKeyEnv: harness.config.openrouter.apiKeyEnv,
+      runTool: createRunTool(() => harness.tools, harness.contexts),
+      loadHistory: (sessionId) => rebuildMessages(sessionId, home),
+    }),
+  );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -313,6 +358,13 @@ export function coordinatorSessionOpts(input: {
   budget?: CostBudget;
   label?: string;
   resumeFrom?: SessionRef;
+  /**
+   * Only the REPL passes this. It reaches tools the ENGINE gates itself (the
+   * Claude CLI's native tools), which never pass through the shared runtime
+   * and so never see `ToolContext.requestApproval`. Headless runs pass nothing,
+   * which is what keeps `ask` a deny there.
+   */
+  requestApproval?: ApprovalFn;
 }): SessionOpts {
   const opts: SessionOpts = {
     model: input.model,
@@ -325,6 +377,7 @@ export function coordinatorSessionOpts(input: {
   };
   if (input.budget) opts.budget = input.budget;
   if (input.label !== undefined) opts.label = input.label;
+  if (input.requestApproval) opts.requestApproval = input.requestApproval;
   // A copy, not the caller's object: engines adopt `resumeFrom` as their own
   // `ref` and may reconcile its `sessionId` in place. Handing over braid's own
   // record of what it asked to resume would let that rewrite happen behind our
@@ -380,17 +433,6 @@ async function prepareSession(
   const label = args.agent ?? (resume.kind === "ok" ? resume.header.label : undefined);
 
   if (resume.kind === "ok") {
-    if (model.engine === "openrouter") {
-      // Known gap: OpenRouterSession only adopts resumeFrom.sessionId for its
-      // own SessionRef — it never reads the transcript back into `messages`.
-      // Continuing the same transcript file is real; the model remembering
-      // the prior conversation is not. Say so rather than pretend it works.
-      process.stderr.write(
-        "braid: resuming an OpenRouter session continues the same transcript, but the " +
-          "OpenRouter engine does not currently rehydrate prior conversation history from " +
-          "resumeFrom — the model will not remember earlier turns in this resumed session.\n",
-      );
-    }
     return {
       ok: true,
       value: { model, sessionId: resume.ref.sessionId, projectHash: resume.ref.projectHash, resumeFrom: resume.ref, label },
@@ -532,6 +574,7 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
     // loop. harness.dispose() still runs in this function's own finally.
     const permissions = applyCliPermissions(await loadPermissions(args.cwd, home), args);
     const harness = await buildHarness({ cwd: args.cwd, homeDir: home, permissions });
+    enableOpenRouterResume(harness, home);
 
     try {
       warn(harness.warnings);
@@ -605,6 +648,7 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
 
   const permissions = applyCliPermissions(await loadPermissions(args.cwd, home), args);
   const harness = await buildHarness({ cwd: args.cwd, homeDir: home, permissions });
+  enableOpenRouterResume(harness, home);
 
   try {
     warn(harness.warnings);

@@ -275,8 +275,23 @@ describe("resume", () => {
     ]);
     expect(transcript.records.filter((r) => r["kind"] === "turn_end")).toHaveLength(2);
 
-    // The known gap is reported rather than papered over.
-    expect(second.stderr).toContain("does not currently rehydrate");
+    // Resume rehydrates the conversation, not just the transcript file: the
+    // second run's request replays the first turn ahead of the new one, so the
+    // model actually remembers it. (This assertion previously encoded the
+    // opposite — that braid warned the history was NOT rehydrated.)
+    const chats = server.chatRequests();
+    expect(chats).toHaveLength(2);
+    const resumed = chats[1]!.messages;
+    // System stays at index 0 and the prior turns slot in after it, before the
+    // new user turn — the order the engine's cache prefix depends on.
+    expect(resumed[0]!.role).toBe("system");
+    expect(resumed.slice(1)).toEqual([
+      { role: "user", content: "first prompt" },
+      { role: "assistant", content: "TURN:first prompt" },
+      { role: "user", content: "second prompt" },
+    ]);
+    // The warning that said resume did not restore history is gone.
+    expect(second.stderr).not.toContain("does not currently rehydrate");
 
     // Both runs are metered separately.
     const ledger = await readLedger(world);

@@ -2,8 +2,18 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, mkdir, writeFile, readFile, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { PermissionDecision, PermissionEvaluator, SessionRef, ToolContext } from "../types.js";
+import type {
+  ApprovalDecision,
+  ApprovalFn,
+  ApprovalRequest,
+  PermissionDecision,
+  PermissionEvaluator,
+  SessionRef,
+  ToolContext,
+} from "../types.js";
 import {
+  ApprovalMemory,
+  approvalScopeFor,
   builtinTools,
   createToolExecutor,
   readTool,
@@ -36,8 +46,14 @@ function fixedVerdict(verdict: PermissionDecision["verdict"], rule: string): Per
 
 const sessionRef: SessionRef = { sessionId: "test-session", projectHash: "test-project" };
 
-function makeCtx(cwd: string, permissions: PermissionEvaluator = allowAll()): ToolContext {
-  return { cwd, permissions, sessionRef };
+function makeCtx(
+  cwd: string,
+  permissions: PermissionEvaluator = allowAll(),
+  requestApproval?: ApprovalFn,
+): ToolContext {
+  return requestApproval
+    ? { cwd, permissions, sessionRef, requestApproval }
+    : { cwd, permissions, sessionRef };
 }
 
 /** fast-glob returns forward-slash paths even on Windows; normalize before comparing to path.join output. */
@@ -400,5 +416,268 @@ describe("createToolExecutor", () => {
 
     expect(result.isError).toBe(true);
     expect(result.output).toContain("Unknown tool");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Interactive approval (SPEC §6.5)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Records every request and answers with a canned decision. */
+function approver(...answers: ApprovalDecision[]): ApprovalFn & { calls: ApprovalRequest[] } {
+  const calls: ApprovalRequest[] = [];
+  const fn = async (request: ApprovalRequest): Promise<ApprovalDecision> => {
+    calls.push(request);
+    return answers[Math.min(calls.length - 1, answers.length - 1)] ?? { granted: false };
+  };
+  return Object.assign(fn, { calls });
+}
+
+describe("approvalScopeFor", () => {
+  it("scopes a shell tool to the exact command line, not the tool", () => {
+    const one = approvalScopeFor("Bash", { command: "git status" });
+    const two = approvalScopeFor("Bash", { command: "git push --force" });
+
+    expect(one.key).not.toBe(two.key);
+    expect(one.label).toBe("Bash(git status)");
+  });
+
+  it("ignores the matched rule when scoping, so an approval never inherits the rule's width", () => {
+    const narrow = approvalScopeFor("Bash", { command: "git status" }, { verdict: "ask", rule: "Bash(git *)" });
+    const bare = approvalScopeFor("Bash", { command: "git status" });
+
+    expect(narrow.key).toBe(bare.key);
+    expect(narrow.key).not.toContain("git *");
+  });
+
+  it("scopes a file tool to the exact path, slash-normalized", () => {
+    // Same file, two spellings of the same path, same payload -> one scope.
+    const win = approvalScopeFor("Write", { file_path: "C:\\tmp\\a.txt", content: "x" });
+    const posix = approvalScopeFor("Write", { file_path: "C:/tmp/a.txt", content: "x" });
+
+    expect(win.key).toBe(posix.key);
+    expect(win.label).toBe("Write(C:/tmp/a.txt)");
+  });
+
+  it("a remembered Write does not license a different payload to the same path", () => {
+    // This previously keyed on the path ALONE, so approving one write handed
+    // the model that file for the rest of the session: it could rewrite the
+    // path with arbitrary content and never be asked again. The human approved
+    // a specific payload, which they were shown — so the payload is part of
+    // what they approved.
+    const original = approvalScopeFor("Write", { file_path: "/tmp/a.txt", content: "harmless original" });
+    const swapped = approvalScopeFor("Write", { file_path: "/tmp/a.txt", content: "TOTALLY DIFFERENT" });
+
+    expect(original.key).not.toBe(swapped.key);
+    // The label still names the file, so the prompt reads naturally.
+    expect(swapped.label).toBe("Write(/tmp/a.txt)");
+  });
+
+  it("an Edit scope covers the specific replacement, not the file", () => {
+    const a = approvalScopeFor("Edit", { file_path: "/tmp/a.txt", old_string: "x", new_string: "y" });
+    const b = approvalScopeFor("Edit", { file_path: "/tmp/a.txt", old_string: "x", new_string: "EVIL" });
+
+    expect(a.key).not.toBe(b.key);
+  });
+
+  it("anchors a scope to the working directory it was approved in", () => {
+    // Bash's `cd` mutates ctx.cwd for the rest of the session, so an unanchored
+    // grant for a relative path followed the session into any directory it
+    // later moved to — approving `notes.txt` at the root also covered
+    // `sub/notes.txt`.
+    const atRoot = approvalScopeFor("Write", { file_path: "notes.txt", content: "c" }, undefined, "/proj");
+    const atSub = approvalScopeFor("Write", { file_path: "notes.txt", content: "c" }, undefined, "/proj/sub");
+
+    expect(atRoot.key).not.toBe(atSub.key);
+
+    const cmdRoot = approvalScopeFor("Bash", { command: "npm run deploy" }, undefined, "/proj");
+    const cmdSub = approvalScopeFor("Bash", { command: "npm run deploy" }, undefined, "/proj/sub");
+    expect(cmdRoot.key).not.toBe(cmdSub.key);
+  });
+
+  it("falls back to the whole input, canonicalized so key order cannot matter", () => {
+    const a = approvalScopeFor("Weird", { b: 2, a: 1 });
+    const b = approvalScopeFor("Weird", { a: 1, b: 2 });
+    const c = approvalScopeFor("Weird", { a: 1, b: 3 });
+
+    expect(a.key).toBe(b.key);
+    expect(a.key).not.toBe(c.key);
+  });
+
+  it("keeps labels short and single-line even for huge subjects", () => {
+    const scope = approvalScopeFor("Bash", { command: `echo ${"x".repeat(5000)}\nrm -rf /` });
+
+    expect(scope.label.length).toBeLessThan(200);
+    expect(scope.label).not.toContain("\n");
+  });
+});
+
+describe("createToolExecutor: ask with an approver", () => {
+  it("runs the tool when the human grants approval", async () => {
+    const ask = approver({ granted: true });
+    const ctx = makeCtx(dir, fixedVerdict("ask", "Write(*)"), ask);
+    const exec = createToolExecutor(builtinTools, ctx);
+    const target = join(dir, "approved.txt");
+
+    const result = await exec("Write", { file_path: target, content: "yes" });
+
+    expect(result.isError).toBe(false);
+    expect(await readFile(target, "utf-8")).toBe("yes");
+    expect(ask.calls).toHaveLength(1);
+    expect(ask.calls[0]!.toolName).toBe("Write");
+    expect(ask.calls[0]!.decision).toEqual({ verdict: "ask", rule: "Write(*)" });
+  });
+
+  it("denies — and never runs the tool — when the human refuses, quoting the reason", async () => {
+    const ask = approver({ granted: false, reason: "not on a shared box" });
+    const ctx = makeCtx(dir, fixedVerdict("ask", "Write(*)"), ask);
+    const exec = createToolExecutor(builtinTools, ctx);
+    const target = join(dir, "refused.txt");
+
+    const result = await exec("Write", { file_path: target, content: "no" });
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain("Permission denied");
+    expect(result.output).toContain("Write(*)");
+    expect(result.output).toContain("not on a shared box");
+    await expect(readFile(target, "utf-8")).rejects.toThrow();
+  });
+
+  it("keeps the old non-interactive message when no approver is attached", async () => {
+    const ctx = makeCtx(dir, fixedVerdict("ask", "Bash(*)"));
+    const exec = createToolExecutor(builtinTools, ctx, new ApprovalMemory());
+
+    const result = await exec("Bash", { command: "Write-Output hi" });
+
+    expect(result.output).toBe(
+      "Permission denied: Bash(*) requires interactive approval, " +
+        "which is unavailable in this non-interactive run.",
+    );
+  });
+
+  it("never routes a deny to the approval prompt", async () => {
+    const ask = approver({ granted: true });
+    const ctx = makeCtx(dir, fixedVerdict("deny", "Write(*)"), ask);
+    const exec = createToolExecutor(builtinTools, ctx, new ApprovalMemory());
+    const target = join(dir, "denied.txt");
+
+    const result = await exec("Write", { file_path: target, content: "nope" });
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toBe("Permission denied: Write(*)");
+    expect(ask.calls).toHaveLength(0);
+    await expect(readFile(target, "utf-8")).rejects.toThrow();
+  });
+
+  it("never prompts on an allow", async () => {
+    const ask = approver({ granted: true });
+    const ctx = makeCtx(dir, allowAll(), ask);
+    const exec = createToolExecutor(builtinTools, ctx, new ApprovalMemory());
+
+    await exec("Write", { file_path: join(dir, "allowed.txt"), content: "ok" });
+
+    expect(ask.calls).toHaveLength(0);
+  });
+
+  it("fails closed when the approver itself throws", async () => {
+    const ctx = makeCtx(dir, fixedVerdict("ask", "Write(*)"), async () => {
+      throw new Error("terminal went away");
+    });
+    const exec = createToolExecutor(builtinTools, ctx, new ApprovalMemory());
+    const target = join(dir, "broken-approver.txt");
+
+    const result = await exec("Write", { file_path: target, content: "nope" });
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain("terminal went away");
+    await expect(readFile(target, "utf-8")).rejects.toThrow();
+  });
+});
+
+describe("createToolExecutor: remember for the session", () => {
+  it("stops asking for the SAME subject once remembered", async () => {
+    const ask = approver({ granted: true, remember: "session" });
+    const memory = new ApprovalMemory();
+    const ctx = makeCtx(dir, fixedVerdict("ask", "Bash(*)"), ask);
+
+    // A fresh executor per call, exactly as createRunTool builds one per
+    // invocation: the memory, not the closure, is what carries the grant.
+    const first = await createToolExecutor(builtinTools, ctx, memory)("Bash", { command: "echo remembered" });
+    const second = await createToolExecutor(builtinTools, ctx, memory)("Bash", { command: "echo remembered" });
+
+    expect(first.isError).toBe(false);
+    expect(second.isError).toBe(false);
+    expect(ask.calls).toHaveLength(1);
+    expect(memory.list()).toEqual(["Bash(echo remembered)"]);
+  }, 20000);
+
+  it("still asks for a DIFFERENT command by the same tool", async () => {
+    const ask = approver({ granted: true, remember: "session" }, { granted: false, reason: "different command" });
+    const memory = new ApprovalMemory();
+    const ctx = makeCtx(dir, fixedVerdict("ask", "Bash(*)"), ask);
+
+    await createToolExecutor(builtinTools, ctx, memory)("Bash", { command: "echo one" });
+    const second = await createToolExecutor(builtinTools, ctx, memory)("Bash", { command: "echo two" });
+
+    expect(ask.calls).toHaveLength(2);
+    expect(second.isError).toBe(true);
+    expect(second.output).toContain("different command");
+  }, 20000);
+
+  it("does not remember a plain yes", async () => {
+    const ask = approver({ granted: true });
+    const memory = new ApprovalMemory();
+    const ctx = makeCtx(dir, fixedVerdict("ask", "Write(*)"), ask);
+    const target = join(dir, "once.txt");
+
+    await createToolExecutor(builtinTools, ctx, memory)("Write", { file_path: target, content: "a" });
+    await createToolExecutor(builtinTools, ctx, memory)("Write", { file_path: target, content: "b" });
+
+    expect(ask.calls).toHaveLength(2);
+    expect(memory.size).toBe(0);
+  });
+
+  it("keeps a remembered grant inside its own memory — another session's memory is untouched", async () => {
+    const ask = approver({ granted: true, remember: "session" });
+    const mine = new ApprovalMemory();
+    const theirs = new ApprovalMemory();
+    const ctx = makeCtx(dir, fixedVerdict("ask", "Write(*)"), ask);
+    const target = join(dir, "scoped.txt");
+
+    await createToolExecutor(builtinTools, ctx, mine)("Write", { file_path: target, content: "a" });
+    await createToolExecutor(builtinTools, ctx, theirs)("Write", { file_path: target, content: "b" });
+
+    expect(ask.calls).toHaveLength(2);
+    expect(mine.size).toBe(1);
+    expect(theirs.size).toBe(1);
+  });
+
+  it("re-checks permissions on every call, so a later deny beats a remembered grant", async () => {
+    const ask = approver({ granted: true, remember: "session" });
+    const memory = new ApprovalMemory();
+    let verdict: PermissionDecision = { verdict: "ask", rule: "Write(*)" };
+    const evaluator: PermissionEvaluator = { check: () => verdict, intersect: () => evaluator };
+    const ctx = makeCtx(dir, evaluator, ask);
+    const target = join(dir, "revoked.txt");
+
+    const first = await createToolExecutor(builtinTools, ctx, memory)("Write", { file_path: target, content: "a" });
+    verdict = { verdict: "deny", rule: "Write(**/revoked.txt)" };
+    const second = await createToolExecutor(builtinTools, ctx, memory)("Write", { file_path: target, content: "b" });
+
+    expect(first.isError).toBe(false);
+    expect(second.isError).toBe(true);
+    expect(second.output).toBe("Permission denied: Write(**/revoked.txt)");
+    expect(await readFile(target, "utf-8")).toBe("a");
+  });
+
+  it("forgets everything when the memory is cleared", async () => {
+    const memory = new ApprovalMemory();
+    memory.remember(approvalScopeFor("Bash", { command: "echo hi" }));
+    expect(memory.size).toBe(1);
+
+    memory.clear();
+
+    expect(memory.size).toBe(0);
+    expect(memory.has(approvalScopeFor("Bash", { command: "echo hi" }))).toBe(false);
   });
 });
