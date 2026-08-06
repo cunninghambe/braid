@@ -188,6 +188,7 @@ function fakeHarness(permissions: PermissionEvaluator): Harness {
     engines,
     tools: [],
     contexts: new ToolContextStore("/repo", permissions),
+    runTool: async () => ({ output: "ok", isError: false }),
     warnings: [],
     async dispose() {},
   };

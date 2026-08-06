@@ -270,3 +270,113 @@ describe("sandbox config", () => {
     );
   });
 });
+
+describe("context config (compaction tuning)", () => {
+  it("defaults to the engine's own compaction defaults", () => {
+    expect(defaultConfig.context).toEqual({
+      compactAtFraction: 0.8,
+      microcompactAtFraction: 0.6,
+      tailFraction: 0.3,
+      minReclaimFraction: 0.05,
+      keepRecentToolResults: 3,
+      keepRecentTurns: 2,
+      keepRecentMessages: 8,
+      compactOnOverflow: true,
+    });
+  });
+
+  it("merges a per-field context override without touching siblings or other trees", async () => {
+    await writeFileEnsuringDir(
+      userConfigPath(),
+      `{ "context": { "compactAtFraction": 0.7, "keepRecentTurns": 5 } }`,
+    );
+    const { config, warnings } = await loadConfig(projectDir);
+    expect(config.context?.compactAtFraction).toBe(0.7);
+    expect(config.context?.keepRecentTurns).toBe(5);
+    // Untouched context fields keep the built-in defaults.
+    expect(config.context?.tailFraction).toBe(defaultConfig.context?.tailFraction);
+    expect(config.context?.keepRecentMessages).toBe(defaultConfig.context?.keepRecentMessages);
+    expect(config.context?.compactOnOverflow).toBe(true);
+    // Other config trees survive.
+    expect(config.delegation).toEqual(defaultConfig.delegation);
+    expect(warnings).toEqual([]);
+  });
+
+  it("lets a project layer override a scalar the user layer set", async () => {
+    await writeFileEnsuringDir(userConfigPath(), `{ "context": { "tailFraction": 0.2 } }`);
+    await writeFileEnsuringDir(projectConfigPath(projectDir), `{ "context": { "tailFraction": 0.4 } }`);
+    const { config } = await loadConfig(projectDir);
+    expect(config.context?.tailFraction).toBe(0.4);
+  });
+
+  it("warns about an out-of-range fraction and ignores it (engine default applies)", async () => {
+    await writeFileEnsuringDir(
+      userConfigPath(),
+      `{ "context": { "compactAtFraction": 1.5 } }`,
+    );
+    const { config, warnings } = await loadConfig(projectDir);
+    // The bad value is dropped rather than handed to the engine, where
+    // `positive()` would otherwise accept 1.5 and break the budget math.
+    expect(config.context?.compactAtFraction).toBeUndefined();
+    expect(config.context?.minReclaimFraction).toBe(defaultConfig.context?.minReclaimFraction);
+    expect(warnings).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("context.compactAtFraction: expected a number in [0, 1]"),
+      ]),
+    );
+  });
+
+  it("warns about a non-positive-integer count and ignores it", async () => {
+    await writeFileEnsuringDir(
+      userConfigPath(),
+      `{ "context": { "keepRecentToolResults": 0, "keepRecentMessages": 2.5 } }`,
+    );
+    const { config, warnings } = await loadConfig(projectDir);
+    expect(config.context?.keepRecentToolResults).toBeUndefined();
+    expect(config.context?.keepRecentMessages).toBeUndefined();
+    expect(warnings).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("context.keepRecentToolResults: expected a positive integer"),
+        expect.stringContaining("context.keepRecentMessages: expected a positive integer"),
+      ]),
+    );
+  });
+
+  it("warns about a non-boolean compactOnOverflow and ignores it", async () => {
+    await writeFileEnsuringDir(
+      userConfigPath(),
+      `{ "context": { "compactOnOverflow": "sometimes" } }`,
+    );
+    const { config, warnings } = await loadConfig(projectDir);
+    expect(config.context?.compactOnOverflow).toBeUndefined();
+    expect(warnings).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("context.compactOnOverflow: expected a boolean"),
+      ]),
+    );
+  });
+
+  it("warns about a non-object context and ignores the whole section", async () => {
+    await writeFileEnsuringDir(
+      userConfigPath(),
+      `{ "context": 42 }`,
+    );
+    const { config, warnings } = await loadConfig(projectDir);
+    expect(config.context).toBeUndefined();
+    expect(warnings).toEqual(
+      expect.arrayContaining([expect.stringContaining("context: expected an object")]),
+    );
+  });
+
+  it("a valid context merge is untouched by validation (no spurious warnings)", async () => {
+    await writeFileEnsuringDir(
+      userConfigPath(),
+      `{ "context": { "compactAtFraction": 0.9, "keepRecentTurns": 1, "compactOnOverflow": false } }`,
+    );
+    const { config, warnings } = await loadConfig(projectDir);
+    expect(config.context?.compactAtFraction).toBe(0.9);
+    expect(config.context?.keepRecentTurns).toBe(1);
+    expect(config.context?.compactOnOverflow).toBe(false);
+    expect(warnings).toEqual([]);
+  });
+});

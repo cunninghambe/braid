@@ -17,7 +17,7 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { cp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 
@@ -28,6 +28,7 @@ import {
   readLedger,
   readTranscripts,
   runBraid,
+  writeProjectConfig,
   type E2eWorld,
   type TranscriptFile,
 } from "../e2e/harness.js";
@@ -323,4 +324,79 @@ export async function runRoutingProbe(world: E2eWorld, options: RoutingProbeOpti
   }
 
   return { task: options.task, code: result.code, ok: result.code === 0, stopReason, text, delegations, spawned };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Coordinator resolution (live routing)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Pick the coordinator for the live routing eval.
+ *
+ * The routing evals exist to observe the DEFAULT coordinator path's delegation
+ * instincts, but the default coordinator (`defaults.coordinator`, `fable`) is
+ * an Anthropic SUBSCRIPTION model reached through the locally installed
+ * `claude` CLI. A host that only carries an OpenRouter key (CI, some laptops)
+ * has no Claude login, so that coordinator cannot authenticate and every probe
+ * dies before the model sees a token.
+ *
+ * Resolution order:
+ *  1. `BRAID_EVAL_COORDINATOR` — explicit override, else
+ *  2. the configured default coordinator, but only when a truly cheap probe
+ *     (`Reply with the token OK.`) actually completes through it. The probe is
+ *     one short flash-class round anyway, so it is nearly free; users of the
+ *     subscription coordinator get it, users without it get the fallback.
+ *  3. `flash` — the cheapest reachable model that still demonstrates
+ *     delegation (general work and its security reroutes).
+ *
+ * The eval DOES NOT assert which coordinator was chosen — that is the advisory
+ * half. It asserts structure (the run completed, and a delegation decision was
+ * recorded), which holds on whichever coordinator runs the fixture.
+ */
+export async function resolveRoutingCoordinator(
+  apiKey: string | undefined,
+  options: ProbeOptions = {},
+): Promise<string> {
+  const override = process.env["BRAID_EVAL_COORDINATOR"];
+  if (typeof override === "string" && override.length > 0) return override;
+  if (apiKey === undefined) return "flash";
+
+  // Probe the DEFAULT coordinator first. This must not write a transcript that
+  // pollutes the fixture's own delegation read, so run it in a fresh world and
+  // throw it away.
+  const probeWorld = await createWorld("eval-route-coord-probe");
+  try {
+    await writeProjectConfig(probeWorld, {
+      mcp: { enabled: false },
+      openrouter: { maxCostPerSessionUsd: 0.25, maxCostPerDayUsd: 0.5, onBudgetExhausted: "pause" },
+    });
+    await rm(join(probeWorld.home, ".braid", "cache", "openrouter-models.json"), { force: true });
+    const probe = await runBraid(
+      probeWorld,
+      ["-p", "Reply with exactly the token OK.", "--output-format", "json"],
+      {
+        live: options.live,
+        baseUrl: options.baseUrl,
+        cwd: options.cwd,
+        env: { OPENROUTER_API_KEY: apiKey, ...options.env },
+        timeoutMs: 120_000,
+      },
+    );
+    if (probe.code === 0) {
+      try {
+        const doc = parseJsonOutput(probe);
+        if (doc["stopReason"] === "end_turn") return "default";
+      } catch {
+        // fall through to the flash fallback
+      }
+    }
+  } finally {
+    await probeWorld.dispose();
+  }
+
+  console.warn(
+    "routing eval: default coordinator (subscription) is unavailable on this host — " +
+      "falling back to the flash coordinator for the live routing fixture.",
+  );
+  return "flash";
 }

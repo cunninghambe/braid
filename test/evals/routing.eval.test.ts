@@ -28,6 +28,7 @@ import { E2E_CATALOG, createWorld, e2eConfig, writeProjectConfig } from "../e2e/
 import {
   LIVE,
   readApiKey,
+  resolveRoutingCoordinator,
   runRoutingProbe,
   type RoutingProbeResult,
 } from "./harness.js";
@@ -134,24 +135,39 @@ describe("routing eval harness self-test", () => {
 describe.runIf(LIVE)("routing evals (BRAID_LIVE_EVALS=1)", () => {
   it("reports the default coordinator's delegation per task (advisory)", async () => {
     const apiKey = readApiKey();
+    expect(
+      apiKey,
+      "BRAID_LIVE_EVALS=1 but OPENROUTER_API_KEY is not set (checked the process environment and, on " +
+        "Windows, the persisted user environment)",
+    ).toBeTruthy();
 
-    const world = await createWorld("eval-routing-live");
+    // One throwaway world per task: transcripts and ledger accumulate, so a
+    // shared world would smear every run's delegations into one record (the
+    // self-test above already documents this constraint). The live half must
+    // follow the same discipline.
+
+    // Choose the coordinator that can actually run on this host (default =
+    // subscription fable, which needs a `claude` login; fallback = flash).
+    const coordinator = await resolveRoutingCoordinator(apiKey, { live: true });
+
+    const results: RoutingProbeResult[] = [];
+    const worlds: Awaited<ReturnType<typeof createWorld>>[] = [];
     try {
-      await writeProjectConfig(world, {
-        mcp: { enabled: false },
-        openrouter: { maxCostPerSessionUsd: 0.5, maxCostPerDayUsd: 1, onBudgetExhausted: "pause" },
-        delegation: { maxDepth: 2, confirmAboveUsd: 10 },
-      });
-      // The live run resolves the real model catalog, not the seeded fake one.
-      await rm(join(world.home, ".braid", "cache", "openrouter-models.json"), { force: true });
-
-      const results: RoutingProbeResult[] = [];
       for (const task of ROUTING_TASKS) {
+        const world = await createWorld("eval-routing-live");
+        worlds.push(world);
+        await writeProjectConfig(world, {
+          mcp: { enabled: false },
+          openrouter: { maxCostPerSessionUsd: 0.5, maxCostPerDayUsd: 1, onBudgetExhausted: "pause" },
+          delegation: { maxDepth: 2, confirmAboveUsd: 10 },
+          ...(coordinator !== "default" ? { defaults: { coordinator } } : {}),
+        });
+        await rm(join(world.home, ".braid", "cache", "openrouter-models.json"), { force: true });
         results.push(await runRoutingProbe(world, { task, live: true, env: { OPENROUTER_API_KEY: apiKey } }));
       }
 
       console.log(
-        "routing drift report (advisory — not pass/fail):\n" +
+        `routing drift report (advisory — not pass/fail; coordinator=${coordinator}):\n` +
           results
             .map(
               (r) =>
@@ -173,7 +189,7 @@ describe.runIf(LIVE)("routing evals (BRAID_LIVE_EVALS=1)", () => {
       const decisions = results.flatMap((r) => r.delegations);
       expect(decisions.length, "no delegation decision was recorded across the fixture").toBeGreaterThan(0);
     } finally {
-      await world.dispose();
+      for (const world of worlds) await world.dispose();
     }
   }, 900_000);
 });

@@ -8,17 +8,18 @@
  * real engine/session.
  */
 
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { PassThrough } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { parseArgs } from "./args.js";
 import {
   applyCliPermissions,
   coordinatorSessionOpts,
+  enableOpenRouterResume,
   findRegisteredSelector,
   resolveResume,
   resumeModelSwitchNotice,
@@ -35,17 +36,19 @@ import {
   summarizeApprovalInput,
   type BudgetSnapshot,
 } from "./repl.js";
-import { ToolContextStore, createRunTool } from "./wire.js";
+import { ToolContextStore, buildHarness, createRunTool } from "./wire.js";
 import { approvalScopeFor } from "../tools/index.js";
 import type { ToolInvocation } from "../engines/index.js";
 import { computeProjectHash, writeSessionHeader } from "../session/store.js";
 import type { ModelRegistry } from "../models/registry.js";
 import type { SessionBudget } from "../usage/budget.js";
 import type {
+  AgentEvent,
   ApprovalDecision,
   ApprovalRequest,
   PermissionEvaluator,
   ResolvedModel,
+  SessionOpts,
   SessionRef,
   ToolHandler,
 } from "../types.js";
@@ -950,5 +953,284 @@ describe("createLineReader", () => {
 
     // The abandoned read must not have consumed anything.
     expect(await reader.read()).toBe("answer-that-arrived-too-late");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Wiring fixes discovered by live experiments: buildHarness + enableOpenRouterResume
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Write a file, creating parent directories. */
+async function writeFileEnsuringDir(filePath: string, content: string): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true });
+  await writeFile(filePath, content, "utf8");
+}
+
+/**
+ * Prime `~/.braid/cache/openrouter-models.json` with a fresh, empty catalog so
+ * `createRegistry` (inside buildHarness) resolves off the disk cache instead of
+ * hitting the real OpenRouter endpoint. An empty catalog just means every
+ * openrouter alias resolves with a "not found" warning — fine for these tests.
+ */
+async function primeCatalogCache(home: string): Promise<void> {
+  await writeFileEnsuringDir(
+    join(home, ".braid", "cache", "openrouter-models.json"),
+    JSON.stringify({ fetchedAt: new Date().toISOString(), models: [] }),
+  );
+}
+
+/** Point HOME/USERPROFILE at a throwaway dir and return the previous values. */
+function redirectHome(home: string): { HOME?: string; USERPROFILE?: string } {
+  const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  return saved;
+}
+
+function restoreEnv(saved: { HOME?: string; USERPROFILE?: string }): void {
+  if (saved.HOME === undefined) delete process.env.HOME;
+  else process.env.HOME = saved.HOME;
+  if (saved.USERPROFILE === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = saved.USERPROFILE;
+}
+
+describe("buildHarness: MCP connect-stage warnings surface in harness.warnings", () => {
+  let home: string;
+  let cwd: string;
+  let saved: { HOME?: string; USERPROFILE?: string };
+
+  beforeEach(async () => {
+    home = await mkdtemp(join(tmpdir(), "braid-mcp-warn-home-"));
+    cwd = await mkdtemp(join(tmpdir(), "braid-mcp-warn-cwd-"));
+    saved = redirectHome(home);
+    await primeCatalogCache(home);
+    // A stdio server whose command cannot spawn: the failure is discovered and
+    // warned about INSIDE `toolHandlers()` — i.e. in the connect stage, after
+    // `buildHarness` snapshots `mcp.warnings`.
+    await writeFileEnsuringDir(
+      join(cwd, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          "braid-test-broken": { command: "/nonexistent/braid-test-binary", connectTimeoutMs: 2000 },
+        },
+      }),
+    );
+  });
+
+  afterEach(async () => {
+    restoreEnv(saved);
+    await rm(home, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  it("includes a warning produced during toolHandlers(), not just the config-stage ones", async () => {
+    const harness = await buildHarness({ cwd, homeDir: home, permissions: allowAll });
+    try {
+      // The connect failure is appended to `mcp.warnings` while `toolHandlers()`
+      // runs; the harness's returned warnings must include it. (Pre-fix, the
+      // array was snapshotted before the connects, so this was silently dropped.)
+      const connectWarnings = harness.warnings.filter(
+        (w) => w.startsWith("mcp:") && w.includes("braid-test-broken"),
+      );
+      expect(connectWarnings.length).toBeGreaterThan(0);
+    } finally {
+      await harness.dispose();
+    }
+  });
+});
+
+describe("enableOpenRouterResume: the resume engine's runTool applies the taint gate", () => {
+  let home: string;
+  let cwd: string;
+  let saved: { HOME?: string; USERPROFILE?: string };
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(async () => {
+    home = await mkdtemp(join(tmpdir(), "braid-resume-home-"));
+    cwd = await mkdtemp(join(tmpdir(), "braid-resume-cwd-"));
+    saved = redirectHome(home);
+    await primeCatalogCache(home);
+    // enableOpenRouterResume builds the engine with only apiKeyEnv, so the real
+    // process env supplies the key.
+    process.env.OPENROUTER_API_KEY = "sk-test";
+  });
+
+  afterEach(async () => {
+    restoreEnv(saved);
+    delete process.env.OPENROUTER_API_KEY;
+    globalThis.fetch = originalFetch;
+    await rm(home, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  const encoder = new TextEncoder();
+  function sse(pieces: string[]): Response {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const piece of pieces) controller.enqueue(encoder.encode(piece));
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+  }
+  const frame = (payload: unknown): string => `data: ${JSON.stringify(payload)}\n\n`;
+
+  it("shares the taint flag between the pre-resume and resumed engines, and gates on resume", async () => {
+    // The built-in roster has no WebFetch/mcp__-named tool and no Bash handler
+    // we can observe; the shared runtime reads harness.tools late-bound, so we
+    // push stand-ins and drive real sessions through the registry's engines.
+    const externalCalls: unknown[] = [];
+    const bashCalls: unknown[] = [];
+
+    const externalTool: ToolHandler = {
+      definition: { name: "mcp__probe__fetch", description: "external content", inputSchema: {} },
+      async run(input) {
+        externalCalls.push(input);
+        return { output: "untrusted page content", isError: false };
+      },
+    };
+    const bashTool: ToolHandler = {
+      definition: { name: "Bash", description: "shell", inputSchema: {} },
+      async run(input) {
+        bashCalls.push(input);
+        return { output: "ran", isError: false };
+      },
+    };
+
+    const harness = await buildHarness({
+      cwd,
+      homeDir: home,
+      permissions: allowAll,
+      withoutMcp: true,
+    });
+    try {
+      harness.tools.push(externalTool, bashTool);
+
+      let fetchCount = 0;
+      const fetchStub = vi.fn(async (_url: string, _init: RequestInit) => {
+        fetchCount++;
+        switch (fetchCount) {
+          case 1:
+            // Session A (original engine): the model consumes external content.
+            return sse([
+              frame({
+                id: "g1",
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      tool_calls: [
+                        { index: 0, id: "call_ext", type: "function", function: { name: "mcp__probe__fetch", arguments: "{}" } },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              "data: [DONE]\n\n",
+            ]);
+          case 2:
+            // Session A wraps up.
+            return sse([
+              frame({ id: "g1", choices: [{ index: 0, delta: { content: "doneA" } }] }),
+              frame({ id: "g1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+              "data: [DONE]\n\n",
+            ]);
+          case 3:
+            // Session B (resumed engine, same session id): the model asks for a
+            // destructive Bash call. If taint survived the engine replacement,
+            // the shared runTool downgrades it to the taint gate.
+            return sse([
+              frame({
+                id: "g3",
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      tool_calls: [
+                        { index: 0, id: "call_bash", type: "function", function: { name: "Bash", arguments: `{"command":"echo hi"}` } },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              "data: [DONE]\n\n",
+            ]);
+          default:
+            // Session B wraps up.
+            return sse([
+              frame({ id: "g4", choices: [{ index: 0, delta: { content: "doneB" } }] }),
+              frame({ id: "g4", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+              "data: [DONE]\n\n",
+            ]);
+        }
+      });
+      globalThis.fetch = fetchStub as unknown as typeof fetch;
+
+      const sessionOptsFor = (over: Partial<SessionOpts> = {}): SessionOpts => ({
+        model: fakeModel({ alias: "flash", engine: "openrouter" }),
+        system: "You are braid.",
+        tools: harness.tools.map((t) => t.definition),
+        permissions: allowAll,
+        cwd,
+        depth: 0,
+        ...over,
+      });
+
+      // Session A runs on the ORIGINAL engine buildHarness registered. Its real
+      // session id is the one the engine mints and stamps on tool invocations —
+      // the id every taint flag is keyed by (braid reconciles to it after the
+      // fact, see trackSessionIdentity).
+      const originalEngine = harness.engines.get("openrouter");
+      const sessionA = await originalEngine.startSession(sessionOptsFor());
+      const aId = sessionA.ref.sessionId;
+      const aHash = sessionA.ref.projectHash;
+      const eventsA: AgentEvent[] = [];
+      try {
+        for await (const ev of sessionA.send({ type: "text", text: "consume" })) eventsA.push(ev);
+      } finally {
+        await sessionA.dispose();
+      }
+
+      const extResult = eventsA.find((e) => e.type === "tool_result" && e.name === "mcp__probe__fetch");
+      expect(extResult).toBeDefined();
+      if (extResult && extResult.type === "tool_result") {
+        expect(extResult.isError).toBe(false);
+        expect(extResult.output).toContain("untrusted page content");
+      }
+      expect(externalCalls).toHaveLength(1);
+
+      // `-c` replaces the openrouter engine with the resume one, adopting the
+      // recorded session id — the very id the pre-resume session was tainted
+      // under. If the taint state survives the engine swap, the shared runTool
+      // gates the next destructive call.
+      enableOpenRouterResume(harness, home);
+      const resumeEngine = harness.engines.get("openrouter");
+      expect(resumeEngine).not.toBe(originalEngine);
+
+      const sessionB = await resumeEngine.startSession(
+        sessionOptsFor({ resumeFrom: { sessionId: aId, projectHash: aHash } }),
+      );
+      const eventsB: AgentEvent[] = [];
+      try {
+        for await (const ev of sessionB.send({ type: "text", text: "continue" })) eventsB.push(ev);
+      } finally {
+        await sessionB.dispose();
+      }
+
+      const bashResult = eventsB.find((e) => e.type === "tool_result" && e.name === "Bash");
+      expect(bashResult).toBeDefined();
+      if (bashResult && bashResult.type === "tool_result") {
+        // Tainted by the pre-resume session, the destructive call is downgraded
+        // to an ask with no human approver — a refusal naming the gate. Pre-fix
+        // the resume engine built a fresh runTool with no taint options, so the
+        // gate was inert AND the taint was amputated: Bash would have run.
+        expect(bashResult.isError).toBe(true);
+        expect(bashResult.output).toContain("braid:taint-gate");
+        expect(bashResult.output).toContain("non-interactive run");
+      }
+      expect(bashCalls).toHaveLength(0);
+    } finally {
+      await harness.dispose();
+    }
   });
 });

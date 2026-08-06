@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 
 import type { ParsedArgs } from "./args.js";
-import { buildHarness, createRunTool, selectCoordinator, type Harness } from "./wire.js";
+import { buildHarness, selectCoordinator, type Harness } from "./wire.js";
 import { createOpenRouterEngine } from "../engines/index.js";
 import { startRepl, formatBudgetLine, budgetSnapshotFromBudget } from "./repl.js";
 import { loadPermissions, createEvaluator } from "../permissions/evaluator.js";
@@ -168,22 +168,28 @@ export function applyCliPermissions(base: PermissionEvaluator, args: ParsedArgs)
  * The loader is *injected* rather than imported by the engine so `engines/`
  * keeps its no-sibling-imports rule — exactly why `runTool` is injected too.
  * It is applied by re-registering the engine here rather than by threading a
- * loader through `buildHarness`, which keeps the change inside the CLI: the
- * replacement is built from the same `createRunTool` over the same tool list
- * and context store `buildHarness` used, so it is that engine plus
- * `loadHistory`. Registering by id replaces the old instance, and engine
- * construction is cheap and side-effect free. If `wire.ts` ever accepts
+ * loader through `buildHarness`, which keeps the change inside the CLI.
+ *
+ * The resumed engine reuses `harness.runTool` — the very function
+ * `buildHarness` wired with `{ homeDir, taintGating }` and its per-process
+ * taint closure — NOT a fresh `createRunTool`. Building a fresh one was the
+ * bug: it dropped the taint options (so `braid:taint-gate` never fired on a
+ * resumed session) AND minted a second taint map (so a session that had
+ * consumed untrusted content before `-c` came back untainted, silently
+ * re-arming its destructive tools). Registering by id replaces the old
+ * instance, and engine construction is cheap and side-effect free; the
+ * replacement is that engine plus `loadHistory`. If `wire.ts` ever accepts
  * per-engine deps, this belongs there.
  *
  * Costs nothing on a fresh session: the engine only calls `loadHistory` when
  * `opts.resumeFrom` is set, and a failure to load is warned about and swallowed
  * rather than failing the run.
  */
-function enableOpenRouterResume(harness: Harness, home: string): void {
+export function enableOpenRouterResume(harness: Harness, home: string): void {
   harness.engines.register(
     createOpenRouterEngine({
       apiKeyEnv: harness.config.openrouter.apiKeyEnv,
-      runTool: createRunTool(() => harness.tools, harness.contexts),
+      runTool: harness.runTool,
       loadHistory: (sessionId) => rebuildMessages(sessionId, home),
     }),
   );

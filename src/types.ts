@@ -451,6 +451,31 @@ export interface BraidConfig {
    * data-not-instructions preamble. See README "Permissions".
    */
   taintGating?: boolean;
+  /**
+   * Context-management tuning for the OpenRouter engine's compaction
+   * (README "config-tunable"). All fields optional; each lands in the engine's
+   * `ContextOptions`, where anything unset keeps the engine's own default.
+   * Load-time validation warns about and ignores values outside the sane
+   * ranges (fractions 0–1, counts positive integers, booleans).
+   */
+  context?: {
+    /** Threshold compaction fires at or above this fraction of the window. Default 0.8. */
+    compactAtFraction?: number;
+    /** Microcompaction is considered at or above this fraction of the window. Default 0.6. */
+    microcompactAtFraction?: number;
+    /** Target size of the verbatim tail kept by a compaction. Default 0.3. */
+    tailFraction?: number;
+    /** A pass must reclaim at least this fraction of the window to run. Default 0.05. */
+    minReclaimFraction?: number;
+    /** Most recent tool results never truncated by microcompaction. Default 3. */
+    keepRecentToolResults?: number;
+    /** User turns kept verbatim by threshold compaction when affordable. Default 2. */
+    keepRecentTurns?: number;
+    /** Hard floor on verbatim messages kept by threshold compaction. Default 8. */
+    keepRecentMessages?: number;
+    /** Compact and retry once when the provider reports an overflow. Default true. */
+    compactOnOverflow?: boolean;
+  };
 }
 
 export interface ModelConfigEntry {
