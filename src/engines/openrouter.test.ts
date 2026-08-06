@@ -380,7 +380,54 @@ describe("openrouter engine — tool calling", () => {
       role: "tool",
       tool_call_id: "call_abc",
       name: "Read",
-      content: "1\tconst x = 1;",
+      content:
+        '<tool-output name="Read" status="ok" trust="untrusted-data">\n' +
+        "1\tconst x = 1;\n" +
+        "</tool-output>",
+    });
+  });
+
+  it("wraps tool results in trust-marked framing, marking failures status=\"error\"", async () => {
+    const runTool: RunToolFn = async (name) =>
+      name === "Write"
+        ? { output: "command failed", isError: true }
+        : { output: "all good", isError: false };
+
+    mockFetch([
+      () =>
+        sseResponse([
+          frame(toolCallChunk(0, { id: "ok0", name: "Read", args: "{}" })),
+          frame(toolCallChunk(1, { id: "err0", name: "Write", args: "{}" })),
+          frame(finishChunk("tool_calls")),
+          "data: [DONE]\n\n",
+        ]),
+      () => plainTextTurn("both seen"),
+    ]);
+
+    const session = await startSession({ runTool });
+    await collect(session);
+
+    const second = messagesOf(call(1));
+    expect(second).toHaveLength(5);
+    expect(second[3]).toEqual({
+      role: "tool",
+      tool_call_id: "ok0",
+      name: "Read",
+      content:
+        '<tool-output name="Read" status="ok" trust="untrusted-data">\n' +
+        "all good\n" +
+        "</tool-output>",
+    });
+    // A failed result is still data for the model to read — its error status
+    // is carried in the wrapper, not hidden from the model.
+    expect(second[4]).toEqual({
+      role: "tool",
+      tool_call_id: "err0",
+      name: "Write",
+      content:
+        '<tool-output name="Write" status="error" trust="untrusted-data">\n' +
+        "command failed\n" +
+        "</tool-output>",
     });
   });
 

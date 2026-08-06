@@ -7,7 +7,7 @@
  * in index.ts to avoid a circular import between index.ts (which composes
  * the handlers) and the handler modules themselves.
  */
-import { stat, readFile } from "node:fs/promises";
+import { stat, readFile, realpath } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import * as path from "node:path";
 import type { ToolContext, ToolHandler, ToolResult } from "../types.js";
@@ -66,6 +66,49 @@ export function confinePath(root: string, p: string): ConfinedPath {
     };
   }
   return { ok: true, path: resolved };
+}
+
+/**
+ * Best-effort resolution of symlinks: fs.realpath of the path itself, or — when
+ * the leaf does not exist yet (a Write target) — of the nearest existing
+ * ancestor, with the unresolved remainder re-appended. Never throws; returns
+ * the input unchanged when nothing can be resolved.
+ *
+ * This is the basis of the second, deny-only permission check in
+ * createToolExecutor (tools/index.ts). The evaluator matches the path
+ * *spelling* — §6.5 — and `confinePath` above only `path.resolve`s, so a
+ * symlink `link -> real` spells one path while naming another. A deny rule
+ * written against `real` silently misses every call the model made through its
+ * link, and a malicious repository can ship `docs/config -> ~/.ssh/config`
+ * and ask to have it reviewed. Resolving here makes the real target visible to
+ * the rules before the handler ever touches the file.
+ *
+ * A non-existent leaf is not a failure, it is a Write target: the deepest
+ * ancestor that does exist is resolved and the missing remainder re-appended
+ * unchanged, because the tool is about to create exactly that name and the
+ * deny rule protecting its parent must still see the name being written.
+ */
+export async function resolveRealPath(p: string): Promise<string> {
+  try {
+    return await realpath(p);
+  } catch {
+    // The leaf (or the first component for a brand-new path) does not exist
+    // yet — walk up to the nearest existing ancestor and re-append the rest.
+    return (await realpathNearestExistingAncestor(p)) ?? p;
+  }
+}
+
+/** Realpath of the deepest existing ancestor of `p`; the missing tail is re-appended verbatim. */
+async function realpathNearestExistingAncestor(p: string): Promise<string | undefined> {
+  try {
+    return await realpath(p);
+  } catch {
+    const parent = path.dirname(p);
+    if (parent === p) return undefined; // nothing left to resolve
+    const resolvedParent = await realpathNearestExistingAncestor(parent);
+    if (resolvedParent === undefined) return undefined;
+    return path.join(resolvedParent, path.basename(p));
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

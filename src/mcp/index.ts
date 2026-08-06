@@ -88,6 +88,19 @@ export interface McpRegistry {
 const DEFAULT_DEFER_LOADING_ABOVE = 40;
 const MCP_TOOL_SEARCH_NAME = "McpToolSearch";
 
+/**
+ * Prefix stamped on every server-provided tool description at the point it
+ * enters the roster. MCP descriptions are untrusted remote text that the model
+ * will see alongside braid's own trusted framing; marking each one, visibly,
+ * names the exact trust boundary at the point of ingestion so a description
+ * that tries to smuggle instructions in is pre-labelled as untrusted. The
+ * server name comes from config and is already sanitized to
+ * `^[a-zA-Z0-9_-]+$` (see config.ts), so it is safe to embed in quotes.
+ */
+function untrustedDescriptionPrefix(serverName: string): string {
+  return `[untrusted — provided by MCP server "${serverName}"] `;
+}
+
 export async function createMcpRegistry(options: CreateMcpRegistryOptions): Promise<McpRegistry> {
   const deferLoadingAbove = options.deferLoadingAbove ?? DEFAULT_DEFER_LOADING_ABOVE;
 
@@ -149,9 +162,12 @@ export async function createMcpRegistry(options: CreateMcpRegistryOptions): Prom
 
 function buildToolHandler(client: McpServerClient, tool: Tool): ToolHandler {
   const name = `mcp__${client.name}__${tool.name}`;
+  // description, title and name all originate from the (untrusted) MCP server,
+  // so whichever one fills the role gets the untrusted marker up front.
+  const serverDescription = tool.description ?? tool.title ?? tool.name;
   const definition: ToolDefinition = {
     name,
-    description: tool.description ?? tool.title ?? tool.name,
+    description: untrustedDescriptionPrefix(client.name) + serverDescription,
     inputSchema: tool.inputSchema,
   };
   if (tool.annotations?.readOnlyHint === true) {

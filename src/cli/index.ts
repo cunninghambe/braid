@@ -36,6 +36,12 @@ async function main(): Promise<number> {
       return checks.some((c) => c.status === "fail") ? 1 : 0;
     }
 
+    case "audit": {
+      const { runAudit } = await import("./audit.js");
+      await runAudit(args);
+      return 0;
+    }
+
     default: {
       // The run pipeline (config -> registry -> context -> tools -> engine) is
       // imported lazily so that `doctor` stays usable when it is broken.

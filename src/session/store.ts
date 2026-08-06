@@ -91,8 +91,12 @@ const REDACTED = "[redacted]";
 const SENSITIVE_KEY = /key|token|secret|password/i;
 
 /** Substrings that look like a credential no matter which field they're in —
- *  covers a secret pasted inline into a longer string, e.g. a Bash command. */
-function redactString(value: string): string {
+ *  covers a secret pasted inline into a longer string, e.g. a Bash command.
+ *
+ *  Exported so the security audit log (usage/audit.ts) can redact its subjects
+ *  with the exact same rules transcripts use — one credential pattern map, not
+ *  two that drift apart. */
+export function redactString(value: string): string {
   let out = value;
   out = out.replace(/sk-[A-Za-z0-9_-]{10,}/g, REDACTED); // OpenAI/Anthropic-style secret keys
   out = out.replace(/ghp_[A-Za-z0-9]{20,}/g, REDACTED); // GitHub personal access tokens

@@ -180,6 +180,7 @@ export class ToolContextStore {
 export function createRunTool(
   getHandlers: () => ToolHandler[],
   store: ToolContextStore,
+  opts: { homeDir?: string } = {},
 ): RunToolFn {
   return async (name, input, invocation): Promise<ToolResult> => {
     const ctx = store.for(invocation);
@@ -187,6 +188,7 @@ export function createRunTool(
       getHandlers(),
       ctx,
       store.approvalMemory(invocation.sessionRef.sessionId),
+      opts,
     );
     return executor(name, input);
   };
@@ -241,7 +243,7 @@ export async function buildHarness(opts: BuildHarnessOptions): Promise<Harness> 
   }
 
   const store = new ToolContextStore(opts.cwd, opts.permissions);
-  const runTool = createRunTool(() => tools, store);
+  const runTool = createRunTool(() => tools, store, { homeDir: opts.homeDir });
 
   const engines = createEngineRegistry({
     runTool,

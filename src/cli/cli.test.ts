@@ -681,7 +681,7 @@ describe("ToolContextStore: interactive approval", () => {
     const store = new ToolContextStore("/tmp", allowAll);
     store.attachApproval("parent-1", async () => ({ granted: true }));
     const tool = recordingTool();
-    const runTool = createRunTool(() => [tool], store);
+    const runTool = createRunTool(() => [tool], store, { homeDir: "/tmp/braid-test-nohome" });
 
     const child = store.for(invocation("child-1"));
     expect(child.requestApproval).toBeUndefined();
@@ -697,7 +697,7 @@ describe("ToolContextStore: interactive approval", () => {
   it("gives a headless session no approver at all, so ask stays a deny", async () => {
     const store = new ToolContextStore("/tmp", allowAll);
     const tool = recordingTool();
-    const runTool = createRunTool(() => [tool], store);
+    const runTool = createRunTool(() => [tool], store, { homeDir: "/tmp/braid-test-nohome" });
 
     const result = await runTool("Bash", { command: "echo hi" }, invocation("headless-1"));
 
@@ -733,7 +733,7 @@ describe("createRunTool: approval across calls", () => {
       return { granted: true, remember: "session" };
     });
     const tool = recordingTool();
-    const runTool = createRunTool(() => [tool], store);
+    const runTool = createRunTool(() => [tool], store, { homeDir: "/tmp/braid-test-nohome" });
 
     await runTool("Bash", { command: "git status" }, invocation("repl-1"));
     await runTool("Bash", { command: "git status" }, invocation("repl-1"));
@@ -749,7 +749,7 @@ describe("createRunTool: approval across calls", () => {
     const store = new ToolContextStore("/tmp", allowAll);
     store.attachApproval("repl-1", async () => ({ granted: true, remember: "session" }));
     const tool = recordingTool();
-    const runTool = createRunTool(() => [tool], store);
+    const runTool = createRunTool(() => [tool], store, { homeDir: "/tmp/braid-test-nohome" });
 
     await runTool("Bash", { command: "git status" }, invocation("repl-1"));
     const child = await runTool("Bash", { command: "git status" }, invocation("child-1"));

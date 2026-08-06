@@ -177,3 +177,66 @@ describe("mergeBraidConfig", () => {
     expect(defaultConfig).toEqual(before);
   });
 });
+
+describe("sandbox config", () => {
+  it("defaults to auto with network allowed and empty lists", () => {
+    expect(defaultConfig.sandbox).toEqual({
+      mode: "auto",
+      network: "allow",
+      protect: [],
+      hide: [],
+    });
+  });
+
+  it("merges a per-field sandbox override without touching siblings or other trees", async () => {
+    await writeFileEnsuringDir(
+      userConfigPath(),
+      `{ "sandbox": { "network": "deny", "hide": ["~/.ssh"] } }`,
+    );
+    const { config } = await loadConfig(projectDir);
+    expect(config.sandbox.network).toBe("deny");
+    expect(config.sandbox.hide).toEqual(["~/.ssh"]);
+    // Untouched sandbox fields keep their defaults.
+    expect(config.sandbox.mode).toBe("auto");
+    expect(config.sandbox.protect).toEqual([]);
+    // Untouched config trees survive.
+    expect(config.delegation).toEqual(defaultConfig.delegation);
+  });
+
+  it("lets a project layer override a scalar (mode) that the user set", async () => {
+    await writeFileEnsuringDir(userConfigPath(), `{ "sandbox": { "mode": "auto" } }`);
+    await writeFileEnsuringDir(projectConfigPath(projectDir), `{ "sandbox": { "mode": "off" } }`);
+    const { config } = await loadConfig(projectDir);
+    expect(config.sandbox.mode).toBe("off");
+  });
+
+  it("concatenates user and project protect/hide lists, deduped, user first — they are additive", async () => {
+    await writeFileEnsuringDir(
+      userConfigPath(),
+      `{ "sandbox": { "protect": ["~/.gnupg"], "hide": ["~/.ssh"] } }`,
+    );
+    await writeFileEnsuringDir(
+      projectConfigPath(projectDir),
+      `{ "sandbox": { "protect": ["/etc/things", "~/.gnupg", "/etc/things"] } }`,
+    );
+    const { config } = await loadConfig(projectDir);
+    expect(config.sandbox.protect).toEqual(["~/.gnupg", "/etc/things"]);
+    expect(config.sandbox.hide).toEqual(["~/.ssh"]);
+  });
+
+  it("reports a bad sandbox mode/network as a warning, not a crash", async () => {
+    await writeFileEnsuringDir(
+      userConfigPath(),
+      `{ "sandbox": { "mode": "sometimes", "network": "maybe" } }`,
+    );
+    const { config, warnings } = await loadConfig(projectDir);
+    // Mode isn't dropped; the malformed value is preserved for doctor to see.
+    expect(config.sandbox.mode).toBe("sometimes" as never);
+    expect(warnings).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('sandbox.mode: expected "auto" or "off"'),
+        expect.stringContaining('sandbox.network: expected "allow" or "deny"'),
+      ]),
+    );
+  });
+});

@@ -3,6 +3,10 @@
  *
  * Deliberately depends only on Node builtins so it keeps working even when a
  * subsystem is broken: doctor is what you run *because* something is broken.
+ * One deliberate exception: the sandbox check reuses the shell tool's bwrap
+ * probe and plan resolution (../tools/shell.js). Doctor and the tool must
+ * measure the *same* reality here — a probe implemented twice would drift,
+ * and a probe's answer is exactly what we must not disagree on.
  */
 
 import { access, readFile, stat } from "node:fs/promises";
@@ -10,10 +14,58 @@ import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 
+import { probeBwrap, resolveSandboxPlan } from "../tools/shell.js";
+
 export interface CheckResult {
   name: string;
   status: "ok" | "warn" | "fail";
   detail: string;
+}
+
+/**
+ * A command-prefix rule (`Tool(prefix:*)`) that can only ever match when its
+ * prefix is followed by whitespace, so a prefix ending mid-path is silently
+ * dead: `Bash(rm -rf /home/brad/.ssh:*)` never fires on
+ * `rm -rf /home/brad/.ssh/id_rsa` because the char after the prefix is `/`,
+ * not a space.
+ */
+export interface InertPrefixRule {
+  /** The offending rule as written in the settings file. */
+  rule: string;
+  /** The equivalent glob spelling (colon dropped) that actually matches paths. */
+  suggestion: string;
+}
+
+/**
+ * A `Tool(prefix:*)` rule whose prefix must end in a non-space character.
+ * Command prefix boundaries are whitespace-only, so a prefix ending in
+ * whitespace is already open-ended (matches anything after it) — only a
+ * space-terminated boundary is the trap.
+ */
+const INERT_PREFIX_RULE = /^(Bash|Shell|PowerShell|Pwsh)\((.+(?<![\s])):\*\)$/;
+
+/**
+ * Finds command-prefix rules whose prefix names a path. Such a rule can only
+ * match when the path is followed by whitespace — never when it continues
+ * (`~/.ssh` followed by `/id_rsa`) — which is almost never what the author of
+ * a path rule intended. Returns the glob spelling as the fix. Handles each
+ * distinct rule string once, regardless of how many files list it.
+ */
+export function findInertPrefixRules(rules: Iterable<string>): InertPrefixRule[] {
+  const found: InertPrefixRule[] = [];
+  const seen = new Set<string>();
+  for (const raw of rules) {
+    const rule = raw.trim();
+    if (rule.length === 0 || seen.has(rule)) continue;
+    seen.add(rule);
+    const match = INERT_PREFIX_RULE.exec(rule);
+    if (!match) continue;
+    const tool = match[1] as string;
+    const prefix = match[2] as string;
+    if (!prefix.includes("/")) continue;
+    found.push({ rule, suggestion: `${tool}(${prefix}*)` });
+  }
+  return found;
 }
 
 async function exists(p: string): Promise<boolean> {
@@ -164,6 +216,7 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
   const localSettings = join(home, ".claude", "settings.local.json");
   let ruleCount = 0;
   let defaultMode: string | undefined;
+  const permissionRules: string[] = [];
   for (const p of [settings, localSettings]) {
     if (!(await exists(p))) continue;
     try {
@@ -172,6 +225,11 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
       };
       const perms = parsed.permissions ?? {};
       ruleCount += (perms.allow?.length ?? 0) + (perms.deny?.length ?? 0) + (perms.ask?.length ?? 0);
+      permissionRules.push(
+        ...(perms.allow ?? []),
+        ...(perms.deny ?? []),
+        ...(perms.ask ?? []),
+      );
       if (perms.defaultMode) defaultMode = perms.defaultMode;
     } catch {
       /* reported below as a parse warning by the evaluator itself */
@@ -197,6 +255,72 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
         `settings set permissions.defaultMode="${defaultMode}", which braid does not honor. ` +
         `Unmatched tool calls fall back to 'ask' (denied in headless runs). ` +
         `Use --allow <rule> or --dangerously-allow-all for this run.`,
+    });
+  }
+
+  // A command-prefix rule whose prefix ends mid-path is silently dead: command
+  // prefix boundaries are whitespace-only, so `Bash(rm -rf ~/.ssh:*)` never
+  // fires on `rm -rf ~/.ssh/id_rsa` (the char after the prefix is `/`, not a
+  // space). Authors reach for this shape by analogy with the documented
+  // `Bash(ssh:*)` form; name it and offer the glob spelling that matches.
+  for (const { rule, suggestion } of findInertPrefixRules(permissionRules)) {
+    checks.push({
+      name: "permissions rules",
+      status: "warn",
+      detail:
+        `rule "${rule}" is inert for path continuations — command prefix boundaries ` +
+        `are whitespace-only, so it only ever matches when the path is followed by ` +
+        `a space. Use the glob spelling instead: "${suggestion}"`,
+    });
+  }
+
+  // Sandbox — the OS-level second wall behind the textual permission matcher
+  // (README "Sandbox (Linux)"). The important subtlety this reports is that
+  // bwrap's *presence* says nothing about whether it *functions*: on Ubuntu
+  // ≥23.10 unprivileged user namespaces are gated behind AppArmor, and a
+  // present-but-blocked bwrap silently means "unsandboxed" — the worst kind of
+  // false confidence. Doctor names it and gives the pointer.
+  if (platform() === "linux") {
+    const bwrapBin = await which("bwrap");
+    const bwrapWorks = await probeBwrap();
+    const plan = await resolveSandboxPlan(cwd);
+
+    if (!bwrapBin) {
+      checks.push({
+        name: "sandbox",
+        status: "warn",
+        detail:
+          "bwrap not found — the shell tool runs unsandboxed (OS sandbox is off). " +
+          "Install bubblewrap: sudo apt install bubblewrap",
+      });
+    } else if (!bwrapWorks) {
+      checks.push({
+        name: "sandbox",
+        status: "warn",
+        detail:
+          `${bwrapBin} present, but a functional probe failed — the shell tool runs unsandboxed. ` +
+          `On Ubuntu ≥23.10 this is usually AppArmor restricting unprivileged user namespaces ` +
+          `(kernel.apparmor_restrict_unprivileged_userns=1). A kernel/sysctl change that permits ` +
+          `unprivileged userns (e.g. sysctl -w kernel.apparmor_restrict_unprivileged_userns=0), or ` +
+          `an AppArmor userns profile, would enable it — a pointer, not a blanket instruction: ` +
+          `weigh the broader unprivileged-namespace risk before changing it system-wide.`,
+      });
+    } else {
+      checks.push({
+        name: "sandbox",
+        status: "ok",
+        detail:
+          plan.mode === "off"
+            ? `${bwrapBin} works, but sandbox is off by config (sandbox.mode: "off") — the shell tool runs unsandboxed deliberately`
+            : `${bwrapBin} works; auto mode: ${plan.protect.length} protected, ` +
+              `${plan.hide.length} hidden, network ${plan.network === "deny" ? "denied" : "allowed"}`,
+      });
+    }
+  } else {
+    checks.push({
+      name: "sandbox",
+      status: "ok",
+      detail: "not applicable — bubblewrap sandboxing is Linux-only",
     });
   }
 

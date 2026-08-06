@@ -6,7 +6,7 @@
  */
 
 export interface ParsedArgs {
-  command: "run" | "models" | "skills" | "agents" | "usage" | "doctor" | "help" | "version";
+  command: "run" | "models" | "skills" | "agents" | "usage" | "doctor" | "audit" | "help" | "version";
   /** Headless prompt (-p/--print). When absent in `run`, the REPL is requested. */
   prompt?: string;
   /** Coordinator model selector (-m/--model). */
@@ -43,6 +43,12 @@ export interface ParsedArgs {
   allow: string[];
   /** Allow every tool call without prompting (--dangerously-allow-all). */
   allowAll: boolean;
+  /** audit --verdict: only records with this verdict ("allow" | "ask" | "deny"). */
+  auditVerdict?: string;
+  /** audit --tool: only records for this tool name, e.g. "Bash". */
+  auditTool?: string;
+  /** audit --limit: show at most this many, the most recent. */
+  auditLimit?: number;
   cwd: string;
   /** Extra positional args, unparsed. */
   rest: string[];
@@ -63,6 +69,8 @@ Commands:
   skills [list|show <name>]      Show discovered skills
   agents                         Show the agent registry
   usage [--session|--today|--month] [--by agent]
+  audit [--today] [--verdict allow|ask|deny] [--tool <name>] [--limit N]
+                                  Show the security audit log
   doctor                         Verify environment, auth, and config
 
 Options:
@@ -156,6 +164,17 @@ export function parseArgs(argv: string[], cwd: string): ParsedArgs {
       case "--by":
         out.groupBy = argv[++i] === "agent" ? "agent" : "model";
         continue;
+      case "--verdict":
+        out.auditVerdict = argv[++i];
+        continue;
+      case "--tool":
+        out.auditTool = argv[++i];
+        continue;
+      case "--limit": {
+        const raw = Number(argv[++i]);
+        if (Number.isFinite(raw) && raw > 0) out.auditLimit = Math.floor(raw);
+        continue;
+      }
       case "-h":
       case "--help":
         out.command = "help";
@@ -174,7 +193,7 @@ export function parseArgs(argv: string[], cwd: string): ParsedArgs {
   }
 
   const head = positional[0];
-  if (head === "models" || head === "skills" || head === "agents" || head === "usage" || head === "doctor") {
+  if (head === "models" || head === "skills" || head === "agents" || head === "usage" || head === "doctor" || head === "audit") {
     out.command = head;
     out.target = positional[2] ?? positional[1];
   } else if (head === "resume") {

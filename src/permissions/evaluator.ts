@@ -87,6 +87,12 @@ function emptyRuleSet(): PermissionRuleSet {
 export interface EvaluatorOptions {
   /** Absolute home directory, so `Read(~/notes/**)` can resolve `~`. */
   homeDir?: string;
+  /**
+   * Which shell's word rules command subjects are canonicalized with.
+   * Defaults to `powershell` on Windows, `bash` elsewhere — the shell braid
+   * actually spawns. Injectable so tests on any host can exercise both.
+   */
+  shellDialect?: ShellDialect;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -383,14 +389,19 @@ function emitLiteral(literal: string, kind: SubjectKind): string {
 function tokenizedToRegExp(tokenized: string, kind: SubjectKind): RegExp {
   // `*` is segment-local only for paths; in a command line, a URL or a JSON
   // blob there are no segments to stay inside of.
-  const starSource = kind === "path" ? "[^/]*" : ".*";
+  //
+  // Wildcards are `[\s\S]`, not `.`: a newline is a legal filename character
+  // on real filesystems (ext4), and `.*` silently stops at one — a file named
+  // `evil\nsecret` walked straight past `Read(/tmp/**)`. A negated class like
+  // `[^/]` already crosses newlines; only the `.`-based forms had the hole.
+  const starSource = kind === "path" ? "[^/]*" : "[\\s\\S]*";
   let out = "";
   let literal = "";
   for (const ch of tokenized) {
     if (ch === GLOBSTAR || ch === STAR) {
       out += emitLiteral(literal, kind);
       literal = "";
-      out += ch === GLOBSTAR ? ".*" : starSource;
+      out += ch === GLOBSTAR ? "[\\s\\S]*" : starSource;
       continue;
     }
     literal += ch;
@@ -451,11 +462,34 @@ function splitCommand(command: string): string[] {
       current = "";
       continue;
     }
+    if (c === "(" || c === ")") {
+      // `$(`, `<(`, `>(` and `@(` open a substitution — not a split point; the
+      // substitution guard and hidden-command extraction handle their bodies.
+      // Any other unquoted paren is shell grouping (bash runs `( rm … )` in a
+      // subshell; PowerShell groups with them), and grouping must not hide a
+      // command from per-clause matching.
+      if (c === "(" && ["$", "<", ">", "@"].includes(command[i - 1] ?? "")) {
+        current += c;
+        continue;
+      }
+      parts.push(current);
+      current = "";
+      continue;
+    }
     if (c === "&" || c === "|") {
       if (command[i + 1] === c) {
         i += 1;
         parts.push(current);
         current = "";
+        continue;
+      }
+      // Redirection operators contain these characters without being command
+      // separators: `&>file`, `&>>file`, `2>&1`, `>&file`, `>|file`. Splitting
+      // on them invented phantom clauses (`git status 2>&1` became
+      // `git status 2` + `>1`), which broke allow rules on everyday commands.
+      const lastNonSpace = current.replace(/\s+$/, "").slice(-1);
+      if (command[i + 1] === ">" || lastNonSpace === ">") {
+        current += c;
         continue;
       }
       if (c === "&" && current.trim().length === 0) {
@@ -529,6 +563,591 @@ function hasCommandSubstitution(command: string): boolean {
 const OPERATOR_CHARS = /[&|;\n]/;
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Shell-word canonicalization
+//
+// The eight fail-open bugs documented above were all spelling bugs: one string
+// where the matcher and the shell disagreed about what it MEANT. The class
+// behind them is bigger than any spelling: the shell performs quote removal,
+// ANSI-C decoding, brace expansion and keyword processing between the text and
+// the command it resolves, and a matcher comparing the raw text is answering
+// about a program that never runs. `"rm" -rf x`, `r\m x`, `$'\x72\x6d' x`,
+// `(rm x)`, `{ rm x; }`, `if true; then rm x; fi`, `! rm x`, `time rm x`,
+// `command rm x`, `env rm x` and `{rm,-rf} x` ALL execute rm while no clause
+// starts with `rm` — verified against a live bash with a spy binary.
+//
+// So rules do not match the raw line. Both subject clauses and rule patterns
+// are first reduced to a canonical form — the words the shell will actually
+// resolve — and matching happens between canonical forms (with the raw clause
+// kept as an additional restrict-side candidate, since over-matching a deny is
+// the safe direction).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Which shell's word rules a command subject is interpreted with. braid spawns
+ * bash everywhere except Windows (powershell.exe); tests inject the other.
+ */
+export type ShellDialect = "bash" | "powershell";
+
+/** The result of reducing one clause to the words the shell will resolve. */
+interface CanonicalClause {
+  /** Canonical words rejoined with single spaces; "" when the clause executes nothing. */
+  canonical: string;
+  /**
+   * Additional canonical forms when a finite glob class in the command word
+   * (`r[m]`) expands to more than one spelling. Permit must match ALL of them;
+   * restrict may match ANY.
+   */
+  alts?: string[];
+  /**
+   * True when the clause contains something the modeler cannot soundly decode
+   * (unbalanced quotes, an unexpandable command word, substitution in command
+   * position). Unmodeled clauses must never be vouched for by an allow rule.
+   */
+  unmodeled: boolean;
+}
+
+interface Wordize {
+  words: string[];
+  /** A quote was never closed — the clause cannot be soundly decoded. */
+  unmodeled: boolean;
+}
+
+/**
+ * Decodes an ANSI-C `$'...'` literal starting at `start` (just past the
+ * opening quote). bash performs this decoding BEFORE command resolution, so
+ * `$'\x72\x6d' -rf x` executes `rm` while the raw text starts with `$`.
+ * Returns the decoded text and the index of the closing quote, or undefined
+ * when the quote is never closed.
+ */
+function decodeAnsiC(s: string, start: number): { text: string; end: number } | undefined {
+  const SIMPLE: Record<string, string> = {
+    a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n",
+    r: "\r", t: "\t", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+  };
+  const codePoint = (cp: number, fallback: string): string =>
+    cp <= 0x10ffff ? String.fromCodePoint(cp) : fallback;
+  let out = "";
+  for (let i = start; i < s.length; i++) {
+    const c = s[i] as string;
+    if (c === "'") return { text: out, end: i };
+    if (c !== "\\" || i + 1 >= s.length) {
+      out += c;
+      continue;
+    }
+    const n = s[i + 1] as string;
+    if (SIMPLE[n] !== undefined) {
+      out += SIMPLE[n];
+      i += 1;
+      continue;
+    }
+    if (n === "x" || n === "u" || n === "U") {
+      const max = n === "x" ? 2 : n === "u" ? 4 : 8;
+      const m = new RegExp(`^[0-9a-fA-F]{1,${max}}`).exec(s.slice(i + 2));
+      if (m) {
+        out += codePoint(parseInt(m[0], 16), n);
+        i += 1 + m[0].length;
+        continue;
+      }
+      out += n;
+      i += 1;
+      continue;
+    }
+    if (/[0-7]/.test(n)) {
+      const m = /^[0-7]{1,3}/.exec(s.slice(i + 1)) as RegExpExecArray;
+      out += String.fromCharCode(parseInt(m[0], 8) & 0xff);
+      i += m[0].length;
+      continue;
+    }
+    if (n === "c" && i + 2 < s.length) {
+      out += String.fromCharCode((s[i + 2] as string).toUpperCase().charCodeAt(0) & 0x1f);
+      i += 2;
+      continue;
+    }
+    out += n; // unknown escape: bash drops the backslash for most
+    i += 1;
+  }
+  return undefined;
+}
+
+/**
+ * Splits a clause into the words the shell resolves, applying the dialect's
+ * quoting and escaping rules (quote removal, backslash/backtick escapes,
+ * `$'...'` ANSI-C decoding). Substitution syntax is left verbatim inside the
+ * word that carries it — the caller treats a command word containing it as
+ * unmodeled, and extractHiddenCommands handles the bodies.
+ */
+function wordizeClause(clause: string, dialect: ShellDialect): Wordize {
+  const words: string[] = [];
+  let word = "";
+  let hasWord = false;
+  let quote: '"' | "'" | undefined;
+  let unmodeled = false;
+
+  const pushWord = (): void => {
+    if (hasWord) {
+      words.push(word);
+      word = "";
+      hasWord = false;
+    }
+  };
+
+  for (let i = 0; i < clause.length; i++) {
+    const c = clause[i] as string;
+    if (quote === "'") {
+      if (c === "'") quote = undefined;
+      else word += c;
+      continue;
+    }
+    if (quote === '"') {
+      if (dialect === "bash" && c === "\\" && i + 1 < clause.length) {
+        const n = clause[i + 1] as string;
+        // In bash double quotes, backslash escapes only $ ` " \ and newline.
+        if (n === "$" || n === "`" || n === '"' || n === "\\") {
+          word += n;
+          i += 1;
+        } else if (n !== "\n") word += c;
+        else i += 1; // line continuation
+        continue;
+      }
+      if (dialect === "powershell" && c === "`" && i + 1 < clause.length) {
+        word += clause[i + 1] as string;
+        i += 1;
+        continue;
+      }
+      if (c === '"') quote = undefined;
+      else word += c;
+      continue;
+    }
+    if (c === " " || c === "\t") {
+      pushWord();
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      hasWord = true;
+      continue;
+    }
+    if (dialect === "bash" && c === "\\" && i + 1 < clause.length) {
+      const n = clause[i + 1] as string;
+      if (n !== "\n") word += n; // backslash-newline is a line continuation
+      i += 1;
+      hasWord = true;
+      continue;
+    }
+    if (dialect === "powershell" && c === "`" && i + 1 < clause.length) {
+      // PowerShell's escape is the backtick, not the backslash: `r`m runs rm.
+      word += clause[i + 1] as string;
+      i += 1;
+      hasWord = true;
+      continue;
+    }
+    if (dialect === "bash" && c === "$" && clause[i + 1] === "'") {
+      const decoded = decodeAnsiC(clause, i + 2);
+      if (decoded === undefined) {
+        unmodeled = true;
+        break;
+      }
+      word += decoded.text;
+      i = decoded.end;
+      hasWord = true;
+      continue;
+    }
+    word += c;
+    hasWord = true;
+  }
+  if (quote !== undefined) unmodeled = true;
+  pushWord();
+  return { words, unmodeled };
+}
+
+/**
+ * Expands `{a,b}` brace lists in one word, recursively (bash performs brace
+ * expansion before command resolution, so `{rm,-rf} /tmp/x` executes
+ * `rm -rf /tmp/x`). Words without a well-formed list are kept literal — bash
+ * also leaves those alone (`foo{` is a legal literal argument). `budget`
+ * bounds total expansion against `{a,b}{c,d}…` blowup; exhausted budget keeps
+ * the remainder literal, which the command-word check then flags.
+ */
+function expandBraceWord(word: string, budget: { n: number }): string[] {
+  const open = word.indexOf("{");
+  if (open === -1 || budget.n <= 0) return [word];
+  let depth = 0;
+  let close = -1;
+  for (let i = open; i < word.length; i++) {
+    if (word[i] === "{") depth += 1;
+    else if (word[i] === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        close = i;
+        break;
+      }
+    }
+  }
+  if (close === -1) return [word]; // literal in bash too
+  const inner = word.slice(open + 1, close);
+  const parts: string[] = [];
+  let d = 0;
+  let last = 0;
+  let hasComma = false;
+  for (let i = 0; i <= inner.length; i++) {
+    const c = inner[i];
+    if (c === "{") d += 1;
+    else if (c === "}") d -= 1;
+    if ((c === "," && d === 0) || i === inner.length) {
+      if (c === "," && d === 0) hasComma = true;
+      parts.push(inner.slice(last, i));
+      last = i + 1;
+    }
+  }
+  if (!hasComma) return [word]; // {a} and ranges stay literal here; see caller
+  budget.n -= 1;
+  const prefix = word.slice(0, open);
+  const suffix = word.slice(close + 1);
+  const out: string[] = [];
+  for (const part of parts) {
+    out.push(...expandBraceWord(prefix + part + suffix, budget));
+  }
+  return out;
+}
+
+/** Shell keywords and builtins that wrap a command without being one. */
+const BASH_FLOW_KEYWORDS: ReadonlySet<string> = new Set([
+  "if", "then", "elif", "else", "fi", "while", "until", "do", "done",
+  "for", "in", "case", "esac", "select",
+]);
+const POWERSHELL_FLOW_KEYWORDS: ReadonlySet<string> = new Set([
+  "if", "elseif", "else", "while", "for", "foreach", "switch", "begin", "process", "end",
+]);
+const TRANSPARENT_WORDS: ReadonlySet<string> = new Set([
+  "!", "time", "coproc", "function", "command", "exec", "builtin", "noglob",
+  "{", "}", "(", ")",
+]);
+const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+/**
+ * Removes the words at a clause's head that SYNTAX, not the command, owns:
+ * control-flow keywords (`if true; then rm x; fi` splits into clauses headed
+ * by `then`, which anchored matching could not see past), negation and timing
+ * keywords, the `command`/`exec`/`builtin` builtins, `env` with its own
+ * options and assignments, plain `VAR=value` prefixes, and grouping braces
+ * left by clause splitting. `sudo` and other external wrapper binaries are
+ * deliberately NOT peeled — see the pinned parity test.
+ */
+function peelHeadWords(words: string[], dialect: ShellDialect): string[] {
+  const flow = dialect === "bash" ? BASH_FLOW_KEYWORDS : POWERSHELL_FLOW_KEYWORDS;
+  let ws = words;
+  for (;;) {
+    const head = ws[0];
+    if (head === undefined) return ws;
+    if (TRANSPARENT_WORDS.has(head) || flow.has(head) || ASSIGNMENT_WORD.test(head)) {
+      ws = ws.slice(1);
+      continue;
+    }
+    if (head === "env") {
+      let j = 1;
+      while (j < ws.length) {
+        const x = ws[j] as string;
+        if (x === "--" || x.startsWith("-") || ASSIGNMENT_WORD.test(x)) j += 1;
+        else break;
+      }
+      // Peel env only when a command actually follows its own arguments.
+      if (j < ws.length) {
+        ws = ws.slice(j);
+        continue;
+      }
+    }
+    return ws;
+  }
+}
+
+/** Shells whose `-c`/`-Command`/`-enc` arguments smuggle an entire command line. */
+const NESTED_SHELLS: ReadonlySet<string> = new Set([
+  "sh", "bash", "dash", "zsh", "ksh", "fish", "powershell", "pwsh",
+]);
+
+/** A command word still containing these was not decoded — it cannot be matched soundly. */
+const UNRESOLVED_COMMAND_WORD = /\$\(|`|<\(|>\(|@\(|{|}/;
+
+/**
+ * Expands finite glob character classes in a command word: bash glob-expands
+ * the command word before execution, and `/bin/r[m] -rf x` runs `/bin/rm`
+ * while the raw text never spells `rm`. `[abc]` and ranges `[a-z]` enumerate
+ * finite alternatives — no filesystem needed. `*`, `?` and negated classes
+ * depend on directory contents, which the matcher cannot soundly model:
+ * those return undefined and the clause is treated as unmodeled.
+ */
+function expandCommandWordGlob(word: string, budget: { n: number }): string[] | undefined {
+  if (/[*?]/.test(word)) return undefined;
+  const m = /\[([^\]]*)\]/.exec(word);
+  if (!m) return [word];
+  const inner = m[1] as string;
+  if (inner.startsWith("^") || inner.startsWith("!")) return undefined; // negated: unbounded
+  const chars: string[] = [];
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i] as string;
+    if (i + 2 < inner.length && inner[i + 1] === "-") {
+      const lo = c.charCodeAt(0);
+      const hi = (inner[i + 2] as string).charCodeAt(0);
+      if (hi < lo || hi - lo > 64) return undefined;
+      for (let cp = lo; cp <= hi; cp++) chars.push(String.fromCharCode(cp));
+      i += 2;
+    } else {
+      chars.push(c);
+    }
+  }
+  const before = word.slice(0, m.index);
+  const after = word.slice(m.index + m[0].length);
+  const out: string[] = [];
+  for (const ch of chars) {
+    if (budget.n <= 0) return undefined;
+    budget.n -= 1;
+    const rest = expandCommandWordGlob(before + ch + after, budget);
+    if (rest === undefined) return undefined;
+    out.push(...rest);
+  }
+  return out;
+}
+
+/**
+ * Reduces one clause to the words the shell resolves (A1). See the section
+ * header for why matching happens on this and not on raw text.
+ */
+function canonicalizeClause(
+  clause: string,
+  dialect: ShellDialect,
+  homeDir: string | undefined,
+): CanonicalClause {
+  const w = wordizeClause(clause, dialect);
+  if (w.unmodeled) return { canonical: clause, unmodeled: true };
+
+  let words = w.words;
+  if (dialect === "bash") {
+    const budget = { n: 128 };
+    words = words.flatMap((word) => expandBraceWord(word, budget));
+  }
+
+  const peeled = peelHeadWords(words, dialect);
+  const head = peeled[0];
+  if (head !== undefined && UNRESOLVED_COMMAND_WORD.test(head)) {
+    // The command name is computed at runtime (substitution, an unexpandable
+    // brace/range form): no rule can soundly match what it cannot read.
+    return { canonical: peeled.join(" "), unmodeled: true };
+  }
+
+  // Glob classes in the command word: finite ones enumerate, anything else is
+  // unmodeled.
+  let wordLists = [peeled];
+  if (head !== undefined && /[[?*]/.test(head)) {
+    const expanded = expandCommandWordGlob(head, { n: 16 });
+    if (expanded === undefined || expanded.length > 16) {
+      return { canonical: peeled.join(" "), unmodeled: true };
+    }
+    wordLists = expanded.map((h) => [h, ...peeled.slice(1)]);
+  }
+
+  const normalizeWord = (word: string): string => {
+    // bash expands ~ and $HOME before the command runs, and the kernel
+    // collapses `/./` in the path it opens; an arg-targeted rule written
+    // against the resolved path must see the resolved spelling.
+    let out = word;
+    if (homeDir !== undefined) {
+      if (out === "~") out = homeDir;
+      else if (out.startsWith("~/")) out = `${homeDir}/${out.slice(2)}`;
+      else if (out === "$HOME" || out === "${HOME}") out = homeDir;
+      else if (out.startsWith("$HOME/")) out = `${homeDir}/${out.slice("$HOME/".length)}`;
+      else if (out.startsWith("${HOME}/")) out = `${homeDir}/${out.slice("${HOME}/".length)}`;
+    }
+    if (out.startsWith("/")) out = collapseDotSegments(out);
+    return out;
+  };
+
+  const forms = wordLists.map((ws) => ws.map(normalizeWord).join(" "));
+  const result: CanonicalClause = { canonical: forms[0] ?? "", unmodeled: false };
+  if (forms.length > 1) result.alts = forms;
+  return result;
+}
+
+/**
+ * Rule patterns are matched against the canonical (quote-removed) subject, so
+ * unquoted quote characters are removed from the pattern too — a rule written
+ * the way the command is typed (`Bash(& "C:\Tools\app.exe":*)`, quotes and
+ * all) means the same thing on both sides. ONLY quotes are removed: every
+ * other byte, escapes included, is left for the pattern's own escape handling
+ * (`tokenize`/`unescapeLiteral`) downstream.
+ */
+function dequotePatternSource(source: string, dialect: ShellDialect): string {
+  let out = "";
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i] as string;
+    if (quote !== undefined) {
+      if (c === quote) {
+        quote = undefined;
+        continue;
+      }
+      out += c;
+      if (dialect === "bash" && c === "\\" && quote === '"' && i + 1 < source.length) {
+        out += source[i + 1] as string;
+        i += 1;
+      }
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      continue;
+    }
+    out += c;
+    if (dialect === "bash" && c === "\\" && i + 1 < source.length) {
+      out += source[i + 1] as string;
+      i += 1;
+    }
+    if (dialect === "powershell" && c === "`" && i + 1 < source.length) {
+      out += source[i + 1] as string;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Hidden commands — what a line executes that no clause shows
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Returns the bodies of substitutions in a command line — `$(...)`, bash
+ * backticks, `<(...)`, `>(...)`, PowerShell `@(...)` — outside single quotes.
+ * Deny rules match against these: `echo $(rm -rf x)` runs rm even though no
+ * clause starts with it, and a deny that only sees top-level clauses never
+ * fires. (Allow rules were already barred from vouching for such lines by
+ * hasCommandSubstitution; this is the restrict-side half of the fix.)
+ */
+function extractSubstitutions(line: string, dialect: ShellDialect): string[] {
+  const bodies: string[] = [];
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i] as string;
+    if (quote === "'") {
+      if (c === "'") quote = undefined;
+      continue;
+    }
+    if (quote === '"') {
+      if (dialect === "bash" && c === "\\") {
+        i += 1;
+        continue;
+      }
+      if (dialect === "powershell" && c === "`") {
+        i += 1;
+        continue;
+      }
+      if (c === '"') {
+        quote = undefined;
+        continue;
+      }
+      // Inside double quotes substitution is LIVE — fall through and look.
+    } else {
+      if (c === "'" || c === '"') {
+        quote = c;
+        continue;
+      }
+      if (dialect === "bash" && c === "\\") {
+        i += 1;
+        continue;
+      }
+      if (dialect === "powershell" && c === "`") {
+        i += 1;
+        continue;
+      }
+    }
+    if (c === "`" && dialect === "bash") {
+      let body = "";
+      let j = i + 1;
+      for (; j < line.length; j++) {
+        if (line[j] === "\\" && j + 1 < line.length) {
+          body += (line[j] as string) + (line[j + 1] as string);
+          j += 1;
+          continue;
+        }
+        if (line[j] === "`") break;
+        body += line[j];
+      }
+      bodies.push(body);
+      i = j;
+      continue;
+    }
+    if ((c === "$" || c === "<" || c === ">" || c === "@") && line[i + 1] === "(") {
+      let depth = 1;
+      let body = "";
+      let j = i + 2;
+      for (; j < line.length; j++) {
+        const d = line[j] as string;
+        if (d === "(") depth += 1;
+        else if (d === ")") {
+          depth -= 1;
+          if (depth === 0) break;
+        }
+        body += d;
+      }
+      bodies.push(body);
+      i = j;
+      continue;
+    }
+  }
+  return bodies;
+}
+
+/** Recursion bound for hidden-command extraction — past this, the outer text still matched raw. */
+const MAX_HIDDEN_DEPTH = 8;
+
+/**
+ * Every command a line runs that top-level clause splitting cannot see:
+ * substitution bodies, the string argument of `eval`, the `-c`/`-Command`
+ * argument of a nested shell, and a nested shell's base64 `-enc` payload
+ * (UTF-16LE — deterministic to decode, so a deny rule CAN see inside).
+ * Recursive, depth-capped.
+ */
+function extractHiddenCommands(
+  line: string,
+  dialect: ShellDialect,
+  homeDir: string | undefined,
+  depth = 0,
+): string[] {
+  if (depth >= MAX_HIDDEN_DEPTH) return [];
+  const found: string[] = [];
+  const enqueue = (cmd: string): void => {
+    if (cmd.trim().length === 0) return;
+    found.push(cmd);
+    found.push(...extractHiddenCommands(cmd, dialect, homeDir, depth + 1));
+  };
+
+  for (const body of extractSubstitutions(line, dialect)) enqueue(body);
+
+  for (const clause of splitCommand(line)) {
+    const w = wordizeClause(clause, dialect);
+    if (w.unmodeled) continue;
+    const words = peelHeadWords(w.words, dialect);
+    const [head, ...args] = words;
+    if (head === undefined) continue;
+    if (head === "eval" && args.length > 0) enqueue(args.join(" "));
+    if (NESTED_SHELLS.has(head)) {
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i] as string;
+        if ((a === "-c" || a === "-Command") && i + 1 < args.length) {
+          enqueue(args[i + 1] as string);
+        }
+        if ((a === "-enc" || a === "-EncodedCommand") && i + 1 < args.length) {
+          try {
+            enqueue(Buffer.from(args[i + 1] as string, "base64").toString("utf16le"));
+          } catch {
+            // Undecodable payload: the outer clause still matched raw.
+          }
+        }
+      }
+    }
+  }
+  return found;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Matchers
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -565,10 +1184,14 @@ function prefixPredicate(prefix: string, kind: SubjectKind): Predicate {
 }
 
 function domainPredicate(host: string): Predicate {
-  const wanted = host.trim().toLowerCase();
+  // A trailing dot is a fully-qualified DNS name for the SAME host —
+  // `evil.example.` resolves to `evil.example` — but Node's URL keeps the
+  // dot, so a textual compare saw two different hosts and the deny missed.
+  const stripDot = (h: string): string => h.replace(/\.$/, "");
+  const wanted = stripDot(host.trim().toLowerCase());
   return (value: string): boolean => {
     try {
-      return new URL(value).hostname.toLowerCase() === wanted;
+      return stripDot(new URL(value).hostname.toLowerCase()) === wanted;
     } catch {
       return false;
     }
@@ -581,7 +1204,12 @@ function plainMatcher(predicate: Predicate): Matcher {
 }
 
 /** A matcher for a command subject: clause-aware, and direction-sensitive. */
-function commandLineMatcher(predicate: Predicate, splittable: boolean): Matcher {
+function commandLineMatcher(
+  predicate: Predicate,
+  splittable: boolean,
+  dialect: ShellDialect,
+  homeDir: string | undefined,
+): Matcher {
   return {
     test(value: string, mode: MatchMode): boolean {
       // Strip here too: a pattern that itself contains an operator is matched
@@ -590,41 +1218,94 @@ function commandLineMatcher(predicate: Predicate, splittable: boolean): Matcher 
       if (!splittable) return predicate(stripCallOperator(value));
       const clauses = splitCommand(value);
       if (clauses.length === 0) return false;
-      if (mode === "restrict") return clauses.some(predicate);
+      if (mode === "restrict") {
+        // Deny/ask see the line every way the shell might run it: the raw
+        // clauses, their canonical (decoded) forms, and every hidden command
+        // extracted from substitution bodies and eval/nested-shell arguments.
+        // Over-matching is the safe direction on this side.
+        const candidates = [...clauses];
+        const pushCanonical = (cc: CanonicalClause, raw: string): void => {
+          for (const form of [cc.canonical, ...(cc.alts ?? [])]) {
+            if (form.length > 0 && form !== raw) candidates.push(form);
+          }
+        };
+        for (const clause of clauses) {
+          pushCanonical(canonicalizeClause(clause, dialect, homeDir), clause);
+        }
+        for (const hidden of extractHiddenCommands(value, dialect, homeDir)) {
+          for (const hc of splitCommand(hidden)) {
+            candidates.push(hc);
+            pushCanonical(canonicalizeClause(hc, dialect, homeDir), hc);
+          }
+        }
+        return candidates.some(predicate);
+      }
       if (hasCommandSubstitution(value)) return false;
-      return clauses.every(predicate);
+      // Permit: an allow rule vouches for the canonical form of every clause
+      // that executes something — and for nothing it cannot decode (unbalanced
+      // quoting, runtime-computed command words). Nested-shell and eval
+      // payloads ARE vouchable when a rule matches them (a user allowing
+      // `powershell:*` has already decided to trust the wrapper); their
+      // contents are still extracted for the deny side above.
+      let sawExecutable = false;
+      for (const clause of clauses) {
+        const cc = canonicalizeClause(clause, dialect, homeDir);
+        if (cc.unmodeled) return false;
+        if (cc.canonical.length === 0) continue;
+        sawExecutable = true;
+        // Every spelling the command word can expand to must be covered —
+        // vouching for one expansion of r[m] vouches for all of them.
+        for (const form of [cc.canonical, ...(cc.alts ?? [])]) {
+          if (!predicate(form)) return false;
+        }
+      }
+      return sawExecutable;
     },
   };
 }
 
 /** Compiles one rule pattern for one subject kind. */
-function compilePattern(pattern: string, kind: SubjectKind, homeDir: string | undefined): Matcher {
+function compilePattern(
+  pattern: string,
+  kind: SubjectKind,
+  homeDir: string | undefined,
+  dialect: ShellDialect,
+): Matcher {
   if (kind === "url" && pattern.startsWith("domain:")) {
     return plainMatcher(domainPredicate(pattern.slice("domain:".length)));
   }
 
   // Clauses have their call operator stripped before matching, so a pattern
   // that carries one must be stripped identically or it can never match.
-  const source = kind === "command" ? stripCallOperator(pattern) : pattern;
+  let source = kind === "command" ? stripCallOperator(pattern) : pattern;
 
   // Computed from the STRIPPED source: a leading `&` is syntax, not an
   // operator the author wrote to describe a chain, so it must not switch the
   // pattern into whole-line (unsplittable) matching.
   const splittable = kind === "command" && !OPERATOR_CHARS.test(source);
 
+  // Command rules match the canonical (decoded) subject, so the pattern is
+  // decoded with the same word rules — a rule written the way the command is
+  // typed, quotes and all, means the same thing on both sides.
+  if (kind === "command" && splittable) source = dequotePatternSource(source, dialect);
+
   if (source.endsWith(":*")) {
     let prefix = unescapeLiteral(source.slice(0, -2));
     if (kind === "path") prefix = normalizePath(expandHome(prefix, homeDir));
     else if (kind === "command") prefix = prefix.replace(/\s+$/, "");
     const predicate = prefixPredicate(prefix, kind);
-    return kind === "command" ? commandLineMatcher(predicate, splittable) : plainMatcher(predicate);
+    return kind === "command"
+      ? commandLineMatcher(predicate, splittable, dialect, homeDir)
+      : plainMatcher(predicate);
   }
 
   let tokenized = tokenize(source);
   if (kind === "path") tokenized = normalizePath(expandHome(tokenized, homeDir));
   const regex = tokenizedToRegExp(tokenized, kind);
   const predicate: Predicate = (value) => regex.test(value);
-  return kind === "command" ? commandLineMatcher(predicate, splittable) : plainMatcher(predicate);
+  return kind === "command"
+    ? commandLineMatcher(predicate, splittable, dialect, homeDir)
+    : plainMatcher(predicate);
 }
 
 /** Resolves a leading `~` in a path pattern, Claude Code style. */
@@ -650,16 +1331,17 @@ interface ParsedRule {
   /** Lazily compiled per subject kind; there are only four, so this is bounded. */
   compiled: Map<SubjectKind, Matcher>;
   homeDir: string | undefined;
+  dialect: ShellDialect;
 }
 
 /** Splits "Tool(pattern)" into ("Tool", "pattern"); "Tool" alone yields no pattern. */
 const RULE_SHAPE = /^([^()]+?)(?:\((.*)\))?$/;
 
-function parseRule(raw: string, homeDir: string | undefined): ParsedRule {
+function parseRule(raw: string, homeDir: string | undefined, dialect: ShellDialect): ParsedRule {
   const trimmed = raw.trim();
   const match = RULE_SHAPE.exec(trimmed);
   if (!match) {
-    return { raw, toolName: trimmed, pattern: undefined, compiled: new Map(), homeDir };
+    return { raw, toolName: trimmed, pattern: undefined, compiled: new Map(), homeDir, dialect };
   }
   return {
     raw,
@@ -667,13 +1349,14 @@ function parseRule(raw: string, homeDir: string | undefined): ParsedRule {
     pattern: match[2],
     compiled: new Map(),
     homeDir,
+    dialect,
   };
 }
 
 function matcherFor(rule: ParsedRule, kind: SubjectKind): Matcher {
   const cached = rule.compiled.get(kind);
   if (cached) return cached;
-  const built = compilePattern(rule.pattern as string, kind, rule.homeDir);
+  const built = compilePattern(rule.pattern as string, kind, rule.homeDir, rule.dialect);
   rule.compiled.set(kind, built);
   return built;
 }
@@ -694,11 +1377,15 @@ interface ParsedRuleSet {
   ask: ParsedRule[];
 }
 
-function parseRuleSet(rules: PermissionRuleSet, homeDir: string | undefined): ParsedRuleSet {
+function parseRuleSet(
+  rules: PermissionRuleSet,
+  homeDir: string | undefined,
+  dialect: ShellDialect,
+): ParsedRuleSet {
   return {
-    allow: rules.allow.map((r) => parseRule(r, homeDir)),
-    deny: rules.deny.map((r) => parseRule(r, homeDir)),
-    ask: rules.ask.map((r) => parseRule(r, homeDir)),
+    allow: rules.allow.map((r) => parseRule(r, homeDir, dialect)),
+    deny: rules.deny.map((r) => parseRule(r, homeDir, dialect)),
+    ask: rules.ask.map((r) => parseRule(r, homeDir, dialect)),
   };
 }
 
@@ -751,7 +1438,8 @@ export function createEvaluator(
   options: EvaluatorOptions = {},
 ): PermissionEvaluator {
   const homeDir = options.homeDir === undefined ? undefined : normalizePath(options.homeDir);
-  return new Evaluator(parseRuleSet(rules, homeDir), undefined);
+  const dialect = options.shellDialect ?? (process.platform === "win32" ? "powershell" : "bash");
+  return new Evaluator(parseRuleSet(rules, homeDir, dialect), undefined);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

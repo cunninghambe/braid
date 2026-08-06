@@ -6,9 +6,22 @@
  * expected to reuse one ToolContext per session, so this propagates to every
  * subsequent tool call - including path confinement roots for Read/Write/
  * Edit/Glob/Grep - exactly like a real interactive shell's cwd would).
+ *
+ * On Linux, bash runs under a bubblewrap OS-sandbox when a functional `bwrap`
+ * is available (see README "Sandbox (Linux)"). This is the second wall behind
+ * the textual permission matcher: the matcher is a text compare on the command
+ * line and can never be complete, so a sandbox gives the model-run Bash a
+ * mount-namespaced environment where braid's own config and Claude Code's
+ * permission settings are read-only and, on request, the network is gone and
+ * chosen paths are invisible. Absence or failure of bwrap degrades to today's
+ * unsandboxed behavior - never to a broken shell; `braid doctor` reports it.
  */
 import { spawn, execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { ToolContext, ToolHandler, ToolResult } from "../types.js";
+import { loadConfig } from "../config/load.js";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
@@ -69,6 +82,218 @@ function buildWrappedCommand(command: string): string {
     `printf '\\n${CWD_MARKER}%s\\n' "$PWD"`,
     "exit $__braid_exit",
   ].join("\n");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Bubblewrap sandbox (Linux only)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type SandboxMode = "auto" | "off";
+export type SandboxNetwork = "allow" | "deny";
+
+/** Where a `sandbox.hide` path landed: directories become empty tmpfs, files
+ *  are replaced by a /dev/null ro-bind. The caller (plan resolution) does the
+ *  `stat` because this mapping is pure and must stay free of I/O. */
+export interface SandboxHidePath {
+  path: string;
+  isDir: boolean;
+}
+
+/** The effective, fully-resolved sandbox plan for the shell tool. */
+export interface SandboxPlan {
+  mode: SandboxMode;
+  network: SandboxNetwork;
+  /** Absolute, existence-filtered paths layered read-only over the root. */
+  protect: string[];
+  /** Absolute, existence-filtered paths made inaccessible. */
+  hide: SandboxHidePath[];
+}
+
+// Always read-only inside the sandbox: the permission settings and config the
+// model runs under. Protecting them is integrity, not confidentiality — a
+// ro-bind keeps them readable, but a model-driven `Bash` call can no longer
+// rewrite the very rules it runs under (add an allow rule, edit the MCP server
+// registry, ...) regardless of what the textual matcher happens to miss.
+const SANDBOX_PROTECT_BUILTINS: readonly string[] = [
+  "~/.claude/settings.json",
+  "~/.claude/settings.local.json",
+  "$PWD/.claude/settings.json",
+  "$PWD/.claude/settings.local.json",
+  "~/.braid/config.jsonc",
+  "$PWD/braid.config.jsonc",
+  "~/.claude.json",
+];
+
+/** Expand a leading `~` / `$HOME` against the process home. Relative entries
+ *  (no expansion possible) are passed through and filtered later. */
+function expandHome(path: string, home: string): string {
+  if (path === "~" || path === "$HOME") return home;
+  if (path.startsWith("~/")) return join(home, path.slice(2));
+  if (path.startsWith("$HOME/")) return join(home, path.slice("$HOME/".length));
+  return path;
+}
+
+async function exists(p: string): Promise<boolean> {
+  try {
+    await stat(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve the effective sandbox plan for a project, once per process per cwd.
+ *
+ * The shell tool reaches config by resolving the plan itself rather than
+ * receiving it through `ToolContext`: `ToolContext` deliberately carries no
+ * config, and braid loads config once at startup anyway. Failing loudly here
+ * would contradict the cardinal rule (never break a working setup), so the run
+ * path wraps this in try/catch and degrades to the unsandboxed spawn.
+ *
+ * `cwd` defaults to `process.cwd()`; doctor passes the project dir it was
+ * given so its reporting matches what the tool will do.
+ */
+export async function resolveSandboxPlan(cwd?: string): Promise<SandboxPlan> {
+  const projectCwd = cwd ?? process.cwd();
+  if (sandboxPlanCache?.cwd === projectCwd) return sandboxPlanCache.plan;
+  const plan = computeSandboxPlan(projectCwd);
+  sandboxPlanCache = { cwd: projectCwd, plan };
+  return plan;
+}
+
+let sandboxPlanCache: { cwd: string; plan: Promise<SandboxPlan> } | undefined;
+
+async function computeSandboxPlan(projectCwd: string): Promise<SandboxPlan> {
+  const home = homedir();
+  const { config } = await loadConfig(projectCwd);
+  const sandbox = config.sandbox;
+
+  const protect: string[] = [];
+  const seenProtect = new Set<string>();
+  const protectSources = SANDBOX_PROTECT_BUILTINS.map((p) =>
+    p.replace("$PWD", projectCwd),
+  ).concat(sandbox.protect ?? []);
+  for (const raw of protectSources) {
+    const p = expandHome(raw, home);
+    // Nonexistent paths are skipped (they have nothing to protect) so that a
+    // machine without ~/.claude.json does not build a bogus bwrap argument.
+    if (seenProtect.has(p)) continue;
+    if (await exists(p)) {
+      seenProtect.add(p);
+      protect.push(p);
+    }
+  }
+
+  const hide: SandboxHidePath[] = [];
+  const seenHide = new Set<string>();
+  for (const raw of sandbox.hide ?? []) {
+    const p = expandHome(raw, home);
+    if (seenHide.has(p)) continue;
+    let info;
+    try {
+      info = await stat(p);
+    } catch {
+      continue; // nonexistent path: nothing to hide
+    }
+    seenHide.add(p);
+    hide.push({ path: p, isDir: info.isDirectory() });
+  }
+
+  return { mode: sandbox.mode ?? "auto", network: sandbox.network ?? "allow", protect, hide };
+}
+
+/**
+ * Map a resolved plan to bwrap arguments. Pure and synchronous by design: the
+ * caller has already expanded `~` and dropped nonexistent paths, and has
+ * resolved each hide entry to dir-vs-file, so no I/O belongs here and the unit
+ * tests can pin the exact argv.
+ *
+ * Order matters: `--dev-bind / /` establishes the writable root first, then
+ * each later binding for the same mountpoint (ro-bind for protect, tmpfs or
+ * /dev/null for hide) overrides it. `--unshare-net` comes last so it reads as
+ * "with everything above, plus no network". `--die-with-parent` means the
+ * whole subtree dies with braid rather than leaking.
+ */
+export function buildSandboxArgs(opts: {
+  network: SandboxNetwork;
+  protect: string[];
+  hide: SandboxHidePath[];
+}): string[] {
+  const args: string[] = ["--die-with-parent", "--dev-bind", "/", "/"];
+  for (const p of opts.protect) args.push("--ro-bind", p, p);
+  for (const { path, isDir } of opts.hide) {
+    // Directory -> an empty tmpfs (content unreachable); file -> a /dev/null
+    // ro-bind (reads as empty, writes fail). Both make the path reasonably
+    // inaccessible while keeping the mountpoint valid.
+    if (isDir) args.push("--tmpfs", path);
+    else args.push("--ro-bind", "/dev/null", path);
+  }
+  if (opts.network === "deny") args.push("--unshare-net");
+  return args;
+}
+
+/**
+ * Functional bwrap probe, cached per process.
+ *
+ * Presence is not function: Ubuntu ≥23.10 restricts unprivileged user
+ * namespaces via AppArmor, so `which bwrap` can succeed while every sandbox
+ * launch fails immediately. This spawns `bwrap --ro-bind / / /bin/true` — the
+ * same operation the tool relies on — rather than trusting `--version`.
+ */
+export async function probeBwrap(): Promise<boolean> {
+  if (bwrapProbeCache !== undefined) return bwrapProbeCache;
+  bwrapProbeCache = await runBwrapProbe();
+  return bwrapProbeCache;
+}
+
+let bwrapProbeCache: boolean | undefined;
+
+const BWRAP_PROBE_TIMEOUT_MS = 10_000;
+
+function runBwrapProbe(): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const child = spawn("bwrap", ["--ro-bind", "/", "/", "/bin/true"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    const settle = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    // Never let a wedged bwrap hang the probe (and hence the first shell call).
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      settle(false);
+    }, BWRAP_PROBE_TIMEOUT_MS);
+    child.on("error", () => settle(false));
+    child.on("close", (code) => settle(code === 0));
+  });
+}
+
+// Test seams: injected implementations let the spawn-path unit tests drive the
+// probe and plan without a bwrap on the machine. Default is the real code.
+type ProbeImpl = () => Promise<boolean>;
+type PlanImpl = (cwd?: string) => Promise<SandboxPlan>;
+let probeImpl: ProbeImpl | undefined;
+let planImpl: PlanImpl | undefined;
+
+/** @internal test hook — swap the probe for a stub (or restore with undefined). */
+export function setSandboxProbeForTesting(impl?: ProbeImpl): void {
+  probeImpl = impl;
+}
+
+/** @internal test hook — swap the plan resolver for a stub (or restore with undefined). */
+export function setSandboxPlanForTesting(impl?: PlanImpl): void {
+  planImpl = impl;
+}
+
+/** @internal test hook — drop the cached probe result so tests can re-probe. */
+export function resetSandboxProbeCacheForTesting(): void {
+  bwrapProbeCache = undefined;
 }
 
 function killTree(pid: number): void {
@@ -139,8 +364,37 @@ export const shellTool: ToolHandler = {
     const wrapped = buildWrappedCommand(parsed.command);
     const cwd = ctx.cwd;
     const isWindows = process.platform === "win32";
-    const bin = isWindows ? "powershell.exe" : "/bin/bash";
-    const args = isWindows ? ["-NoProfile", "-NonInteractive", "-Command", wrapped] : ["-c", wrapped];
+
+    // Decorate the spawn with bwrap (Linux only) when the plan says to and a
+    // functional bwrap exists. Every failure here — plan resolution throwing,
+    // probe failing or absent, mode "off" — degrades to the unsandboxed spawn
+    // below, preserving today's behavior exactly. The sandbox is a second wall;
+    // it must never become a reason the shell breaks.
+    let bwrapArgs: string[] | undefined;
+    if (!isWindows) {
+      try {
+        const plan = planImpl ? await planImpl() : await resolveSandboxPlan();
+        if (plan.mode !== "off") {
+          const probeOk = probeImpl ? await probeImpl() : await probeBwrap();
+          if (probeOk) {
+            bwrapArgs = buildSandboxArgs({
+              network: plan.network,
+              protect: plan.protect,
+              hide: plan.hide,
+            });
+          }
+        }
+      } catch {
+        // Any sandbox-side failure must be invisible to the shell call.
+      }
+    }
+
+    const bin = isWindows ? "powershell.exe" : bwrapArgs !== undefined ? "bwrap" : "/bin/bash";
+    const args = isWindows
+      ? ["-NoProfile", "-NonInteractive", "-Command", wrapped]
+      : bwrapArgs !== undefined
+        ? [...bwrapArgs, "/bin/bash", "-c", wrapped]
+        : ["-c", wrapped];
 
     return new Promise<ToolResult>((resolve) => {
       const child = spawn(bin, args, {
