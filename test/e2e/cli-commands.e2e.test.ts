@@ -250,9 +250,7 @@ describe("braid skills", () => {
       // The point of this test is that discovery works against a REAL
       // ~/.claude tree; a machine with no skills installed (a CI runner)
       // has nothing real to discover, so there is nothing to assert.
-      t.skip(
-        "no real skills under ~/.claude/skills, ~/.claude/plugins/marketplaces/**, or ~/.braid/skills on this machine",
-      );
+      t.skip();
       return;
     }
     expect(skills.length).toBeGreaterThan(0);
