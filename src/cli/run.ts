@@ -63,22 +63,48 @@ function memoryDir(homeDir: string): string {
  * a convenience. `--dangerously-allow-all` is the one escape hatch, and it is
  * named to be uncomfortable to type.
  */
+/**
+ * The `--dangerously-allow-all` evaluator, at one level of narrowing.
+ *
+ * `granted === undefined` means "nothing dropped yet"; otherwise it is the set
+ * this level may use. Each `intersect` intersects with what it already holds,
+ * so the guarantee — a grant can only shrink — holds at any depth rather than
+ * only on the first hop.
+ */
+function allowAllEvaluator(
+  granted: ReadonlySet<string> | undefined,
+  allowed: string[] | undefined,
+): PermissionEvaluator {
+  const next =
+    allowed === undefined
+      ? granted
+      : granted === undefined
+        ? new Set(allowed)
+        : new Set(allowed.filter((t) => granted.has(t)));
+
+  return {
+    check: (tool: string) =>
+      next === undefined || next.has(tool)
+        ? { verdict: "allow", rule: "--dangerously-allow-all" }
+        : { verdict: "deny", reason: `tool "${tool}" not granted to this sub-agent` },
+    intersect: (further: string[] | undefined) => allowAllEvaluator(next, further),
+  };
+}
+
 function applyCliPermissions(base: PermissionEvaluator, args: ParsedArgs): PermissionEvaluator {
   if (args.allowAll) {
     return {
       check: () => ({ verdict: "allow", rule: "--dangerously-allow-all" }),
-      intersect(allowed: string[] | undefined) {
-        // Even in allow-all mode, a child's tool grant must still narrow.
-        if (!allowed) return this;
-        const set = new Set(allowed);
-        return {
-          check: (tool: string) =>
-            set.has(tool)
-              ? { verdict: "allow" as const, rule: "--dangerously-allow-all" }
-              : { verdict: "deny" as const, reason: `tool "${tool}" not granted to this sub-agent` },
-          intersect: (next: string[] | undefined) => applyCliPermissions(base, args).intersect(next),
-        };
-      },
+      // Even in allow-all mode, a child's tool grant must only ever narrow.
+      //
+      // This has to compose across levels, not just one hop: the earlier
+      // version re-derived each nested `intersect` from `base`, discarding the
+      // set this level had already narrowed to, so a grandchild could ask for
+      // a tool its parent had dropped and get it. Nothing exploited that today
+      // only because the broker independently clamps a child's tools to the
+      // parent's — but a permission object whose safety depends on a caller
+      // remembering to clamp is not one.
+      intersect: (allowed: string[] | undefined) => allowAllEvaluator(undefined, allowed),
     };
   }
 
