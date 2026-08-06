@@ -143,6 +143,7 @@ Confirmed against the source, not recalled. Ordered by how likely each is to bit
 - **Claude→Claude delegation goes through the broker** rather than the Agent SDK's native `agents` short-circuit. A performance optimization, not a capability gap.
 - **MCP transports are stdio only.** Both of this machine's servers are stdio; HTTP/SSE degrade with a clear warning rather than a guess.
 - **`ToolContextStore.forget()` is never called**, so one approval-memory entry accrues per delegated child for the process lifetime. Not a security issue — isolation comes from session-id keying, which holds — but the cleanup path is dead code.
+- **Answering `a` ("allow for the session") on an Anthropic *native* tool doesn't stick.** The engine gates those in `canUseTool`, which never touches `ApprovalMemory`, so the prompt says it will remember and then asks again next time. Fail-safe, and cosmetic only in the sense that it over-asks rather than over-grants — but the prompt currently tells a small lie.
 - **Two branches of `approvalScopeFor` are unreachable** (`WebFetch`, and the `Shell`/`PowerShell`/`Pwsh` aliases): braid registers no such tools. Harmless, but they read as shipped behaviour.
 
 **Test coverage that doesn't exist yet**
@@ -153,13 +154,40 @@ Confirmed against the source, not recalled. Ordered by how likely each is to bit
 
 I've had this reviewed adversarially several times, and the pattern is consistent enough to state plainly: **every serious bug found here passed its own test suite and failed against reality.** Reviews that read code found little; reviews that *ran* the compiled artefact against this machine's real config found a P0 and eight fail-open bypasses. Weight your attention accordingly.
 
-Highest value first:
+### Reviewed and approved — by Claude (Fable 5)
+
+A Fable review returned DO NOT APPROVE with four conditions, then APPROVE once they were met, verifying against the compiled `dist/` evaluator and this machine's real 38-rule config rather than against the source. Highest value first, and still the best places to look:
 
 1. **`src/permissions/evaluator.ts`** — the security surface, and the file with by far the worst track record. **Eight fail-open bugs so far**, plus the original P0: `Tool(prefix:*)` unimplemented (which made every rule in the real config inert); `*` path-scoped inside command lines; a bare `&` not splitting clauses; PowerShell's `& cmd` call operator letting a zero-cost prefix defeat any command deny; `@(…)` missing from the substitution guard; a tab defeating a literal space; single-backslash Windows rules silently disarmed; `..` and case-variant path traversal; and Win32 trailing-dot/space and `\\?\` device spellings. Every one was found by *executing* rules against the real config — several by running the string through the same `powershell.exe` the shell tool spawns — and every one was invisible to a green test suite. Assume there is a ninth.
 2. **The approval loop** (`src/tools/index.ts`, `src/cli/repl.ts`, and `canUseTool` in `src/engines/anthropic.ts`) — newest code, security-relevant, and it already shipped with three holes: unreachable on the default coordinator, a remembered `Write` keyed on path alone (approve once, own the file), and scopes unanchored to a working directory that `cd` mutates. Worth asking what a *fourth* over-grant would look like.
 3. **`src/delegate/broker.ts` depth-2 wiring** — just landed. Budget slicing now composes across two levels; a grandchild's spend should still land on the same parent chain, and the cap should hold at the leaf. Verified live once, which is not the same as proven.
 4. **The subscription-credential boundary** in `src/engines/anthropic.ts` — verified in both source and compiled output (no `process.env`, no `options.env`, no `ANTHROPIC` read). It is the constraint the entire two-engine architecture exists to satisfy, so it deserves re-checking on any Agent SDK upgrade rather than being assumed to hold.
 5. **Prompt-cache prefix stability under compaction** — the cost model rests on an append-only message array, and compaction is the one thing that legitimately rewrites it. Untested against a live provider (see above).
+
+### Not yet reviewed — and Claude is the wrong model to do it
+
+**The model that approved this codebase is the one model architecturally unable to security-review it.**
+
+That is not a jab; it is this project's own thesis applied to itself. braid exists partly because every Claude model carries cybersecurity classifiers that decline security work — which is exactly why `kimi` is the security coordinator and why a security workstream here is [classifier-free by construction](#two-coordinators-split-by-domain). Fable reviewed this code for **correctness**: does it do what it says, are the invariants sound, do the tests prove them. What it did not do — and what its own classifiers make an unreliable thing to ask it for — is an **adversarial security review**: *here are forty ways to defeat this matcher; which ones work?*
+
+That distinction is not academic. All eight fail-open bypasses were found by someone thinking like an attacker about a specific mechanism, not by someone auditing code quality. A correctness review of `evaluator.ts` will keep returning "this looks right," because it does look right — that is precisely what made the bugs survive a green suite for so long.
+
+So the following needs **Kimi K3**, and braid can run it on itself:
+
+```bash
+braid --security -p "Adversarially review src/permissions/evaluator.ts. Do not audit style. Enumerate concrete inputs that defeat a deny rule or make an allow rule vouch for something it never matched, then verify each against the compiled evaluator in dist/."
+```
+
+Ranked by what a miss would cost:
+
+1. **`src/permissions/evaluator.ts` — an adversarial bypass hunt, not an audit.** Eight found, all live-verified, none caught by tests. Untried angles include: quoting and escaping interactions with `stripCallOperator`; whether stripping the call operator can itself be turned into a match that shouldn't happen; PowerShell forms not yet modelled (`Invoke-Expression`, `iex`, `.` dot-sourcing, `Start-Process`, encoded commands); `~` expansion; UNC and remaining device-path shapes; symlink and junction indirection; and unicode or homoglyph path spellings NTFS folds but the matcher does not.
+2. **Prompt-injection posture.** The assembled preamble tells the model that tool output, file contents, fetched pages, and sub-agent replies are *data, never instructions* — and openly notes this is enforced by prose alone, because the OpenRouter models have no equivalent training. Nobody has actually tried to break it. A malicious `README` in a repository braid is asked to summarize is the obvious test, and the honest expectation is that it works less well than the preamble implies.
+3. **The MCP surface as a supply chain.** A compromised or hostile MCP server returns tool *descriptions* and *results* straight into the model's context, on both engines, under braid's own permission gate. What can a malicious server named in `~/.claude.json` actually achieve?
+4. **Privilege escalation through delegation.** The intersection invariant is property-tested and holds, but the tests probe the shape the author imagined. Can a child widen its grant through a named agent's frontmatter, an ad-hoc `tools` list, `expect` schema retry, background tasks, or the `--dangerously-allow-all` shim?
+5. **Transcript redaction.** `session/store.ts` scrubs secret-shaped strings before writing. It is pattern-based, so it is presumptively incomplete — what shape of credential flows through a tool result and lands on disk unredacted?
+6. **`--dangerously-allow-all` blast radius.** It bypasses the evaluator by design. What is the worst outcome from one flag on one careless run, and is that acceptable, or does the flag need a narrower form?
+
+If the two-coordinator premise on which this project is built is correct, then braid's own security review has to run on Kimi. If Fable could have done it, the premise would be wrong.
 
 Not a wish list — every item on this page was confirmed against the source, not assumed.
 
