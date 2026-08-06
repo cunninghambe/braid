@@ -19,12 +19,16 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentEvent,
   AgentSession,
+  ApprovalDecision,
+  ApprovalFn,
+  ApprovalRequest,
   PermissionDecision,
   PermissionEvaluator,
   ResolvedModel,
   SessionOpts,
   ToolDefinition,
 } from "../types.js";
+import { ApprovalMemory, approvalScopeFor } from "../tools/index.js";
 import type { ToolInvocation } from "./openrouter.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -739,6 +743,151 @@ describe("permissions", () => {
     const result = (await check("Read", {})) as { behavior: string; message: string };
     expect(result.behavior).toBe("deny");
     expect(result.message).toContain("evaluator exploded");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Approval memory — `a` answers stick on the tools this engine gates itself
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("approval memory", () => {
+  interface ApprovalGateOptions {
+    permissions: PermissionEvaluator;
+    requestApproval?: ApprovalFn;
+    memory?: ApprovalMemory;
+  }
+
+  /**
+   * Start a session wired with the given approver and per-session
+   * ApprovalMemory, and expose the `canUseTool` gate the engine handed the SDK
+   * — the gate native-tool prompts actually go through.
+   */
+  async function approvalGate(
+    opts: ApprovalGateOptions,
+  ): Promise<{
+    check: (tool: string, input: Record<string, unknown>) => Promise<unknown>;
+    prompts: ApprovalRequest[];
+    memory: ApprovalMemory;
+  }> {
+    const memory = opts.memory ?? new ApprovalMemory();
+    const prompts: ApprovalRequest[] = [];
+    const approve: ApprovalFn =
+      opts.requestApproval ??
+      (async (request: ApprovalRequest): Promise<ApprovalDecision> => {
+        prompts.push(request);
+        return { granted: true, remember: "session" };
+      });
+
+    script([assistantMsg([{ type: "text", text: "ok" }], { stopReason: "end_turn" }), resultMsg()]);
+    const session = await startSession(
+      { permissions: opts.permissions, requestApproval: approve },
+      { approvalMemory: (sessionId: string) => memory },
+    );
+    await collect(session);
+    const q = created[0];
+    if (!q) throw new Error("no query created");
+    const check = q.options["canUseTool"];
+    if (typeof check !== "function") throw new Error("canUseTool was not passed to the SDK");
+    return {
+      check: check as (tool: string, input: Record<string, unknown>) => Promise<unknown>,
+      prompts,
+      memory,
+    };
+  }
+
+  it("an `a` on a native-tool prompt short-circuits the next identical call", async () => {
+    const { check, prompts, memory } = await approvalGate({
+      permissions: evaluator(() => ({ verdict: "ask", rule: "Bash(*)" })),
+    });
+    const input = { command: "git push --force" };
+
+    await expect(check("Bash", input)).resolves.toEqual({
+      behavior: "allow",
+      updatedInput: input,
+    });
+    // The second, identical call must not re-prompt — the engine remembered it.
+    await expect(check("Bash", input)).resolves.toEqual({
+      behavior: "allow",
+      updatedInput: input,
+    });
+    expect(prompts).toHaveLength(1);
+    // The remembered scope is the one the shared runtime would also recognise
+    // (same approvalScopeFor, same cwd anchor).
+    expect(memory.has(approvalScopeFor("Bash", input, undefined, "C:/work/braid"))).toBe(true);
+  });
+
+  it("a different command still prompts", async () => {
+    const { check, prompts } = await approvalGate({
+      permissions: evaluator(() => ({ verdict: "ask", rule: "Bash(*)" })),
+    });
+
+    await check("Bash", { command: "git push --force" });
+    await check("Bash", { command: "git status" });
+    // The first was remembered; the second is a different command and must ask.
+    expect(prompts).toHaveLength(2);
+  });
+
+  it("a remember-answer is a one-shot grant when the approver does not ask to remember", async () => {
+    const { check, prompts } = await approvalGate({
+      permissions: evaluator(() => ({ verdict: "ask", rule: "Bash(*)" })),
+      requestApproval: async (request: ApprovalRequest): Promise<ApprovalDecision> => {
+        prompts.push(request);
+        return { granted: true };
+      },
+    });
+    const input = { command: "git status" };
+
+    await expect(check("Bash", input)).resolves.toEqual({
+      behavior: "allow",
+      updatedInput: input,
+    });
+    await expect(check("Bash", input)).resolves.toEqual({
+      behavior: "allow",
+      updatedInput: input,
+    });
+    // Only `remember: "session"` sticks; a bare grant prompts again.
+    expect(prompts).toHaveLength(2);
+  });
+
+  it("a deny rule still denies even with a remembered approval", async () => {
+    // A previous `a` granted this exact call; the rule then changed. Memory is
+    // consulted only for `ask` verdicts — a deny answers first, always.
+    const remembered = new ApprovalMemory();
+    const doomed = { command: "rm -rf /" };
+    remembered.remember(approvalScopeFor("Bash", doomed, undefined, "C:/work/braid"));
+
+    const { check, prompts } = await approvalGate({
+      permissions: evaluator(() => ({ verdict: "deny", rule: "Bash(rm *)" })),
+      memory: remembered,
+      requestApproval: async (): Promise<ApprovalDecision> => {
+        throw new Error("a deny must never reach the approver");
+      },
+    });
+
+    const result = (await check("Bash", doomed)) as { behavior: string; message: string };
+    expect(result.behavior).toBe("deny");
+    expect(result.message).toContain("Bash(rm *)");
+    expect(prompts).toHaveLength(0);
+  });
+
+  it("a remembered approval allows without any approver attached", async () => {
+    // Headless/delegated sessions have no approver. A call the human already
+    // answered earlier in this session must stay allowed — the shared runtime
+    // treats a memory hit the same way.
+    const remembered = new ApprovalMemory();
+    const input = { command: "git pull" };
+    remembered.remember(approvalScopeFor("Bash", input, undefined, "C:/work/braid"));
+
+    const { check } = await approvalGate({
+      permissions: evaluator(() => ({ verdict: "ask", rule: "Bash(*)" })),
+      memory: remembered,
+      requestApproval: undefined,
+    });
+
+    await expect(check("Bash", input)).resolves.toEqual({
+      behavior: "allow",
+      updatedInput: input,
+    });
   });
 });
 
