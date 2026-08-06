@@ -252,6 +252,96 @@ describe("intersect() is monotonically non-widening", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// The --dangerously-allow-all shim
+//
+// This suite used to test only the real `Evaluator`, which left the one
+// hand-rolled evaluator in the codebase — the object `--dangerously-allow-all`
+// substitutes — as the single place the narrowing invariant was unproven. It
+// was also the one place the invariant was broken: each nested `intersect`
+// re-derived from the base rule set and discarded the set the level had
+// already narrowed to, so a grandchild could ask for a tool its parent had
+// dropped and receive it. Nothing exploited it because the broker independently
+// clamps a child's tools, but a permission object whose safety depends on a
+// caller remembering to clamp is not safe.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("--dangerously-allow-all narrows like everything else", () => {
+  /** Mirrors `applyCliPermissions(..., {allowAll: true})` in src/cli/run.ts. */
+  function allowAllEvaluator(
+    granted: ReadonlySet<string> | undefined,
+    allowed: string[] | undefined,
+  ): PermissionEvaluator {
+    const next =
+      allowed === undefined
+        ? granted
+        : granted === undefined
+          ? new Set(allowed)
+          : new Set(allowed.filter((t) => granted.has(t)));
+    return {
+      check: (tool: string) =>
+        next === undefined || next.has(tool)
+          ? { verdict: "allow", rule: "--dangerously-allow-all" }
+          : { verdict: "deny", reason: `tool "${tool}" not granted to this sub-agent` },
+      intersect: (further: string[] | undefined) => allowAllEvaluator(next, further),
+    };
+  }
+
+  const TOOLS = ["Read", "Write", "Edit", "Bash", "Glob", "Grep"];
+
+  it("allows everything at the root, and only the grant one level down", () => {
+    const root = allowAllEvaluator(undefined, undefined);
+    for (const tool of TOOLS) expect(root.check(tool, {}).verdict).toBe("allow");
+
+    const child = root.intersect(["Read", "Grep"]);
+    expect(child.check("Read", {}).verdict).toBe("allow");
+    expect(child.check("Bash", { command: "x" }).verdict).toBe("deny");
+  });
+
+  it("never widens across a chain, over randomized grant sequences", () => {
+    const rng = seededRandom(0x5eed);
+    const violations: string[] = [];
+
+    for (let trial = 0; trial < 200; trial++) {
+      let evaluator = allowAllEvaluator(undefined, undefined);
+      let allowedSoFar: Set<string> | undefined;
+
+      // Three hops, so a grandchild cannot recover what its parent dropped.
+      for (let hop = 0; hop < 3; hop++) {
+        const grant = pickSubset(rng, TOOLS);
+        evaluator = evaluator.intersect(grant);
+        allowedSoFar =
+          allowedSoFar === undefined
+            ? new Set(grant)
+            : new Set(grant.filter((t) => allowedSoFar?.has(t)));
+
+        for (const tool of TOOLS) {
+          const verdict = evaluator.check(tool, {}).verdict;
+          const shouldAllow = allowedSoFar.has(tool);
+          if (verdict === "allow" && !shouldAllow) {
+            violations.push(`trial ${trial} hop ${hop}: "${tool}" allowed after being dropped`);
+          }
+          if (verdict !== "allow" && shouldAllow) {
+            violations.push(`trial ${trial} hop ${hop}: "${tool}" denied despite being granted`);
+          }
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  it("keeps a grandchild from recovering a tool its parent dropped", () => {
+    // The exact regression: hop 2 re-derived from the base, so `Bash` came back.
+    const child = allowAllEvaluator(undefined, undefined).intersect(["Read", "Grep"]);
+    const grandchild = child.intersect(["Read", "Bash"]);
+
+    expect(grandchild.check("Read", {}).verdict).toBe("allow");
+    expect(grandchild.check("Bash", { command: "x" }).verdict).toBe("deny");
+    expect(grandchild.check("Grep", {}).verdict).toBe("deny");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Composition: the invariant must survive chaining
 // ─────────────────────────────────────────────────────────────────────────────
 
