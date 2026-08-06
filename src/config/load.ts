@@ -228,4 +228,37 @@ function validateConfig(config: BraidConfig, warnings: string[]): void {
   if (config.taintGating !== undefined && typeof config.taintGating !== "boolean") {
     warnings.push(`taintGating: expected a boolean, got ${JSON.stringify(config.taintGating)}`);
   }
+
+  // Compaction tuning. Unlike the scalar checks above (which preserve the bad
+  // value for `doctor` to report), a bad `context` value is forwarded straight
+  // into the OpenRouter engine, so this level must warn AND drop the field —
+  // otherwise e.g. `compactAtFraction: 1.5` sails past the engine's per-field
+  // `positive()` guard and breaks the compaction budget math. Fractions must be
+  // in [0, 1], counts positive integers, the switch a boolean.
+  const context = config.context;
+  if (context === undefined) {
+    // nothing configured — engine defaults apply
+  } else if (typeof context !== "object" || context === null || Array.isArray(context)) {
+    warnings.push(`context: expected an object of compaction-tuning fields, got ${JSON.stringify(context)}; ignoring`);
+    delete (config as Partial<BraidConfig>).context;
+  } else {
+    for (const key of ["compactAtFraction", "microcompactAtFraction", "tailFraction", "minReclaimFraction"] as const) {
+      const value = context[key];
+      if (value !== undefined && !(typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1)) {
+        warnings.push(`context.${key}: expected a number in [0, 1], got ${JSON.stringify(value)}; ignoring`);
+        delete context[key];
+      }
+    }
+    for (const key of ["keepRecentToolResults", "keepRecentTurns", "keepRecentMessages"] as const) {
+      const value = context[key];
+      if (value !== undefined && !(typeof value === "number" && Number.isInteger(value) && value > 0)) {
+        warnings.push(`context.${key}: expected a positive integer, got ${JSON.stringify(value)}; ignoring`);
+        delete context[key];
+      }
+    }
+    if (context.compactOnOverflow !== undefined && typeof context.compactOnOverflow !== "boolean") {
+      warnings.push(`context.compactOnOverflow: expected a boolean, got ${JSON.stringify(context.compactOnOverflow)}; ignoring`);
+      delete context.compactOnOverflow;
+    }
+  }
 }

@@ -108,4 +108,18 @@ export const defaultConfig: BraidConfig = {
     hide: [],
   },
   mcp: { enabled: true, deferLoadingAbove: 40 }, // §6.13 default
+  // Context-management tuning (SPEC §6.3). These mirror the OpenRouter engine's
+  // own defaults (src/engines/openrouter.ts) so the config's low-precedence
+  // layer says the same thing as "unset" — a user layer can tune compaction
+  // without re-deriving what the engine would otherwise imply.
+  context: {
+    compactAtFraction: 0.8,
+    microcompactAtFraction: 0.6,
+    tailFraction: 0.3,
+    minReclaimFraction: 0.05,
+    keepRecentToolResults: 3,
+    keepRecentTurns: 2,
+    keepRecentMessages: 8,
+    compactOnOverflow: true,
+  },
 };

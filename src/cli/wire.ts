@@ -39,6 +39,12 @@ export interface Harness {
   mcp?: McpRegistry;
   /** Per-session tool contexts; also where a session's broker and approver are attached. */
   contexts: ToolContextStore;
+  /**
+   * The shared tool runtime every engine is built on. Exposed so a resumable
+   * engine replacement shares the very same closure — including its taint
+   * flags — rather than building a fresh one that would amputate the gate.
+   */
+  runTool: RunToolFn;
   /** Everything non-fatal that happened while assembling the harness. */
   warnings: string[];
   dispose(): Promise<void>;
@@ -253,8 +259,16 @@ export async function buildHarness(opts: BuildHarnessOptions): Promise<Harness> 
         homeDir: opts.homeDir,
         deferLoadingAbove: config.mcp.deferLoadingAbove,
       });
+      // Snapshot how many config-stage warnings existed before the connects
+      // below: `toolHandlers()` appends the connect-stage warnings (server
+      // failures, tool-description drift from pins) to the SAME live array,
+      // so a pre-call spread would silently drop them from the harness report.
+      const mcpWarningsAtSnapshot = mcp.warnings.length;
       warnings.push(...mcp.warnings);
       tools.push(...(await mcp.toolHandlers()));
+      if (mcp.warnings.length > mcpWarningsAtSnapshot) {
+        warnings.push(...mcp.warnings.slice(mcpWarningsAtSnapshot));
+      }
     } catch (e) {
       // MCP is additive: a broken server must never prevent the harness from
       // running with its built-in tools.
@@ -272,7 +286,13 @@ export async function buildHarness(opts: BuildHarnessOptions): Promise<Harness> 
 
   const engines = createEngineRegistry({
     runTool,
-    openrouter: { apiKeyEnv: config.openrouter.apiKeyEnv },
+    openrouter: {
+      apiKeyEnv: config.openrouter.apiKeyEnv,
+      // Compaction tuning flows straight through to the engine's ContextOptions;
+      // unset fields fall back to the engine's own defaults (load.ts validation
+      // ensures what lands here is in the sane ranges).
+      context: config.context,
+    },
     // The Anthropic engine drives the locally installed `claude` CLI through
     // the Agent SDK. Braid passes no credentials here and never sets the
     // subprocess environment — the CLI inherits the ambient one and uses
@@ -306,6 +326,7 @@ export async function buildHarness(opts: BuildHarnessOptions): Promise<Harness> 
     tools,
     mcp,
     contexts: store,
+    runTool,
     warnings,
     async dispose() {
       await mcp?.dispose();

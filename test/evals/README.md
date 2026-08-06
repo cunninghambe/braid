@@ -6,7 +6,10 @@ Two advisory eval suites, both opt-in and both cheap when live.
   asserting the exact `Skill` the model invoked (from the session transcript).
 - `routing.eval.test.ts` — ~6 task descriptions through the default
   coordinator, recording which pool model each was delegated to. A drift
-  report, not pass/fail.
+  report, not pass/fail. The default coordinator (`fable`) is a subscription
+  model the local `claude` CLI must be logged into; on hosts with only an
+  OpenRouter key the harness probes it and falls back to the `flash`
+  coordinator (`BRAID_EVAL_COORDINATOR` overrides the choice).
 
 Run the live half when a key exists:
 
