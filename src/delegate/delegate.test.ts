@@ -8,7 +8,9 @@
  * limits, and above all the failure contract — not any provider's wire format.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   createBroker,
@@ -215,6 +217,8 @@ interface DepsOverrides {
   onUsage?: (record: UsageRecord) => void;
   /** Records the brokers the broker registers for its own children. */
   attachDelegate?: (sessionId: string, delegate: DelegateFn) => void;
+  /** Records the completed child ids the broker retires from the store. */
+  forgetDelegate?: (sessionId: string) => void;
 }
 
 function makeDeps(o: DepsOverrides = {}): BrokerDeps {
@@ -250,6 +254,7 @@ function makeDeps(o: DepsOverrides = {}): BrokerDeps {
   if (o.newTaskId) deps.newTaskId = o.newTaskId;
   if (o.onUsage) deps.onUsage = o.onUsage;
   if (o.attachDelegate) deps.attachDelegate = o.attachDelegate;
+  if (o.forgetDelegate) deps.forgetDelegate = o.forgetDelegate;
   return deps;
 }
 
@@ -1028,7 +1033,7 @@ describe("background redemption through attachDelegate", () => {
     const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")], newTaskId: () => "task-1" }));
     const store = new ToolContextStore("/repo", PERMS);
     store.attachDelegate("parent-1", broker.delegate);
-    const runTool = createRunTool(() => [createDelegateTool()], store, { homeDir: "/repo" });
+    const runTool = createRunTool(() => [createDelegateTool()], store, { homeDir: join(tmpdir(), "braid-delegate-test-nohome") });
     return { gate, broker, runTool };
   }
 
@@ -1070,7 +1075,7 @@ describe("background redemption through attachDelegate", () => {
     const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")], newTaskId: () => "task-9" }));
     const store = new ToolContextStore("/repo", PERMS);
     store.attachDelegate("parent-1", broker.delegate);
-    const runTool = createRunTool(() => [createDelegateTool()], store, { homeDir: "/repo" });
+    const runTool = createRunTool(() => [createDelegateTool()], store, { homeDir: join(tmpdir(), "braid-delegate-test-nohome") });
 
     await broker.delegate({ model: "flash", prompt: "x", background: true });
     gate.release();
@@ -1081,6 +1086,114 @@ describe("background redemption through attachDelegate", () => {
     expect(redeemed.output).toContain("provider 500");
     expect(redeemed.meta?.["taskId"]).toBe("task-9");
     expect(redeemed.meta?.["errorCode"]).toBe("internal");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Child context retirement — forget() on completion
+//
+// `ToolContextStore.forget` exists to prune a session's entry once that
+// session is over, but with no caller it was dead code: one approval-memory
+// entry accrued per delegated child for the process lifetime. The broker is
+// the component that knows when a child settles, so it announces it through
+// `deps.forgetDelegate`, and the composition root answers by deleting that
+// child from the store. These tests exercise that glue (broker ->
+// forgetDelegate -> store) rather than hand-cleaning a context, and pin the
+// two properties that matter: a completing child is retired, and a child
+// still running is not.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("child context retirement", () => {
+  const PERMS = createEvaluator({ allow: PARENT_TOOLS.map((t) => t.name), deny: [], ask: [] });
+
+  function invocation(sessionId: string): ToolInvocation {
+    return {
+      toolCallId: "call-x",
+      sessionRef: { sessionId, projectHash: "proj" },
+      cwd: "/repo",
+      depth: 1,
+      permissions: PERMS,
+      abortSignal: new AbortController().signal,
+    };
+  }
+
+  /** One broker per child (maxDepth: 2 so attachDelegate fires), wired to a
+   *  real store through the same injection points the composition root uses. */
+  function harness(o: { engines: Engine[]; newTaskId?: () => string }) {
+    const store = new ToolContextStore("/repo", PERMS);
+    const broker = createBroker(
+      makeDeps({
+        engines: o.engines,
+        attachDelegate: (id, delegate) => store.attachDelegate(id, delegate),
+        forgetDelegate: (id) => store.forget(id),
+        ...(o.newTaskId ? { newTaskId: o.newTaskId } : {}),
+      }),
+    );
+    store.attachDelegate("parent-1", broker.delegate);
+    return { broker, store };
+  }
+
+  it("forgets a completed foreground child: no forget while it runs, its id retired the moment it settles", async () => {
+    const gate = deferred();
+    const or = new FakeEngine("openrouter", {
+      flash: { turns: [[done("did it")]], onStart: () => gate.promise },
+    });
+    const { broker, store } = harness({ engines: [or, new FakeEngine("anthropic")] });
+    const forgetSpy = vi.spyOn(store, "forget");
+
+    const childId = "child-flash-1";
+    const running = broker.delegate({ model: "flash", prompt: "work" });
+    await tick();
+
+    // A session that has started but not settled must keep its store entry.
+    expect(store.for(invocation(childId)).sessionRef.sessionId).toBe(childId);
+    expect(forgetSpy).not.toHaveBeenCalled();
+
+    // A remembered approval, recorded while the child was alive.
+    const memo = store.approvalMemory(childId);
+
+    gate.release();
+    const result = await running;
+    expect(result.ok).toBe(true);
+    await tick();
+
+    // The child id was the one retired…
+    expect(forgetSpy).toHaveBeenCalledWith(childId);
+    // …and the store is clean: a fresh context carries no broker, and the
+    // approval memory is a new set, not the one the child recorded.
+    expect(store.for(invocation(childId)).delegate).toBeUndefined();
+    expect(store.approvalMemory(childId)).not.toBe(memo);
+  });
+
+  it("does not forget a still-running background child; forgets it once it settles", async () => {
+    const gate = deferred();
+    const or = new FakeEngine("openrouter", {
+      flash: { turns: [[done("late")]], onStart: () => gate.promise },
+    });
+    const { broker, store } = harness({ engines: [or, new FakeEngine("anthropic")], newTaskId: () => "task-1" });
+    const forgetSpy = vi.spyOn(store, "forget");
+
+    const ack = await broker.delegate({ model: "flash", prompt: "x", background: true });
+    expect(ack.ok).toBe(true);
+
+    // The background child is running and its context must survive.
+    store.for(invocation("child-flash-1"));
+    expect(forgetSpy).not.toHaveBeenCalled();
+
+    gate.release();
+    const settled = await broker.awaitTask("task-1");
+    expect(settled.ok).toBe(true);
+
+    expect(forgetSpy).toHaveBeenCalledWith("child-flash-1");
+    expect(store.for(invocation("child-flash-1")).delegate).toBeUndefined();
+  });
+
+  it("forgetting an unknown session id is a no-op", async () => {
+    const { store } = harness({ engines: [new FakeEngine("openrouter"), new FakeEngine("anthropic")] });
+
+    expect(() => store.forget("no-such-child")).not.toThrow();
+    // A later `for` under that id still works — nothing was left half-deleted.
+    expect(store.for(invocation("no-such-child")).sessionRef.sessionId).toBe("no-such-child");
   });
 });
 
@@ -1528,7 +1641,7 @@ describe("delegation edges", () => {
     // where the engine hands it over.
     const store = new ToolContextStore("/repo", PERMS);
     store.attachDelegate("parent-1", broker.delegate);
-    const runTool = createRunTool(() => [createDelegateTool()], store, { homeDir: "/repo" });
+    const runTool = createRunTool(() => [createDelegateTool()], store, { homeDir: join(tmpdir(), "braid-delegate-test-nohome") });
 
     const res = await runTool("Delegate", { model: "flash", prompt: "do it" }, invocation("call_abc"));
 
@@ -1557,7 +1670,7 @@ describe("delegation edges", () => {
     );
     const store = new ToolContextStore("/repo", PERMS);
     store.attachDelegate("parent-1", broker.delegate);
-    const runTool = createRunTool(() => [createDelegateTool()], store, { homeDir: "/repo" });
+    const runTool = createRunTool(() => [createDelegateTool()], store, { homeDir: join(tmpdir(), "braid-delegate-test-nohome") });
 
     await runTool("Delegate", { model: "flash", prompt: "one" }, invocation("call_1"));
     await runTool("Delegate", { model: "flash", prompt: "two" }, invocation("call_2"));

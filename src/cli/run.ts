@@ -700,6 +700,9 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
           ...(budget ? { budget } : {}),
           onUsage: (record) => void appendUsage(record, home),
           attachDelegate: (id, delegate) => harness.contexts.attachDelegate(id, delegate),
+          // Lest a child's registry entry outlive it: the store is keyed by
+          // session id and the broker knows when each child settles.
+          forgetDelegate: (id) => harness.contexts.forget(id),
         });
 
       return await startRepl({
@@ -820,6 +823,9 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
       // can delegate too. Without it `delegation.maxDepth` is capped at 1 in
       // practice regardless of its configured value.
       attachDelegate: (id, delegate) => harness.contexts.attachDelegate(id, delegate),
+      // A child's store entry (broker registration, cached cwd, remembered
+      // approvals) must not outlive the child; called the moment it settles.
+      forgetDelegate: (id) => harness.contexts.forget(id),
     });
 
     // Attach the broker under the ENGINE's session id, not braid's: tool

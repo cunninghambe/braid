@@ -37,6 +37,12 @@
  *    `./openrouter.js` import is `import type` — erased at compile time, so the
  *    OpenRouter engine is never loaded on this path; it exists so `RunToolFn`
  *    has exactly one definition rather than two that must be kept in sync.
+ *    `approvalScopeFor`/`ApprovalMemory` from `../tools/index.js` are the one
+ *    sanctioned RUNTIME import: remembered approvals are a `tools/` concept,
+ *    `tools/` never imports `engines/` so there is no cycle to hide, and
+ *    already-duplicating the scope algorithm here would let the engine's gate
+ *    and the shared runtime's gate drift apart — two versions of "what exactly
+ *    did the human say yes to" is a worse failure than the coupling.
  *
  * ── Injected tools (SPEC §6.2, §6.13) ───────────────────────────────────────
  *
@@ -167,6 +173,10 @@ import type {
 } from "../types.js";
 // Type-only: erased at compile time, so this never loads the OpenRouter engine.
 import type { RunToolFn, ToolInvocation } from "./openrouter.js";
+// The one sanctioned runtime import from a sibling module (module header):
+// remembered approvals are a tools/ concept, and the scope must be the very
+// one the shared runtime uses or the two gates drift apart.
+import { approvalScopeFor, type ApprovalMemory } from "../tools/index.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Injected dependencies
@@ -233,6 +243,25 @@ export interface AnthropicEngineDeps {
    * connection braid does not own. Braid proxies them instead (module header).
    */
   isNativeTool?: (name: string) => boolean;
+  /**
+   * How a session's remembered approvals are consulted.
+   *
+   * `canUseTool` gates the CLI's NATIVE tools here, before `runTool` — so the
+   * approval loop in the shared runtime never sees them, and without this the
+   * `a` answer would be lost (the prompt said it would remember, then asked
+   * again next time). This reads the session's ONE `ApprovalMemory`, the same
+   * instance the shared runtime writes through (see `ToolContextStore`), so a
+   * remembered grant is one set whether it was given on a native tool or an
+   * injected one.
+   *
+   * Keyed by session id because the id can reconcile mid-turn (the CLI reports
+   * the id it actually used) and the memory is per-session by construction.
+   * Absent — headless, delegated child, daemon — the engine behaves exactly as
+   * before: `ask` prompts when an approver exists, denies otherwise.
+   *
+   * See `ApprovalMemory`/`approvalScopeFor` in `src/tools/index.js`.
+   */
+  approvalMemory?: (sessionId: string) => ApprovalMemory;
   /**
    * Name of the in-process MCP server carrying braid's own injected tools
    * (`Delegate` and friends). Becomes the `mcp__<name>__<tool>` prefix Claude
@@ -1049,11 +1078,30 @@ class AnthropicSession implements AgentSession {
     // Anthropic model), which is exactly the case the approval loop exists for.
     // Absent an approver — headless, delegated child, daemon — this still
     // denies, and that absence is what keeps a sub-agent from escalating.
+    //
+    // Remembered approvals short-circuit here the same way they do in the
+    // shared runtime: the scope is the exact call the human saw, minted by the
+    // SAME `approvalScopeFor` and stored in the session's ONE `ApprovalMemory`
+    // (the dep), so an `a` granted on a native tool and one granted on an
+    // injected tool are a single set. The evaluator already ran above, so a
+    // `deny` rule answered first and a memory hit cannot outvote it — and a hit
+    // allows even with no approver present, because the human already answered
+    // this exact question earlier in the session.
     const approve = this.opts.requestApproval;
+    const scope = approvalScopeFor(name, input, decision, this.opts.cwd);
+    const memory = this.deps.approvalMemory?.(this.sessionRef.sessionId);
+
+    if (memory?.has(scope)) {
+      return { behavior: "allow", updatedInput: input };
+    }
+
     if (approve) {
       try {
         const outcome = await approve({ toolName: name, input, decision });
-        if (outcome.granted) return { behavior: "allow", updatedInput: input };
+        if (outcome.granted) {
+          if (outcome.remember === "session") memory?.remember(scope);
+          return { behavior: "allow", updatedInput: input };
+        }
         const why = outcome.reason ? `: ${outcome.reason}` : "";
         return { behavior: "deny", message: `Permission for ${name} was declined${why}` };
       } catch {

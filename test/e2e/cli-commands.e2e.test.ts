@@ -39,7 +39,10 @@ beforeAll(async () => {
 }, 240_000);
 
 afterAll(async () => {
-  await server.close();
+  // `server` may be unset if beforeAll's ensureBuilt threw (e.g. src had a
+  // transient compile error): guard so the real failure is the headline, not
+  // a cascading "Cannot read properties of undefined".
+  await server?.close();
 });
 
 afterEach(async () => {

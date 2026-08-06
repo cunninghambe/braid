@@ -161,6 +161,20 @@ export interface BrokerDeps {
    * is one level deep no matter what `delegation.maxDepth` says.
    */
   attachDelegate?: (sessionId: string, delegate: DelegateFn) => void;
+  /**
+   * Retire a completed child's context from the tool-context registry, keyed
+   * by that child's session id.
+   *
+   * Called once a child's session has settled. Foreground and background
+   * completions both converge on `spawn`, so this single hook turns the
+   * store's `forget` into a live cleanup path instead of the dead code it
+   * would otherwise be: without it one approval-memory entry (plus the
+   * child's broker registration and cached cwd) accrues per delegated child
+   * for the process lifetime. Keyed like `attachDelegate` — the entity that
+   * owns the registry is the entity that must be asked to prune it. Omit it
+   * and completed children linger, which is exactly today's behavior.
+   */
+  forgetDelegate?: (sessionId: string) => void;
   /** Injectable for deterministic background task ids in tests. */
   newTaskId?: () => string;
   /** Injectable context assembler; defaults to `assembleContext`. */
@@ -570,6 +584,15 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
         carriedPerModel,
       );
     }
+
+    // The child's session is over — its turn (and its corrective retry, if
+    // any) has run and `runChild` has disposed it. Retire its context by its
+    // own session id so one approval-memory entry does not accrue per
+    // delegated child for the process lifetime, and so the child's broker
+    // registration cannot outlive the session that owned it. This is the one
+    // path both foreground and background completions share, so the cleanup
+    // cannot be missed by taking the other.
+    if (run.ref) deps.forgetDelegate?.(run.ref.sessionId);
 
     // The child's transcript header. Written for every child that started —
     // succeeded, refused, or failed — because `parentSessionId` + `spawnedBy`

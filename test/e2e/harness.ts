@@ -51,29 +51,146 @@ async function newestSourceMtime(dir: string): Promise<number> {
   return newest;
 }
 
+/** The newest mtime of ANY file under `dir` (unlike `newestSourceMtime`). */
+async function newestFileMtime(dir: string): Promise<number> {
+  let newest = 0;
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      newest = Math.max(newest, await newestFileMtime(full));
+      continue;
+    }
+    try {
+      newest = Math.max(newest, (await stat(full)).mtimeMs);
+    } catch {
+      // A file deleted between readdir and stat (a build is running) costs
+      // nothing: the caller polls again.
+    }
+  }
+  return newest;
+}
+
+/** The compile timeout the tsc child itself is capped at. */
+const BUILD_TIMEOUT_MS = 180_000;
+/**
+ * How long a worker that lost the build lock waits for the winner's artifact.
+ * The winner is capped at BUILD_TIMEOUT_MS, and this also covers the time it
+ * spends queued behind parallel workers, so 240s is generous by construction.
+ */
+const BUILD_WAIT_MS = 240_000;
+/** Poll cadence for workers waiting on the lock holder's compile. */
+const BUILD_POLL_MS = 100;
+
 let buildPromise: Promise<void> | undefined;
+
+/**
+ * True when a complete compile has landed after the last touch of `src/`.
+ *
+ * The freshness signal is the NEWEST file in `dist/`, not `dist/cli/index.js`:
+ * tsc's emit order is input order, so `cli/index.js` can be on disk while a
+ * sibling module is still being written. Keying on one file is what let a
+ * concurrent build hand `runBraid` a half-written tree.
+ */
+async function distFresh(newestSrc: number): Promise<boolean> {
+  if (!existsSync(cliEntry)) return false;
+  return (await newestFileMtime(join(repoRoot, "dist"))) > newestSrc;
+}
+
+/** True while the build lock directory still exists. */
+async function lockHeld(lock: string): Promise<boolean> {
+  try {
+    await stat(lock);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function compile(): Promise<void> {
+  const result = await execFileCapture(process.execPath, [tscBin, "-p", "tsconfig.json"], {
+    cwd: repoRoot,
+    timeoutMs: BUILD_TIMEOUT_MS,
+  });
+  if (result.code !== 0 || !existsSync(cliEntry)) {
+    throw new Error(
+      `e2e: "tsc -p tsconfig.json" failed (exit ${result.code}). The CLI could not be built:\n` +
+        `${result.stdout}\n${result.stderr}`,
+    );
+  }
+}
 
 /**
  * Compile `src/` to `dist/` if the build is missing or older than the sources.
  * These are e2e tests against the built CLI, so a stale `dist/` would silently
  * test yesterday's code; rebuilding is cheaper than that failure mode.
+ *
+ * The e2e files run in separate vitest workers, each with its own module
+ * instance, so the `buildPromise` dedupe only works inside a file. On a cold
+ * start every file would compile at once, and several `tsc` runs writing the
+ * same `outDir` concurrently is the suite's one genuinely racy spot — the
+ * README's "Known flake" reproduces exactly this way: a worker sees a
+ * half-written `dist/cli/index.js`, spawns a CLI that crashes, and never
+ * reproduces because the next run finds the tree already warm. Fix: a single
+ * holder compiles (an atomic `mkdir` lock that lives in `dist/`, so it is
+ * cleaned with the build), and the losers wait for the lock to disappear —
+ * the holder removes it only after `tsc` has fully exited — instead of
+ * sleeping a fixed beat, racing a second compile, or trusting file mtimes
+ * mid-build.
  */
 export function ensureBuilt(): Promise<void> {
   buildPromise ??= (async () => {
     const newestSrc = await newestSourceMtime(join(repoRoot, "src"));
-    const built = existsSync(cliEntry) ? (await stat(cliEntry)).mtimeMs : 0;
-    if (built > newestSrc) return;
+    if (await distFresh(newestSrc)) return;
 
-    const result = await execFileCapture(process.execPath, [tscBin, "-p", "tsconfig.json"], {
-      cwd: repoRoot,
-      timeoutMs: 180_000,
-    });
-    if (result.code !== 0 || !existsSync(cliEntry)) {
-      throw new Error(
-        `e2e: "tsc -p tsconfig.json" failed (exit ${result.code}). The CLI could not be built:\n` +
-          `${result.stdout}\n${result.stderr}`,
-      );
+    // `mkdir` is atomic on every filesystem Node supports, so this is a safe
+    // lock even across processes; `recursive` is only on the parent so a
+    // winner on true (empty) `dist/` can place the lock inside it.
+    await mkdir(join(repoRoot, "dist"), { recursive: true });
+    const lock = join(repoRoot, "dist", ".e2e-build.lock");
+    let won = false;
+    try {
+      await mkdir(lock, { recursive: false });
+      won = true;
+    } catch {
+      won = false;
     }
+
+    if (won) {
+      try {
+        await compile();
+      } finally {
+        await rm(lock, { recursive: true, force: true });
+      }
+      return;
+    }
+
+    // Another worker owns the cold build. Wait for ITS completion, polled with
+    // a deadline — never a fixed sleep and never a second `tsc` into the same
+    // outDir. The completion signal is the lock's disappearance, deleted by
+    // the holder in a `finally` after `compile()` resolves (at which point the
+    // tsc child has fully exited), NOT file mtimes: the "newest dist file is
+    // fresh enough" proxy only holds given tsc's current emit behavior, and
+    // there is no contract that a fast-emitted `cli/index.js` implies its
+    // siblings are done — so keying on it pins the half-written-tree race to
+    // whatever tsc happens to do next release, instead of to a property we
+    // control.
+    const deadline = Date.now() + BUILD_WAIT_MS;
+    while (Date.now() < deadline && (await lockHeld(lock))) {
+      await new Promise((resolve) => setTimeout(resolve, BUILD_POLL_MS));
+    }
+    if (await distFresh(newestSrc)) return;
+
+    // The holder either failed its compile or blew past its timeout (a crashed
+    // run or a pathologically load-bound machine), leaving the tree stale.
+    // Disarm the abandoned lock and fail loudly rather than race a maybe-alive
+    // holder, and rather than leave a poisoned lock for the next run.
+    await rm(lock, { recursive: true, force: true });
+    throw new Error(
+      `e2e: another worker's cold build did not land within ${BUILD_WAIT_MS}ms ` +
+        `(tsc itself is capped at ${BUILD_TIMEOUT_MS}ms) and ${cliEntry} is still stale. If a ` +
+        `previous run crashed mid-build, the stale lock was disarmed just now; delete dist/ and retry.`,
+    );
   })();
   return buildPromise;
 }

@@ -1,21 +1,35 @@
 /**
- * Tests for the REPL's approval-answer path (`resolveApproval`).
+ * Tests for the REPL's interactive paths that are unit-testable without a
+ * real engine or terminal:
  *
- * Regression for the piped-stdin bug: an approval prompt read from the shared
- * stream when stdin is not a TTY used to consume the next queued command line
- * as its answer — failing closed (unrecognized input is a "no") but silently
- * eating a turn and saying nothing. The decision path is factored into
- * `resolveApproval` so the non-TTY behaviour is unit-testable without a real
- * engine or terminal.
+ *  - the approval-answer path (`resolveApproval`) — regression for the
+ *    piped-stdin bug: an approval prompt read from the shared stream when
+ *    stdin is not a TTY used to consume the next queued command line as its
+ *    answer — failing closed (unrecognized input is a "no") but silently
+ *    eating a turn and saying nothing. The decision path is factored into
+ *    `resolveApproval` so the non-TTY behaviour is unit-testable;
+ *  - `/model <alias>` coordinator switching (`startRepl` with a scripted
+ *    session factory): the session-loop plumbing is exercised with no live
+ *    provider, pinning that a switch ends the current session and opens a
+ *    fresh one on the requested model with the previous session carried
+ *    forward as its `resumeFrom`.
  */
 
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { ApprovalRequest } from "../types.js";
+import type { AgentEvent, AgentSession, ApprovalRequest, PermissionEvaluator, ResolvedModel, SessionRef } from "../types.js";
 import { approvalScopeFor } from "../tools/index.js";
-import { createLineReader, resolveApproval, type LineReader } from "./repl.js";
+import { defaultConfig } from "../config/defaults.js";
+import type { ModelRegistry } from "../models/registry.js";
+import type { EngineRegistry } from "../engines/index.js";
+import { createEvaluator } from "../permissions/evaluator.js";
+import { ToolContextStore, type Harness } from "./wire.js";
+import { createLineReader, resolveApproval, startRepl, type LineReader } from "./repl.js";
 
 const REQUEST: ApprovalRequest = {
   toolName: "Bash",
@@ -121,5 +135,157 @@ describe("resolveApproval", () => {
     const outcome = await resolveApproval({ request: REQUEST, scope: SCOPE, reader, setCancel: vi.fn() });
 
     expect(outcome).toEqual({ granted: false, reason: "the user declined at the approval prompt" });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// `/model <alias>` coordinator switching
+// ─────────────────────────────────────────────────────────────────────────────
+
+const FABLE: ResolvedModel = {
+  alias: "fable",
+  engine: "anthropic",
+  id: "claude-fable-5",
+  configuredId: "claude-fable-5",
+  params: {},
+};
+const FLASH: ResolvedModel = {
+  alias: "flash",
+  engine: "openrouter",
+  id: "deepseek/deepseek-v4-flash",
+  configuredId: "deepseek/deepseek-v4-flash",
+  params: {},
+};
+
+function fakeRegistry(models: ResolvedModel[]): ModelRegistry {
+  const byAlias = new Map(models.map((m) => [m.alias, m] as const));
+  return {
+    warnings: [],
+    list: () => [...byAlias.values()],
+    resolve(selector: string): ResolvedModel {
+      const hit = byAlias.get(selector);
+      if (hit) return hit;
+      throw new Error(`Unknown model alias "${selector}".`);
+    },
+  };
+}
+
+/** The harness, minus engines: this suite drives `startRepl`'s loop with a
+ *  scripted session factory, so the engine registry is never consulted. */
+function fakeHarness(permissions: PermissionEvaluator): Harness {
+  const engines: EngineRegistry = {
+    engines: {},
+    get: () => {
+      throw new Error("no engine registered");
+    },
+    tryGet: () => undefined,
+    has: () => false,
+    register: () => {},
+  };
+  return {
+    config: defaultConfig,
+    models: fakeRegistry([FABLE, FLASH]),
+    engines,
+    tools: [],
+    contexts: new ToolContextStore("/repo", permissions),
+    warnings: [],
+    async dispose() {},
+  };
+}
+
+function scriptedSession(model: ResolvedModel): AgentSession {
+  return {
+    ref: { sessionId: `engine-${model.alias}`, projectHash: "proj" },
+    model,
+    send(): AsyncIterable<AgentEvent> {
+      return (async function* () {
+        yield { type: "done", stopReason: "end_turn", text: `answered on ${model.alias}` };
+      })();
+    },
+    async interrupt() {},
+    async dispose() {},
+  };
+}
+
+type SessionCall = { model: ResolvedModel; resumeFrom: SessionRef | undefined };
+
+describe("/model coordinator switching", () => {
+  const PERMS = createEvaluator({ allow: [], deny: [], ask: [] });
+  let calls: SessionCall[];
+  let stderr = "";
+  let home: string;
+
+  /** Run `startRepl` over piped lines with the scripted session factory. */
+  async function run(lines: string[], model: ResolvedModel = FABLE): Promise<void> {
+    const input = new PassThrough();
+    for (const line of lines) input.write(`${line}\n`);
+    input.end();
+    await startRepl({
+      harness: fakeHarness(PERMS),
+      model,
+      system: "You are the coordinator.",
+      permissions: PERMS,
+      cwd: "/repo",
+      sessionId: "S0",
+      projectHash: "proj",
+      home,
+      skills: [],
+      input,
+      startSession: async (m, resumeFrom) => {
+        calls.push({ model: m, resumeFrom });
+        return scriptedSession(m);
+      },
+    });
+  }
+
+  beforeEach(() => {
+    wrote = "";
+    stderr = "";
+    calls = [];
+    home = mkdtempSync(join(tmpdir(), "braid-repl-"));
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+      stderr += String(chunk);
+      return true;
+    });
+  });
+
+  afterEach(() => {
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("switches the coordinator by ending the session and resuming under a new id", async () => {
+    await run(["hello", "/model flash", "again", "/model flash", "/exit"]);
+
+    // One fresh session, then one per switch...
+    expect(calls).toHaveLength(3);
+    expect(calls[0]?.model).toBe(FABLE);
+    expect(calls[0]?.resumeFrom).toBeUndefined();
+    // ...the first switch carries the original transcript forward...
+    expect(calls[1]?.model).toBe(FLASH);
+    expect(calls[1]?.resumeFrom).toEqual({ sessionId: "S0", projectHash: "proj" });
+    // ...and the second carries the one `/model` just minted.
+    const firstSwitchId = wrote.match(/new session (\S+)/)?.[1];
+    expect(firstSwitchId).toBeTruthy();
+    expect(calls[2]?.resumeFrom).toEqual({ sessionId: firstSwitchId, projectHash: "proj" });
+
+    // The one-line notice names the new session, the new model, and the
+    // continuity — the way `resume` announces itself.
+    expect(wrote).toContain(`new session ${firstSwitchId} on flash, continued from S0`);
+    expect(wrote).toContain(`continued from ${firstSwitchId}`);
+  });
+
+  it("keeps displaying the current model when /model has no argument", async () => {
+    await run(["/model", "/exit"]);
+
+    expect(calls).toHaveLength(1); // no switch
+    expect(wrote).toContain("fable (anthropic: claude-fable-5)");
+  });
+
+  it("prints the valid aliases for an unknown model and does not switch", async () => {
+    await run(["/model not-a-model", "/exit"]);
+
+    expect(stderr).toContain('braid: unknown model "not-a-model"');
+    expect(stderr).toContain("Available models: fable, flash");
+    expect(calls).toHaveLength(1);
   });
 });

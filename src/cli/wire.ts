@@ -165,6 +165,11 @@ export class ToolContextStore {
   forget(sessionId: string): void {
     this.contexts.delete(sessionId);
     this.approvals.delete(sessionId);
+    // A session's own broker dies with it: once it has completed there is no
+    // session left to issue a `Delegate` call, so keeping the registration
+    // would only let a re-created context under the same id delegate on
+    // behalf of a session that no longer exists.
+    this.delegates.delete(sessionId);
     // Remembered approvals die with the session that granted them — that is
     // what makes `remember: "session"` mean the session and not the process.
     this.approvalMemories.delete(sessionId);
@@ -283,8 +288,15 @@ export async function buildHarness(opts: BuildHarnessOptions): Promise<Harness> 
     // large MCP roster is not pinned into every prompt on one engine and
     // deferred on the other.
     anthropicDeps: mcpEnabled
-      ? { alwaysLoadLimit: config.mcp.deferLoadingAbove }
-      : { strictMcpConfig: true, alwaysLoadLimit: config.mcp.deferLoadingAbove },
+      ? {
+          alwaysLoadLimit: config.mcp.deferLoadingAbove,
+          approvalMemory: (sessionId: string) => store.approvalMemory(sessionId),
+        }
+      : {
+          strictMcpConfig: true,
+          alwaysLoadLimit: config.mcp.deferLoadingAbove,
+          approvalMemory: (sessionId: string) => store.approvalMemory(sessionId),
+        },
   });
 
   return {

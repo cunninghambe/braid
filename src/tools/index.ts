@@ -58,8 +58,15 @@ export interface ApprovalScope {
   label: string;
 }
 
-/** Tools whose permission subject is a shell command line. Mirrors the evaluator's set. */
-const COMMAND_TOOLS: ReadonlySet<string> = new Set(["Bash", "Shell", "PowerShell", "Pwsh"]);
+/** Tools whose permission subject is a shell command line. Only `Bash` can
+ *  ever reach this branch: it is braid's one shell tool, and every other name
+ *  in the roster is a distinct built-in above, Delegate/Skill, or an
+ *  `mcp__<server>__<tool>` prefixed MCP tool. The evaluator's COMMAND_TOOLS is
+ *  wider — Shell/PowerShell/Pwsh — only for rule parity with `.claude` rules
+ *  users may already have written for Claude Code; those names can never name a
+ *  tool braid registers, so mirroring them here would be unreachable branches
+ *  that read as shipped behaviour. */
+const COMMAND_TOOLS: ReadonlySet<string> = new Set(["Bash"]);
 
 /**
  * Tools a session consumes externally-originated content from.

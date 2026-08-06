@@ -16,9 +16,11 @@
  * exists so the harness has a real, working multi-turn entry point.
  */
 
+import { randomUUID } from "node:crypto";
 import { createInterface, type Interface } from "node:readline/promises";
 
 import type {
+  AgentSession,
   ApprovalDecision,
   ApprovalFn,
   ApprovalRequest,
@@ -64,6 +66,20 @@ export interface ReplOptions {
    *  engine so it can rehydrate (Anthropic) or at least share the transcript id. */
   resumeFrom?: SessionRef;
   /**
+   * Stream the REPL reads lines from. Defaults to `process.stdin`; injectable
+   * so tests can drive the loop from a pipe without touching the process's
+   * real stdin.
+   */
+  input?: NodeJS.ReadableStream;
+  /**
+   * Open a session for a model and — after a `/model <alias>` switch — a
+   * resume ref pointing at the previous session's transcript. Defaults to the
+   * harness engine's `startSession`; injectable so tests can drive the loop
+   * with a scripted session instead of a live provider. Called once for the
+   * initial session and again after every switch.
+   */
+  startSession?: (model: ResolvedModel, resumeFrom?: SessionRef) => Promise<AgentSession>;
+  /**
    * Builds this session's delegation broker, once its `ref` exists.
    *
    * A factory rather than a broker because `parent.ref` is only known after
@@ -74,12 +90,35 @@ export interface ReplOptions {
   makeBroker?: (parent: ParentSession) => DelegateBroker;
 }
 
+/**
+ * The live REPL session — the part a `/model <alias>` switch replaces
+ * wholesale rather than mutating in place.
+ *
+ * Switching engines mid-session means a new session (the README says so
+ * plainly), and the honest minimal shape of that is: dispose the current
+ * engine session, mint a new transcript id, and start a fresh engine session
+ * on the requested model with the previous session as its `resumeFrom` — the
+ * exact mechanism `braid resume` uses to carry a conversation forward. Only
+ * the readline/reader survives a switch; everything below is fresh.
+ */
+export interface ReplSession {
+  /** The engine session; disposed when a `/model` switch replaces it. */
+  session: AgentSession;
+  /** The fitted broker for this session, when the caller supplied a factory. */
+  broker: DelegateBroker | undefined;
+  model: ResolvedModel;
+  /** Transcript id — what this session's turns are filed under. */
+  sessionId: string;
+  /** Points at the previous session's transcript, or undefined for the first. */
+  resumeFrom: SessionRef | undefined;
+}
+
 const HELP_TEXT = `Slash commands:
   /help            Show this help
   /exit, /quit     Leave the REPL
   /usage           Per-model usage table for this session
   /skills          List discovered skills
-  /model           Show the current coordinator model
+  /model           Show current model; /model <alias> switches (new session)
   /resume          List recent sessions for this project
 
 Ctrl-C during a reply interrupts that turn and returns to the prompt.
@@ -435,7 +474,23 @@ export async function resolveApproval(options: ResolveApprovalOptions): Promise<
 
 type SlashResult = "continue" | "exit";
 
-async function handleSlashCommand(line: string, options: ReplOptions): Promise<SlashResult> {
+/** What the slash commands need from the running REPL beyond `ReplOptions`. */
+interface SlashRuntime {
+  /**
+   * The session currently open. Read through a function because `/model`
+   * disposes it and installs a fresh one mid-loop, and a stale captured value
+   * would point a later command at a session that no longer exists.
+   */
+  live: () => ReplSession;
+  /** `/model <alias>`: end the current session and start a new one on it. */
+  switchCoordinator: (selector: string) => Promise<boolean>;
+}
+
+async function handleSlashCommand(
+  line: string,
+  options: ReplOptions,
+  runtime: SlashRuntime,
+): Promise<SlashResult> {
   const parts = line.trim().split(/\s+/);
   const cmd = parts[0] ?? "";
 
@@ -451,7 +506,7 @@ async function handleSlashCommand(line: string, options: ReplOptions): Promise<S
     case "/usage": {
       const result = await summarize({
         scope: "session",
-        sessionId: options.sessionId,
+        sessionId: runtime.live().sessionId,
         groupBy: "model",
         homeDir: options.home,
       });
@@ -463,13 +518,22 @@ async function handleSlashCommand(line: string, options: ReplOptions): Promise<S
       process.stdout.write(formatSkillsList(options.skills));
       return "continue";
 
-    case "/model":
-      process.stdout.write(formatModelLine(options.model) + "\n");
+    case "/model": {
+      // No argument: keep the old display-only behaviour. An alias: hand off
+      // to the switcher, which ends the session, starts a fresh one, and
+      // prints a one-line notice — all the way `resume` announces itself.
+      const selector = parts.slice(1).join(" ").trim();
+      if (selector.length === 0) {
+        process.stdout.write(formatModelLine(runtime.live().model) + "\n");
+        return "continue";
+      }
+      await runtime.switchCoordinator(selector);
       return "continue";
+    }
 
     case "/resume": {
       const entries = await listSessions(options.projectHash, options.home);
-      process.stdout.write(formatResumeList(entries, options.sessionId));
+      process.stdout.write(formatResumeList(entries, runtime.live().sessionId));
       return "continue";
     }
 
@@ -484,52 +548,25 @@ async function handleSlashCommand(line: string, options: ReplOptions): Promise<S
 // ─────────────────────────────────────────────────────────────────────────────
 
 export async function startRepl(options: ReplOptions): Promise<number> {
-  const { harness, model, permissions, cwd, sessionId, projectHash, home, budget, label, resumeFrom } = options;
+  const { harness, permissions, cwd, projectHash, home, budget, label } = options;
 
-  // On resume the header already exists (it was the first line ever written
-  // to this transcript) — writing it again would duplicate it and violate
-  // "must be the first record in a transcript".
-  if (!resumeFrom) {
-    await writeSessionHeader({
-      sessionId,
-      projectHash,
-      model: model.id,
-      cwd,
-      startedAt: new Date().toISOString(),
-      label,
-      homeDir: home,
-    });
-  }
-
-  const engine = harness.engines.get(model.engine);
-  const session = await engine.startSession({
-    model,
-    system: options.system,
-    tools: harness.tools.map((t) => t.definition),
-    permissions,
-    cwd,
-    depth: 0,
-    budget,
-    label,
-    resumeFrom,
-    // Forwards to `requestApproval`, declared below. The engine needs an
-    // approver for the tools it gates ITSELF — the Claude CLI's native Bash,
-    // Read, Edit and friends never reach the shared tool runtime, so
-    // `ToolContext.requestApproval` never sees them. Without this the prompt
-    // was unreachable on any Anthropic coordinator, which is the default one.
-    // The indirection exists only because the approver closes over `session`,
-    // which does not exist until this call returns; it is never invoked before
-    // then.
-    requestApproval: (request) => requestApproval(request),
+  const rl = createInterface({
+    input: options.input ?? process.stdin,
+    output: process.stdout,
+    prompt: "> ",
   });
-
-  const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "> " });
   const reader = createLineReader(rl);
 
   let turnActive = false;
   let exiting = false;
   /** Set only while an approval question is outstanding, so Ctrl-C can end it. */
   let cancelApproval: (() => void) | undefined;
+  /**
+   * The live session. `undefined` only until the initial `openSession`
+   * resolves; a `/model` switch disposes the previous one and installs the
+   * next, so anything that needs the current session reads it fresh.
+   */
+  let live: ReplSession | undefined;
 
   /**
    * The interactive half of SPEC §6.5's `ask`. This is the only reason an
@@ -550,31 +587,134 @@ export async function startRepl(options: ReplOptions): Promise<number> {
     });
 
   /**
-   * Register the approver under the session's CURRENT id. Called again as the
-   * turn runs because the Anthropic engine rewrites `session.ref.sessionId`
-   * when the CLI reports the id it actually used, and tool contexts are keyed
-   * by whatever id the engine stamps on its invocations.
+   * Register the approver — and the broker, if there is one — under the
+   * session's CURRENT id. Called again as a turn runs because the Anthropic
+   * engine rewrites `session.ref.sessionId` when the CLI reports the id it
+   * actually used, and tool contexts are keyed by whatever id the engine
+   * stamps on its invocations. Takes the session explicitly so a `/model`
+   * switch can re-arm the same closures around a fresh one.
    */
-  const broker = options.makeBroker?.({
-    ref: session.ref,
-    model,
-    depth: 0,
-    tools: harness.tools.map((t) => t.definition),
-    permissions,
-    ...(label !== undefined ? { label } : {}),
-  });
+  const syncSession = (session: ReplSession): void => {
+    harness.contexts.attachApproval(session.session.ref.sessionId, requestApproval);
+    if (session.broker) {
+      harness.contexts.attachDelegate(session.session.ref.sessionId, session.broker.delegate);
+    }
+  };
 
   /**
-   * Re-registered on the same schedule as the approver, and for the same
-   * reason: the Anthropic engine can reconcile its session id mid-turn, and
-   * both the approver and the broker are keyed by the id the engine stamps on
-   * its tool invocations.
+   * The engine session for a model and (optional) resume ref. The default
+   * constructs it the way `startRepl` always has; `options.startSession`
+   * replaces it wholesale so tests can drive the loop without a live engine.
    */
-  const syncApproval = (): void => {
-    harness.contexts.attachApproval(session.ref.sessionId, requestApproval);
-    if (broker) harness.contexts.attachDelegate(session.ref.sessionId, broker.delegate);
+  const startSessionFor = async (
+    model: ResolvedModel,
+    resumeFrom: SessionRef | undefined,
+  ): Promise<AgentSession> => {
+    if (options.startSession) return options.startSession(model, resumeFrom);
+    const engine = harness.engines.get(model.engine);
+    return engine.startSession({
+      model,
+      system: options.system,
+      tools: harness.tools.map((t) => t.definition),
+      permissions,
+      cwd,
+      depth: 0,
+      budget,
+      label,
+      resumeFrom,
+      // Forwards to `requestApproval`, declared above. The engine needs an
+      // approver for the tools it gates ITSELF — the Claude CLI's native Bash,
+      // Read, Edit and friends never reach the shared tool runtime, so
+      // `ToolContext.requestApproval` never sees them. Without this the prompt
+      // was unreachable on any Anthropic coordinator, which is the default one.
+      // The indirection exists only because the approver closes over
+      // `reader`, which does not exist until this call returns; it is never
+      // invoked before then.
+      requestApproval: (request) => requestApproval(request),
+    });
   };
-  syncApproval();
+
+  /**
+   * Open a session: write its transcript header (unless it is a resume — the
+   * header is already the first line of the resumed transcript), start the
+   * engine session, fit a broker once the `ref` exists, and arm the approver
+   * and broker under the session's id. Shared by the initial session and
+   * every `/model` switch so the two cannot drift apart.
+   */
+  const openSession = async (
+    model: ResolvedModel,
+    sessionId: string,
+    resumeFrom: SessionRef | undefined,
+  ): Promise<ReplSession> => {
+    // On resume the header already exists (it was the first line ever written
+    // to this transcript) — writing it again would duplicate it and violate
+    // "must be the first record in a transcript".
+    if (!resumeFrom) {
+      await writeSessionHeader({
+        sessionId,
+        projectHash,
+        model: model.id,
+        cwd,
+        startedAt: new Date().toISOString(),
+        label,
+        homeDir: home,
+      });
+    }
+
+    const session = await startSessionFor(model, resumeFrom);
+
+    const broker = options.makeBroker?.({
+      ref: session.ref,
+      model,
+      depth: 0,
+      tools: harness.tools.map((t) => t.definition),
+      permissions,
+      ...(label !== undefined ? { label } : {}),
+    });
+
+    const opened: ReplSession = { session, broker, model, sessionId, resumeFrom };
+    syncSession(opened);
+    return opened;
+  };
+
+  /**
+   * The interactive half of `/model <alias>`: end the current session and
+   * start a fresh one on the requested model, carrying the conversation
+   * forward the way `resume` does — the continuation is the previous session,
+   * resumed under a new id. Never attempted in place: switching engines
+   * mid-session means a new session, and this is that session. Returns false
+   * (after printing the valid aliases) when the model cannot be resolved.
+   */
+  const switchCoordinator = async (selector: string): Promise<boolean> => {
+    const current = live;
+    if (!current) {
+      process.stderr.write("braid: no session to switch.\n");
+      return false;
+    }
+    let nextModel: ResolvedModel;
+    try {
+      nextModel = harness.models.resolve(selector);
+    } catch {
+      const aliases = harness.models.list().map((m) => m.alias).sort().join(", ");
+      process.stderr.write(`braid: unknown model "${selector}". Available models: ${aliases}\n`);
+      return false;
+    }
+
+    const previousId = current.sessionId;
+    const nextId = randomUUID();
+    const next = await openSession(nextModel, nextId, { sessionId: previousId, projectHash });
+    // The previous session is over: dispose it now so nothing outlives the
+    // switch, then publish the new one — everything below reads `live` fresh.
+    await current.session.dispose();
+    live = next;
+
+    // One line, the way `resume` announces itself: name the new session and
+    // the model that now drives it.
+    process.stdout.write(
+      `\nbraid — new session ${nextId} on ${nextModel.alias}, continued from ${previousId}\n\n`,
+    );
+    return true;
+  };
 
   const onSigint = (): void => {
     if (cancelApproval) {
@@ -585,12 +725,12 @@ export async function startRepl(options: ReplOptions): Promise<number> {
       cancelApproval = undefined;
       process.stdout.write("\n^C — approval cancelled; interrupting…\n");
       cancel();
-      void session.interrupt();
+      void live?.session.interrupt();
       return;
     }
     if (turnActive) {
       process.stdout.write("\n^C — interrupting…\n");
-      void session.interrupt();
+      void live?.session.interrupt();
       return;
     }
     exiting = true;
@@ -599,14 +739,21 @@ export async function startRepl(options: ReplOptions): Promise<number> {
   };
   rl.on("SIGINT", onSigint);
 
-  process.stdout.write(
-    `braid — ${formatModelLine(model)}\n` +
-      `cwd: ${cwd}\n` +
-      `session: ${sessionId}${resumeFrom ? " (resumed)" : ""}\n` +
-      `Type /help for commands, Ctrl-C to interrupt a reply, Ctrl-D to exit.\n\n`,
-  );
+  const slashRuntime: SlashRuntime = {
+    live: () => live as ReplSession,
+    switchCoordinator,
+  };
 
   try {
+    live = await openSession(options.model, options.sessionId, options.resumeFrom);
+
+    process.stdout.write(
+      `braid — ${formatModelLine(live.model)}\n` +
+        `cwd: ${cwd}\n` +
+        `session: ${live.sessionId}${live.resumeFrom ? " (resumed)" : ""}\n` +
+        `Type /help for commands, Ctrl-C to interrupt a reply, Ctrl-D to exit.\n\n`,
+    );
+
     rl.prompt();
     for (;;) {
       const rawLine = await reader.read();
@@ -619,7 +766,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
       }
 
       if (line.startsWith("/")) {
-        const result = await handleSlashCommand(line, options);
+        const result = await handleSlashCommand(line, options, slashRuntime);
         if (result === "exit") {
           exiting = true;
           break;
@@ -628,20 +775,24 @@ export async function startRepl(options: ReplOptions): Promise<number> {
         continue;
       }
 
+      // A fresh capture: a slash command on a previous iteration may have
+      // replaced `live`, and everything in a turn is relative to the session
+      // that actually serves it.
+      const session = live!;
       turnActive = true;
-      syncApproval();
+      syncSession(session);
       process.stdout.write("\n");
 
       const userInput = { type: "text" as const, text: line };
-      await appendTurnStart(projectHash, sessionId, userInput, home);
+      await appendTurnStart(projectHash, session.sessionId, userInput, home);
 
       let stop: StopReason | "" = "";
       let sawCost = false;
       const totals: TurnUsage = { tokensIn: 0, tokensOut: 0, tokensCached: 0, costUsd: 0 };
 
       try {
-        for await (const ev of session.send(userInput)) {
-          await appendEvent(projectHash, sessionId, ev, home);
+        for await (const ev of session.session.send(userInput)) {
+          await appendEvent(projectHash, session.sessionId, ev, home);
 
           switch (ev.type) {
             case "text_delta":
@@ -654,7 +805,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
               // Emitted before the tool actually runs, so this is the last
               // moment the approver can be re-registered under an id the
               // engine may have settled mid-turn.
-              syncApproval();
+              syncSession(session);
               process.stderr.write(`\n· ${ev.name}\n`);
               break;
             case "notice":
@@ -679,16 +830,16 @@ export async function startRepl(options: ReplOptions): Promise<number> {
         }
       } finally {
         turnActive = false;
-        await appendTurnEnd(projectHash, sessionId, (stop || "error") as StopReason, home);
+        await appendTurnEnd(projectHash, session.sessionId, (stop || "error") as StopReason, home);
       }
 
       await appendUsage(
         {
           ts: new Date().toISOString(),
-          sessionId,
+          sessionId: session.sessionId,
           label,
-          engine: model.engine,
-          model: model.id,
+          engine: session.model.engine,
+          model: session.model.id,
           tokensIn: totals.tokensIn,
           tokensOut: totals.tokensOut,
           tokensCached: totals.tokensCached,
@@ -702,7 +853,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
         const why = describeStopReason(stop);
         if (why) process.stderr.write(`${why}\n`);
       }
-      process.stderr.write(`${formatStatusLine(model, totals, sawCost, budget)}\n`);
+      process.stderr.write(`${formatStatusLine(session.model, totals, sawCost, budget)}\n`);
 
       if (exiting) break;
       rl.prompt();
@@ -710,7 +861,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
   } finally {
     rl.off("SIGINT", onSigint);
     rl.close();
-    await session.dispose();
+    await live?.session.dispose();
   }
 
   return 0;

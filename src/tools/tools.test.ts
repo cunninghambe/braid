@@ -652,6 +652,19 @@ describe("approvalScopeFor", () => {
     expect(scope.label.length).toBeLessThan(200);
     expect(scope.label).not.toContain("\n");
   });
+
+  it("scopes only Bash to the command subject — a command-ish MCP tool is not Bash", () => {
+    // Every MCP tool is named `mcp__<server>__<tool>` (see mcp/index.ts), never
+    // `Bash`, so the command-subject branch cannot reach it; a `command` or
+    // `url` field on an MCP tool must fall through to the whole-input scope,
+    // keyed as an `input`, not silently approved like a shell command.
+    const mcpCommand = approvalScopeFor("mcp__server__run", { command: "rm -rf /" });
+    const mcpUrl = approvalScopeFor("mcp__server__fetch", { url: "https://example.com" });
+
+    expect(mcpCommand.key).toContain("mcp__server__run input");
+    expect(mcpCommand.key).not.toContain("command rm");
+    expect(mcpUrl.key).toContain("mcp__server__fetch input");
+  });
 });
 
 describe("createToolExecutor: ask with an approver", () => {

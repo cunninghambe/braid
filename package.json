@@ -16,6 +16,7 @@
     "dev": "tsx src/cli/index.ts",
     "test": "vitest run",
     "test:e2e": "vitest run test/e2e",
+    "test:eval": "BRAID_LIVE_EVALS=1 vitest run test/evals",
     "test:watch": "vitest",
     "test:fuzz": "FUZZ_COUNT=5000 vitest run test/fuzz"
   },
