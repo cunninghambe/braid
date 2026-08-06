@@ -310,7 +310,7 @@ export function renderDelegateResult(result: DelegateResult, request: DelegateRe
  * `ctx.delegate` is the supported path — the composition root attaches the
  * broker per session, and a leaf session simply has none. The optional
  * `fallback` exists for callers that build the tool and the broker together
- * (tests, `braid serve`) and never construct a `ToolContext` by hand.
+ * (tests, other embedders) and never construct a `ToolContext` by hand.
  */
 export function createDelegateTool(fallback?: DelegateFn): ToolHandler {
   return {

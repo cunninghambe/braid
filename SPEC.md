@@ -514,7 +514,7 @@ The core product risk is silent drift between engines — a skill that triggers 
 
 ## 9. Milestones
 
-Status as of this pass (2026-08-05): read against the actual code and a live `npm run typecheck` + `npx vitest run` on this machine, not aspirational. The build is under active concurrent development; the test count is a lower bound as of the moment this table was written. **721 tests passing, 1 skipped (an opt-in live-smoke test), across 22 test files; `npm run typecheck` (`tsc -p tsconfig.test.json`) is clean and now type-checks `test/` as well as `src/`, not `src/` alone.**
+Status as of this pass (2026-08-05): read against the actual code and a live `npm run typecheck` + `npx vitest run` on this machine, not aspirational. The build is under active concurrent development; the test count is a lower bound as of the moment this table was written. **725 tests passing, 1 skipped (an opt-in live-smoke test), across 22 test files; `npm run typecheck` (`tsc -p tsconfig.test.json`) is clean and now type-checks `test/` as well as `src/`, not `src/` alone.**
 
 | # | Deliverable | Definition of done | Status |
 |---|---|---|---|

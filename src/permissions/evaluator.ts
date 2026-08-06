@@ -167,19 +167,61 @@ function subjectFor(toolName: string, input: unknown): Subject {
  * matching `path.resolve`.
  */
 function collapseDotSegments(input: string): string {
-  if (!input.includes("..") && !input.includes("./")) return input;
   const leadingSlash = input.startsWith("/");
   const out: string[] = [];
-  for (const segment of input.split("/")) {
-    if (segment === "." || segment === "") continue;
-    if (segment === "..") {
+  for (const raw of input.split("/")) {
+    if (raw === "." || raw === "") continue;
+    if (raw === "..") {
       if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
       else if (!leadingSlash) out.push("..");
       continue;
     }
-    out.push(segment);
+    out.push(trimComponent(raw));
   }
   return (leadingSlash ? "/" : "") + out.join("/");
+}
+
+/**
+ * Drops trailing dots and spaces from a path component.
+ *
+ * Win32 strips them when opening a file, so `secret.txt.` and `secret.txt `
+ * name the same file as `secret.txt` — but a matcher that keeps them sees
+ * three different strings, and a `deny` written against the real name misses
+ * two of them. Not currently exploitable (Node's `fs` refuses to open the
+ * decorated spellings, so a missed deny meets an `ENOENT` rather than a read),
+ * but the matcher and `confinePath` must canonicalize the same way or the
+ * check subject and the filesystem target drift apart — which is exactly the
+ * class of bug the `..` handling above exists to prevent.
+ *
+ * Applied to rule patterns as well as subjects, so the two stay symmetric.
+ * A component that is nothing *but* dots/spaces is left alone rather than
+ * emptied — it cannot name a real file, and erasing it would silently splice
+ * two unrelated path segments together.
+ */
+function trimComponent(segment: string): string {
+  const trimmed = segment.replace(/[. ]+$/, "");
+  return trimmed.length > 0 ? trimmed : segment;
+}
+
+/**
+ * Strips Win32 extended-length and device prefixes (`\\?\`, `\\.\`).
+ *
+ * `\\?\C:\Users\me\.ssh\id_rsa` opens the same file as `C:\Users\me\.ssh\id_rsa`.
+ * Left in place the prefix defeated a path deny — it landed on `ask` rather
+ * than `allow`, so the failure was in the safe direction, but only by accident
+ * of the allow rule also missing.
+ */
+function stripDevicePrefix(input: string): string {
+  // Only the drive-letter form is unwrapped, and the result keeps its bare
+  // `C:/…` shape so the drive-folding below still recognises it — prefixing a
+  // slash here yields `/c:/…`, which matches neither the drive nor the msys
+  // pattern and silently lands outside every rule.
+  //
+  // The UNC form (`\\?\UNC\server\share`) is deliberately left alone: it names
+  // a host, not a drive, so there is no correct fold, and an unrecognised path
+  // falls through to `ask` — a deny in every non-interactive context.
+  const m = /^\/\/[?.]\/(?=[A-Za-z]:)/.exec(input);
+  return m ? input.slice(m[0].length) : input;
 }
 
 /**
@@ -200,7 +242,9 @@ function collapseDotSegments(input: string): string {
  * would over-match on the `allow` side; hence the platform check.
  */
 function normalizePath(input: string): string {
-  const slashed = collapseDotSegments(input.replace(/\\/g, "/").replace(/\/{2,}/g, "/"));
+  const slashed = collapseDotSegments(
+    stripDevicePrefix(input.replace(/\\/g, "/")).replace(/\/{2,}/g, "/"),
+  );
   const cased = PATHS_ARE_CASE_INSENSITIVE ? slashed.toLowerCase() : slashed;
   const drive = /^([A-Za-z]):(?=\/|$)/.exec(cased);
   if (drive) return `/${(drive[1] as string).toLowerCase()}${cased.slice(2)}`;

@@ -413,6 +413,29 @@ describe("chained commands", () => {
     },
   );
 
+  it("a path deny rule survives Win32 name decorations", () => {
+    // Win32 strips trailing dots and spaces when opening a file, and treats
+    // \\?\C:\… as C:\… — so all of these name the file the deny protects,
+    // while a matcher that keeps them verbatim sees unrelated strings. Not
+    // exploitable today (Node's fs refuses the decorated spellings), but the
+    // matcher and confinePath must canonicalize identically or the check
+    // subject and the filesystem target drift — the same class of bug the
+    // `..` handling exists to prevent.
+    const ev = createEvaluator(rules({ allow: ["Read(**)"], deny: ["Read(/c/Users/me/.ssh/**)"] }));
+    for (const file_path of [
+      "C:/Users/me/.ssh/id_rsa",
+      "C:/Users/me/.ssh./id_rsa",
+      "C:/Users/me/.ssh /id_rsa",
+      "C:/Users/me/.ssh/id_rsa.",
+      "//?/C:/Users/me/.ssh/id_rsa",
+      "\\\\?\\C:\\Users\\me\\.ssh\\id_rsa",
+    ]) {
+      expect(ev.check("Read", { file_path }).verdict).toBe("deny");
+    }
+    // A component that is only dots must not be erased into its neighbour.
+    expect(ev.check("Read", { file_path: "C:/Users/me/docs/notes.txt" }).verdict).toBe("allow");
+  });
+
   it("PowerShell's @(...) subexpression blocks an allow rule from vouching", () => {
     // `@( … )` executes its contents exactly like `$( … )`. The substitution
     // guard knew only bash's forms, so `git log @(anything)` was vouched for.
