@@ -13,7 +13,7 @@
  */
 
 import type { DelegateFn, DelegateRequest, DelegateResult, JsonSchema, ToolContext, ToolHandler, ToolResult } from "../types.js";
-import { DELEGATE_TOOL_NAME, type BrokeredDelegateRequest } from "./broker.js";
+import { DELEGATE_TOOL_NAME, asBrokerDelegate, type BrokeredDelegateRequest } from "./broker.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Description — the routing guidance a coordinator reads at call time
@@ -58,7 +58,10 @@ const DESCRIPTION = [
   "- `model`: an ad-hoc child on that model, with your own `system` (the role) and `tools`.",
   "  Omit `system` for a general-purpose worker; omit `model` for the default worker.",
   "- `tools` can only NARROW: anything you were not granted yourself is dropped silently.",
-  "- `background: true` returns a task id immediately and runs the child alongside you.",
+  "- `background: true` returns a task id immediately and runs the child alongside you;",
+  "  redeem the finished result with `Delegate({ taskId: \"<id>\" })` (it waits if the",
+  "  child is still running) and list the in-flight children with",
+  "  `Delegate({ listTasks: true })`.",
   "- `expect` validates the child's final message against a JSON Schema and returns the",
   "  parsed object; the child gets one corrective retry before this fails.",
   "",
@@ -106,14 +109,28 @@ const INPUT_SCHEMA: JsonSchema = {
     prompt: {
       type: "string",
       description:
-        "The task. Must be self-contained: the child cannot see this conversation, the files " +
-        "you have read, or the plan you are working from.",
+        "The task, when spawning a child. Must be self-contained: the child cannot see " +
+        "this conversation, the files you have read, or the plan you are working from. " +
+        "Required for spawning; omit it when redeeming or listing background tasks.",
     },
     background: {
       type: "boolean",
       description:
-        "Run alongside you instead of blocking. Returns a task id immediately; the result " +
-        "is delivered when the child finishes. Default false.",
+        "Run alongside you instead of blocking. Returns a task id immediately; redeem " +
+        "the result later with `taskId`. Default false.",
+    },
+    taskId: {
+      type: "string",
+      description:
+        "Redeem a background task started with `background: true`: returns its result, " +
+        "waiting if it is still running. Mutually exclusive with the spawn fields " +
+        "(`prompt`, `model`, `agent`, and the rest).",
+    },
+    listTasks: {
+      type: "boolean",
+      description:
+        "List the background tasks currently in flight (ids, labels, models). Mutually " +
+        "exclusive with the spawn fields (`prompt`, `model`, `agent`, and the rest).",
     },
     expect: {
       type: "object",
@@ -131,7 +148,11 @@ const INPUT_SCHEMA: JsonSchema = {
       description: "Short name for this child in transcripts and the UI, e.g. \"test-writer\".",
     },
   },
-  required: ["prompt"],
+  // `prompt` is required for spawning but not for `taskId`/`listTasks`, so there
+  // is no required set here: a client-side schema that demanded `prompt` would
+  // make the redeem and list modes literally uncallable. The parser enforces
+  // spawn-mode's prompt below.
+  required: [],
   additionalProperties: false,
 };
 
@@ -139,13 +160,48 @@ const INPUT_SCHEMA: JsonSchema = {
 // Input validation
 // ─────────────────────────────────────────────────────────────────────────────
 
-type ParsedInput = { ok: true; request: DelegateRequest } | { ok: false; error: string };
+type ParsedInput =
+  | { ok: true; kind: "spawn"; request: DelegateRequest }
+  | { ok: true; kind: "redeem"; taskId: string }
+  | { ok: true; kind: "list" }
+  | { ok: false; error: string };
+
+/** The spawn-only fields, shared by every reject-above check in redeem/list mode. */
+const SPAWN_ONLY_KEYS = ["agent", "model", "system", "tools", "prompt", "background", "expect", "label"] as const;
 
 function parseInput(input: unknown): ParsedInput {
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
     return { ok: false, error: "input must be an object matching the Delegate schema" };
   }
   const raw = input as Record<string, unknown>;
+
+  const hasTaskId = raw["taskId"] !== undefined && raw["taskId"] !== null;
+  const hasList = raw["listTasks"] !== undefined && raw["listTasks"] !== null;
+
+  if (hasTaskId || hasList) {
+    // Redeeming and listing are alternatives to spawning, and to each other.
+    // Mixing them with a spawn field would silently guess which request the
+    // model meant, so any combination is a schema error.
+    for (const key of SPAWN_ONLY_KEYS) {
+      if (raw[key] !== undefined && raw[key] !== null) {
+        return { ok: false, error: `"${key}" cannot be combined with ${hasTaskId ? '"taskId"' : '"listTasks"'}` };
+      }
+    }
+    if (hasTaskId && hasList) {
+      return { ok: false, error: '"taskId" and "listTasks" are mutually exclusive' };
+    }
+    if (hasTaskId) {
+      const taskId = raw["taskId"];
+      if (typeof taskId !== "string" || taskId.trim().length === 0) {
+        return { ok: false, error: '"taskId" must be a non-empty string' };
+      }
+      return { ok: true, kind: "redeem", taskId };
+    }
+    if (raw["listTasks"] !== true) {
+      return { ok: false, error: '"listTasks" must be true' };
+    }
+    return { ok: true, kind: "list" };
+  }
 
   const prompt = raw["prompt"];
   if (typeof prompt !== "string" || prompt.trim().length === 0) {
@@ -194,7 +250,7 @@ function parseInput(input: unknown): ParsedInput {
   // `agent` and `model` together is not fatal — the agent definition wins, and
   // the rendered result names the model that actually ran — so it is accepted
   // rather than bounced back as a schema error.
-  return { ok: true, request };
+  return { ok: true, kind: "spawn", request };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -304,6 +360,67 @@ export function renderDelegateResult(result: DelegateResult, request: DelegateRe
 // Handler
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** Meta shared by the spawn and redeem paths; only what exists is attached. */
+function resultMeta(result: DelegateResult, request: DelegateRequest): Record<string, unknown> {
+  const meta: Record<string, unknown> = {
+    model: result.model,
+    sessionId: result.sessionRef.sessionId,
+    usage: result.usage,
+  };
+  if (result.note !== undefined) meta["note"] = result.note;
+  if (request.label !== undefined) meta["label"] = request.label;
+  if (result.taskId !== undefined) meta["taskId"] = result.taskId;
+  if (result.perModelUsage !== undefined) meta["perModelUsage"] = result.perModelUsage;
+  if (result.sessionRef.spawnedBy !== undefined) meta["spawnedBy"] = result.sessionRef.spawnedBy;
+  if (result.error?.code !== undefined) meta["errorCode"] = result.error.code;
+  return meta;
+}
+
+/**
+ * Handle a `taskId` (redeem) or `listTasks` (list) call — the two modes that
+ * never spawn a child.
+ *
+ * Both need the broker's background surface, which callers smuggle onto the
+ * delegate function object and which `asBrokerDelegate` recovers here. When
+ * that surface is missing — no delegate at all, or the older attach path that
+ * only ever carried the spawn endpoint — say so as a clean non-error: there is
+ * no task registry to redeem from, and nothing for the coordinator to retry.
+ */
+async function runBackgroundCall(
+  parsed: { kind: "redeem"; taskId: string } | { kind: "list" },
+  delegate: DelegateFn | undefined,
+): Promise<ToolResult> {
+  const brokerDelegate = asBrokerDelegate(delegate);
+  if (!brokerDelegate) {
+    const mode = parsed.kind === "list" ? "list background tasks" : "redeem a background task";
+    return {
+      output:
+        `Background tasks are not available in this session, so there is nothing to ${mode}: the ` +
+        "delegate attached to this session does not carry the broker's task registry. Ask the " +
+        "coordinator that started the task to redeem it, or re-run the work in the foreground.",
+      isError: false,
+    };
+  }
+
+  if (parsed.kind === "redeem") {
+    // `renderDelegateResult` keys its "who ran" wording off the request, and the
+    // redeem request never had a `model` of its own — the task's own result
+    // carries it. A bare prompt satisfies the type; nothing else is used here.
+    const request: DelegateRequest = { prompt: parsed.taskId };
+    const result = await brokerDelegate.awaitTask(parsed.taskId);
+    return { output: renderDelegateResult(result, request), isError: !result.ok, meta: resultMeta(result, request) };
+  }
+
+  const tasks = brokerDelegate.pendingTasks();
+  if (tasks.length === 0) {
+    return { output: "No background tasks are currently running.", isError: false };
+  }
+  return {
+    output: "Running background tasks:" + tasks.map((t) => `\n- ${t.id} (${t.label}) on ${t.model}`).join(""),
+    isError: false,
+  };
+}
+
 /**
  * Build the handler.
  *
@@ -328,6 +445,18 @@ export function createDelegateTool(fallback?: DelegateFn): ToolHandler {
       // of WHICH call in the parent produced this child.
       const toolCallId = ctx.toolCallId;
       const delegate = ctx.delegate ?? fallback;
+
+      const parsed = parseInput(input);
+      if (!parsed.ok) {
+        return { output: `Error: invalid Delegate input: ${parsed.error}`, isError: true };
+      }
+
+      // Redeeming and listing spawn nothing, so they keep their own gentle
+      // explanation rather than the spawn-only depth-cap error below.
+      if (parsed.kind !== "spawn") {
+        return runBackgroundCall(parsed, delegate);
+      }
+
       if (!delegate) {
         return {
           output:
@@ -336,11 +465,6 @@ export function createDelegateTool(fallback?: DelegateFn): ToolHandler {
             "yourself, or report back to your coordinator.",
           isError: true,
         };
-      }
-
-      const parsed = parseInput(input);
-      if (!parsed.ok) {
-        return { output: `Error: invalid Delegate input: ${parsed.error}`, isError: true };
       }
 
       // The tool-call id is harness metadata, not model input: it is attached
@@ -358,17 +482,7 @@ export function createDelegateTool(fallback?: DelegateFn): ToolHandler {
         return { output: `Error: delegation failed unexpectedly: ${message}`, isError: true };
       }
 
-      const meta: Record<string, unknown> = {
-        model: result.model,
-        sessionId: result.sessionRef.sessionId,
-        usage: result.usage,
-      };
-      if (result.note !== undefined) meta["note"] = result.note;
-      if (request.label !== undefined) meta["label"] = request.label;
-      if (result.taskId !== undefined) meta["taskId"] = result.taskId;
-      if (result.perModelUsage !== undefined) meta["perModelUsage"] = result.perModelUsage;
-      if (result.sessionRef.spawnedBy !== undefined) meta["spawnedBy"] = result.sessionRef.spawnedBy;
-      if (result.error?.code !== undefined) meta["errorCode"] = result.error.code;
+      const meta = resultMeta(result, request);
 
       return {
         output: renderDelegateResult(result, request),

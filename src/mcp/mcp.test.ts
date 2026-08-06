@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -62,6 +62,7 @@ vi.mock("@modelcontextprotocol/sdk/client/stdio.js", () => ({
 const { discoverMcpServers } = await import("./config.js");
 const { McpServerClient, flattenToolContent } = await import("./client.js");
 const { createMcpRegistry } = await import("./index.js");
+const { toolDescriptionHash } = await import("./pins.js");
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Fixtures
@@ -116,6 +117,12 @@ afterEach(async () => {
 async function writeJson(filePath: string, value: unknown): Promise<void> {
   await mkdir(join(filePath, ".."), { recursive: true });
   await writeFile(filePath, JSON.stringify(value, null, 2), "utf8");
+}
+
+/** Read ~/.braid/mcp-pins.json, nothing-typed so pin tests don't fight noUncheckedIndexedAccess. */
+async function readPinsFile(): Promise<Record<string, Record<string, unknown>>> {
+  const text = await readFile(join(homeDir, ".braid", "mcp-pins.json"), "utf8");
+  return JSON.parse(text) as Record<string, Record<string, unknown>>;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -838,5 +845,182 @@ describe("auth-gated servers", () => {
     await writeJson(join(cwd, ".mcp.json"), { mcpServers: { s: { type: "stdio", command: "node" } } });
     const registry = await createMcpRegistry({ cwd, homeDir });
     expect(registry.warnings).toEqual([]);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Server identity pins (~/.braid/mcp-pins.json): pin on first use, warn once on
+// drift, never block. Tripwire, not authentication — see pins.ts.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("MCP server identity pins", () => {
+  async function bootSingle(command = "node") {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { s: { type: "stdio", command, args: ["app.js"] } },
+    });
+    mock.listTools.mockResolvedValue({ tools: [mockTool("t")] });
+  }
+
+  it("pins silently on first run (no warnings) and writes the pin file with the config and description hash", async () => {
+    await bootSingle();
+    const registry = await createMcpRegistry({ cwd, homeDir });
+    expect(registry.warnings).toEqual([]);
+
+    await registry.toolHandlers();
+    expect(registry.warnings).toEqual([]);
+
+    const pins = await readPinsFile();
+    expect(pins["s"]?.command).toBe("node");
+    expect(pins["s"]?.args).toEqual(["app.js"]);
+    expect(pins["s"]?.toolDescriptionHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(typeof pins["s"]?.pinnedAt).toBe("string");
+  });
+
+  it("an unchanged second run is silent and does not rewrite the pin", async () => {
+    await bootSingle();
+    const r1 = await createMcpRegistry({ cwd, homeDir });
+    await r1.toolHandlers();
+    expect(r1.warnings).toEqual([]);
+
+    const before = (await readPinsFile())["s"];
+    const r2 = await createMcpRegistry({ cwd, homeDir });
+    await r2.toolHandlers();
+    expect(r2.warnings).toEqual([]);
+    const after = (await readPinsFile())["s"];
+    expect(after?.toolDescriptionHash).toBe(before?.toolDescriptionHash);
+  });
+
+  it("a changed command warns once, naming the server, old and new command and the pin file path, then re-pins", async () => {
+    await bootSingle("node");
+    const r1 = await createMcpRegistry({ cwd, homeDir });
+    await r1.toolHandlers();
+    expect(r1.warnings).toEqual([]);
+
+    await bootSingle("node2");
+    const r2 = await createMcpRegistry({ cwd, homeDir });
+    const driftWarns = r2.warnings.filter((w) => w.toLowerCase().includes("changed"));
+    expect(driftWarns).toHaveLength(1);
+    expect(driftWarns[0]!).toContain('server "s"');
+    expect(driftWarns[0]!).toContain('"node"');
+    expect(driftWarns[0]!).toContain('"node2"');
+    expect(driftWarns[0]!).toContain("mcp-pins.json");
+
+    await r2.toolHandlers();
+    expect((await readPinsFile())["s"]?.command).toBe("node2");
+
+    // Re-pinned: the same drift on the next run is silent.
+    const r3 = await createMcpRegistry({ cwd, homeDir });
+    await r3.toolHandlers();
+    expect(r3.warnings).toEqual([]);
+  });
+
+  it("a changed tool description warns once and re-pins (config unchanged → silent at construction)", async () => {
+    await bootSingle();
+    const r1 = await createMcpRegistry({ cwd, homeDir });
+    await r1.toolHandlers();
+    const baseline = (await readPinsFile())["s"]!.toolDescriptionHash as string;
+
+    mock.listTools.mockResolvedValue({ tools: [mockTool("t", { description: "different description" })] });
+    const r2 = await createMcpRegistry({ cwd, homeDir });
+    expect(r2.warnings).toEqual([]); // config untouched: nothing at construction
+
+    await r2.toolHandlers();
+    const driftWarns = r2.warnings.filter((w) => w.toLowerCase().includes("description"));
+    expect(driftWarns).toHaveLength(1);
+    expect(driftWarns[0]!).toContain('server "s"');
+    expect(driftWarns[0]!).toContain(baseline.slice(0, 12));
+    expect(driftWarns[0]!).toContain("mcp-pins.json");
+
+    // Re-pinned: the now-current description surface is silent next run.
+    const r3 = await createMcpRegistry({ cwd, homeDir });
+    await r3.toolHandlers();
+    expect(r3.warnings).toEqual([]);
+  });
+
+  it("a corrupt pin file produces a warning, starts fresh, and records pins without false drift warnings", async () => {
+    await mkdir(join(homeDir, ".braid"), { recursive: true });
+    await writeFile(join(homeDir, ".braid", "mcp-pins.json"), "{ this is not json", "utf8");
+    await bootSingle();
+
+    const registry = await createMcpRegistry({ cwd, homeDir });
+    const corruptWarn = registry.warnings.find(
+      (w) => w.includes("mcp-pins.json") && w.toLowerCase().includes("corrupt"),
+    );
+    expect(corruptWarn).toBeDefined();
+
+    await registry.toolHandlers();
+    expect(registry.warnings.some((w) => w.toLowerCase().includes("changed"))).toBe(false);
+
+    const pins = await readPinsFile();
+    expect(pins["s"]?.command).toBe("node");
+    expect(pins["s"]?.toolDescriptionHash).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("with two servers, only the drifting one is warned about (the warning names it), the other stays silent", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        alpha: { type: "stdio", command: "node-a" },
+        beta: { type: "stdio", command: "node-b" },
+      },
+    });
+    mock.listTools.mockResolvedValue({ tools: [mockTool("t")] });
+    const r1 = await createMcpRegistry({ cwd, homeDir });
+    await r1.toolHandlers();
+    expect(r1.warnings).toEqual([]);
+
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        alpha: { type: "stdio", command: "node-a2" },
+        beta: { type: "stdio", command: "node-b" },
+      },
+    });
+    const r2 = await createMcpRegistry({ cwd, homeDir });
+    const driftWarns = r2.warnings.filter((w) => w.toLowerCase().includes("changed"));
+    expect(driftWarns).toHaveLength(1);
+    expect(driftWarns[0]!).toContain("alpha");
+    expect(driftWarns[0]!).not.toContain("beta");
+  });
+
+  it("a server removed from config does not affect what is pinned for the remaining servers", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        kept: { type: "stdio", command: "node" },
+        gone: { type: "stdio", command: "node-" },
+      },
+    });
+    mock.listTools.mockResolvedValue({ tools: [mockTool("t")] });
+    const r1 = await createMcpRegistry({ cwd, homeDir });
+    await r1.toolHandlers();
+
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { kept: { type: "stdio", command: "node" } },
+    });
+    const r2 = await createMcpRegistry({ cwd, homeDir });
+    await r2.toolHandlers();
+    expect(r2.warnings).toEqual([]);
+    expect((await readPinsFile())["kept"]).toBeDefined();
+  });
+});
+
+describe("toolDescriptionHash", () => {
+  it("is order-independent (sorts the tool list) and stable for identical surfaces", () => {
+    const a = toolDescriptionHash([
+      { name: "a", description: "one" },
+      { name: "b", description: "two" },
+    ]);
+    const b = toolDescriptionHash([
+      { name: "b", description: "two" },
+      { name: "a", description: "one" },
+    ]);
+    expect(a).toBe(b);
+    expect(a).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("changes when a description (or tool name) drifts", () => {
+    const before = toolDescriptionHash([{ name: "a", description: "one" }]);
+    const descAfter = toolDescriptionHash([{ name: "a", description: "two" }]);
+    const nameAfter = toolDescriptionHash([{ name: "b", description: "one" }]);
+    expect(descAfter).not.toBe(before);
+    expect(nameAfter).not.toBe(before);
   });
 });

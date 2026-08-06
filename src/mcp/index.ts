@@ -44,12 +44,15 @@ import { parse as parseJsonc, type ParseError } from "jsonc-parser";
 import type { ToolContext, ToolDefinition, ToolHandler, ToolResult } from "../types.js";
 import { discoverMcpServers } from "./config.js";
 import { McpServerClient } from "./client.js";
+import { verifyConfigPins, verifyToolDescriptionPin, writePins } from "./pins.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 
 export { discoverMcpServers } from "./config.js";
 export type { DiscoverMcpServersResult, McpServerConfigResolved } from "./config.js";
 export { McpServerClient, flattenToolContent } from "./client.js";
 export type { McpConnectionState, McpClientOptions } from "./client.js";
+export { pinPath, loadPins, writePins, verifyConfigPins, verifyToolDescriptionPin, toolDescriptionHash } from "./pins.js";
+export type { McpPins, McpServerPin } from "./pins.js";
 
 export interface CreateMcpRegistryOptions {
   cwd: string;
@@ -107,6 +110,12 @@ export async function createMcpRegistry(options: CreateMcpRegistryOptions): Prom
   const discovered = await discoverMcpServers(options.cwd, options.homeDir);
   const warnings: string[] = [...discovered.warnings];
 
+  // Pin/verify each server's identity now (config stage, before anything
+  // connects): first use pins silently, command/args/url drift warns once and
+  // re-pins, pin-file IO trouble warns and proceeds. The returned map is handed
+  // to the connect stage below, which fills in each server's description hash.
+  const pins = await verifyConfigPins(discovered.servers, options.homeDir, warnings);
+
   const authGated = await loadAuthGatedServerNames(options.homeDir, warnings);
 
   const clients: McpServerClient[] = [];
@@ -132,16 +141,27 @@ export async function createMcpRegistry(options: CreateMcpRegistryOptions): Prom
     if (cachedHandlers) return cachedHandlers;
 
     const perServer = await Promise.all(
-      clients.map(async (client): Promise<ToolHandler[]> => {
+      clients.map(async (client): Promise<{ handlers: ToolHandler[]; pinsChanged: boolean }> => {
         const listed = await client.listTools();
         if (!listed.ok) {
           warnings.push(`mcp: ${listed.reason}`);
-          return [];
+          return { handlers: [], pinsChanged: false };
         }
-        return listed.tools.map((tool) => buildToolHandler(client, tool));
+        // After a successful list, compare the tool surface against the pin:
+        // first connect records the baseline silently, later drift warns once
+        // (see pins.ts). Uses client's raw tools, pre-untrusted-marker.
+        const pinsChanged = verifyToolDescriptionPin(client.name, listed.tools, pins, options.homeDir, warnings);
+        return { handlers: listed.tools.map((tool) => buildToolHandler(client, tool)), pinsChanged };
       }),
     );
-    const allHandlers = perServer.flat();
+    const allHandlers = perServer.flatMap((r) => r.handlers);
+
+    // Single batched write after the parallel connect pass: concurrent servers
+    // must not interleave tmp/rename and clobber each other's description
+    // hashes. If nothing drifted, the pin file is untouched.
+    if (perServer.some((r) => r.pinsChanged)) {
+      await writePins(pins, options.homeDir, warnings);
+    }
 
     if (allHandlers.length > deferLoadingAbove) {
       const deferredHandlers: McpToolHandler[] = allHandlers.map((h) => ({ ...h, deferred: true }));

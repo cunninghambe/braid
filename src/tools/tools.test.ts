@@ -24,6 +24,7 @@ import {
   grepTool,
   shellTool,
 } from "./index.js";
+import type { ToolHandler } from "../types.js";
 import { createEvaluator } from "../permissions/evaluator.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -820,5 +821,267 @@ describe("createToolExecutor: remember for the session", () => {
 
     expect(memory.size).toBe(0);
     expect(memory.has(approvalScopeFor("Bash", { command: "echo hi" }))).toBe(false);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Taint gating — destructive tools after externally-originated content
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Minimal handler with a chosen name and canned result, so tests can
+ *  fabricate WebFetch/WebSearch/mcp__ handlers the built-in set lacks. */
+function stubTool(name: string, output = "stub ok", isError = false): ToolHandler {
+  return {
+    definition: { name, description: `stub ${name}`, inputSchema: { type: "object" } },
+    run: async () => ({ output, isError }),
+  };
+}
+
+/** Fresh per-session taint state wired to ToolExecutorOptions the way
+ *  createRunTool's closure map is. */
+function taintCallbacks(): {
+  isTainted: (sessionId: string) => boolean;
+  markTainted: (sessionId: string, tainted?: boolean) => void;
+} {
+  const flags = new Set<string>();
+  return {
+    isTainted: (id) => flags.has(id),
+    markTainted: (id, tainted) => {
+      if (tainted === false) flags.delete(id);
+      else flags.add(id);
+    },
+  };
+}
+
+describe("createToolExecutor: taint gating", () => {
+  it("taints on a successful WebFetch, then downgrades a Write to ask", async () => {
+    const ask = approver({ granted: true });
+    const taint = taintCallbacks();
+    const ctx = makeCtx(dir, allowAll(), ask);
+    const exec = createToolExecutor(
+      [...builtinTools, stubTool("WebFetch")],
+      ctx,
+      new ApprovalMemory(),
+      { homeDir: dir, ...taint, taintGating: true },
+    );
+    const target = join(dir, "tainted.txt");
+
+    const fetched = await exec("WebFetch", { url: "https://example.com" });
+
+    expect(fetched.isError).toBe(false);
+    expect(taint.isTainted(sessionRef.sessionId)).toBe(true);
+
+    const wrote = await exec("Write", { file_path: target, content: "x" });
+
+    expect(wrote.isError).toBe(false);
+    expect(await readFile(target, "utf-8")).toBe("x");
+    // One prompt, from the taint gate — a plain allow would never have asked.
+    expect(ask.calls).toHaveLength(1);
+    expect(ask.calls[0]!.decision.rule).toBe("braid:taint-gate");
+    // The fresh grant cleared the taint.
+    expect(taint.isTainted(sessionRef.sessionId)).toBe(false);
+  });
+
+  it("read-then-read neither taints nor prompts", async () => {
+    const ask = approver({ granted: false });
+    const taint = taintCallbacks();
+    const file = join(dir, "r.txt");
+    await writeFile(file, "plain", "utf-8");
+    const ctx = makeCtx(dir, allowAll(), ask);
+    const exec = createToolExecutor(builtinTools, ctx, undefined, {
+      homeDir: dir,
+      ...taint,
+      taintGating: true,
+    });
+
+    const first = await exec("Read", { file_path: file });
+    const second = await exec("Read", { file_path: file });
+
+    expect(first.isError).toBe(false);
+    expect(second.isError).toBe(false);
+    expect(taint.isTainted(sessionRef.sessionId)).toBe(false);
+    expect(ask.calls).toHaveLength(0);
+  });
+
+  it("a granted approval clears the taint, allowing the next write unprompted", async () => {
+    const ask = approver({ granted: true });
+    const taint = taintCallbacks();
+    const ctx = makeCtx(dir, allowAll(), ask);
+    const exec = createToolExecutor(
+      [...builtinTools, stubTool("WebFetch")],
+      ctx,
+      new ApprovalMemory(),
+      { homeDir: dir, ...taint, taintGating: true },
+    );
+    const target = join(dir, "cleared.txt");
+
+    await exec("WebFetch", { url: "https://example.com" });
+    const gated = await exec("Write", { file_path: target, content: "a" });
+    expect(gated.isError).toBe(false);
+    expect(ask.calls).toHaveLength(1);
+
+    // Taint cleared, so this identical call is a plain allow again.
+    const after = await exec("Write", { file_path: target, content: "b" });
+
+    expect(after.isError).toBe(false);
+    expect(ask.calls).toHaveLength(1);
+    expect(await readFile(target, "utf-8")).toBe("b");
+  });
+
+  it("a remembered approval does not clear the taint — only a fresh prompt does", async () => {
+    const ask = approver({ granted: true, remember: "session" });
+    const memory = new ApprovalMemory();
+    const taint = taintCallbacks();
+    const ctx = makeCtx(dir, allowAll(), ask);
+    const exec = createToolExecutor(
+      [...builtinTools, stubTool("WebFetch")],
+      ctx,
+      memory,
+      { homeDir: dir, ...taint, taintGating: true },
+    );
+    const target = join(dir, "remembered.txt");
+
+    // Round 1: fetch, then a write that prompts and is remembered. The fresh
+    // grant itself clears, so the session ends this round untainted.
+    await exec("WebFetch", { url: "https://example.com" });
+    const first = await exec("Write", { file_path: target, content: "a" });
+    expect(first.isError).toBe(false);
+    expect(ask.calls).toHaveLength(1);
+    expect(taint.isTainted(sessionRef.sessionId)).toBe(false);
+
+    // Round 2: re-taint, then the SAME write — a memory hit with no fresh
+    // prompt. It runs, and the taint stays.
+    await exec("WebFetch", { url: "https://example.com" });
+    const second = await exec("Write", { file_path: target, content: "a" });
+    expect(second.isError).toBe(false);
+    expect(ask.calls).toHaveLength(1);
+    expect(taint.isTainted(sessionRef.sessionId)).toBe(true);
+
+    // Round 3: a DIFFERENT write subject gates again — proving the memory
+    // hit above did not clear the flag.
+    const target2 = join(dir, "remembered-2.txt");
+    const third = await exec("Write", { file_path: target2, content: "b" });
+    expect(third.isError).toBe(false);
+    expect(ask.calls).toHaveLength(2);
+    expect(ask.calls[1]!.decision.rule).toBe("braid:taint-gate");
+  });
+
+  it("taints on any mcp__-named tool result", async () => {
+    const taint = taintCallbacks();
+    const ctx = makeCtx(dir, allowAll());
+    const exec = createToolExecutor(
+      [...builtinTools, stubTool("mcp__server__thing")],
+      ctx,
+      undefined,
+      { homeDir: dir, ...taint, taintGating: true },
+    );
+
+    const result = await exec("mcp__server__thing", {});
+
+    expect(result.isError).toBe(false);
+    expect(taint.isTainted(sessionRef.sessionId)).toBe(true);
+  });
+
+  it("a failed external-content call does not taint", async () => {
+    const taint = taintCallbacks();
+    const ctx = makeCtx(dir, allowAll());
+    const exec = createToolExecutor(
+      [...builtinTools, stubTool("WebFetch", "boom", true)],
+      ctx,
+      undefined,
+      { homeDir: dir, ...taint, taintGating: true },
+    );
+
+    const result = await exec("WebFetch", { url: "https://example.com" });
+
+    expect(result.isError).toBe(true);
+    expect(taint.isTainted(sessionRef.sessionId)).toBe(false);
+  });
+
+  it("taintGating: false disables the gate, though marking still happens", async () => {
+    const ask = approver({ granted: true });
+    const taint = taintCallbacks();
+    const ctx = makeCtx(dir, allowAll(), ask);
+    const exec = createToolExecutor(
+      [...builtinTools, stubTool("WebFetch")],
+      ctx,
+      undefined,
+      { homeDir: dir, ...taint, taintGating: false },
+    );
+    const target = join(dir, "off.txt");
+
+    await exec("WebFetch", { url: "https://example.com" });
+    expect(taint.isTainted(sessionRef.sessionId)).toBe(true);
+
+    const wrote = await exec("Write", { file_path: target, content: "x" });
+
+    expect(wrote.isError).toBe(false);
+    expect(ask.calls).toHaveLength(0);
+  });
+
+  it("headless tainted write denies, naming the taint gate", async () => {
+    const taint = taintCallbacks();
+    const ctx = makeCtx(dir, allowAll()); // no approver -> headless
+    const exec = createToolExecutor(
+      [...builtinTools, stubTool("WebFetch")],
+      ctx,
+      undefined,
+      { homeDir: dir, ...taint, taintGating: true },
+    );
+    const target = join(dir, "headless.txt");
+
+    await exec("WebFetch", { url: "https://example.com" });
+
+    const result = await exec("Write", { file_path: target, content: "nope" });
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain("braid:taint-gate");
+    expect(result.output).toMatch(/non-interactive run/);
+    await expect(readFile(target, "utf-8")).rejects.toThrow();
+  });
+
+  it("never gates a Read even when the session is tainted", async () => {
+    const ask = approver({ granted: false });
+    const taint = taintCallbacks();
+    const file = join(dir, "tainted-read.txt");
+    await writeFile(file, "data", "utf-8");
+    const ctx = makeCtx(dir, allowAll(), ask);
+    const exec = createToolExecutor(
+      [...builtinTools, stubTool("WebFetch")],
+      ctx,
+      undefined,
+      { homeDir: dir, ...taint, taintGating: true },
+    );
+
+    await exec("WebFetch", { url: "https://example.com" });
+    expect(taint.isTainted(sessionRef.sessionId)).toBe(true);
+
+    const result = await exec("Read", { file_path: file });
+
+    expect(result.isError).toBe(false);
+    expect(result.output).toContain("data");
+    expect(ask.calls).toHaveLength(0);
+  });
+
+  it("a deny still denies first, even in a tainted session", async () => {
+    const ask = approver({ granted: true });
+    const taint = taintCallbacks();
+    const ctx = makeCtx(dir, fixedVerdict("deny", "Write(*)"), ask);
+    const exec = createToolExecutor(
+      [...builtinTools, stubTool("WebFetch")],
+      ctx,
+      undefined,
+      { homeDir: dir, ...taint, taintGating: true },
+    );
+    const target = join(dir, "denied-first.txt");
+
+    await exec("WebFetch", { url: "https://example.com" });
+
+    const result = await exec("Write", { file_path: target, content: "nope" });
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toBe("Permission denied: Write(*)");
+    expect(ask.calls).toHaveLength(0);
+    await expect(readFile(target, "utf-8")).rejects.toThrow();
   });
 });

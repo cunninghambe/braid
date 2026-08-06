@@ -59,9 +59,11 @@ function memoryDir(homeDir: string): string {
  * Apply CLI permission overrides on top of the settings-file evaluator.
  *
  * Precedence is deliberate: a `deny` rule in settings.json still wins over
- * `--allow`, because a persisted deny is a standing decision and a CLI flag is
- * a convenience. `--dangerously-allow-all` is the one escape hatch, and it is
- * named to be uncomfortable to type.
+ * `--allow` — and even over `--dangerously-allow-all` — because a persisted
+ * deny is a standing decision and a CLI flag is a convenience for the run in
+ * front of you, not a license to overwrite a rule the user wrote down on
+ * purpose. The allow-all flag's escape hatch drops `allow`/`ask` friction; it
+ * does not disarm `deny`.
  */
 /**
  * The `--dangerously-allow-all` evaluator, at one level of narrowing.
@@ -70,8 +72,18 @@ function memoryDir(homeDir: string): string {
  * this level may use. Each `intersect` intersects with what it already holds,
  * so the guarantee — a grant can only shrink — holds at any depth rather than
  * only on the first hop.
+ *
+ * `base` is the settings-file evaluator the flag overrides. It is consulted
+ * first at every depth: a `deny` verdict there — including one that comes from
+ * `grantedTools` narrowing inside base, which `base.intersect` carries forward
+ * through the chain below — is a standing decision and wins over the flag's
+ * own allow. Since base is threaded through each `intersect`, a deny written
+ * down (or a sub-agent narrowing imposed) at any level keeps firing on every
+ * check beneath it. Only an allow/ask verdict from base falls through to the
+ * flag.
  */
 function allowAllEvaluator(
+  base: PermissionEvaluator,
   granted: ReadonlySet<string> | undefined,
   allowed: string[] | undefined,
 ): PermissionEvaluator {
@@ -83,18 +95,27 @@ function allowAllEvaluator(
         : new Set(allowed.filter((t) => granted.has(t)));
 
   return {
-    check: (tool: string) =>
-      next === undefined || next.has(tool)
-        ? { verdict: "allow", rule: "--dangerously-allow-all" }
-        : { verdict: "deny", reason: `tool "${tool}" not granted to this sub-agent` },
-    intersect: (further: string[] | undefined) => allowAllEvaluator(next, further),
+    check: (tool: string, input: unknown) => {
+      const fromBase = base.check(tool, input);
+      if (fromBase.verdict === "deny") return fromBase; // a persisted deny is a decision, not friction
+      if (next === undefined || next.has(tool)) {
+        return { verdict: "allow", rule: "--dangerously-allow-all" };
+      }
+      return { verdict: "deny", reason: `tool "${tool}" not granted to this sub-agent` };
+    },
+    intersect: (further: string[] | undefined) =>
+      allowAllEvaluator(base.intersect(further), next, further),
   };
 }
 
-function applyCliPermissions(base: PermissionEvaluator, args: ParsedArgs): PermissionEvaluator {
+export function applyCliPermissions(base: PermissionEvaluator, args: ParsedArgs): PermissionEvaluator {
   if (args.allowAll) {
     return {
-      check: () => ({ verdict: "allow", rule: "--dangerously-allow-all" }),
+      check: (tool: string, input: unknown) => {
+        const fromBase = base.check(tool, input);
+        if (fromBase.verdict === "deny") return fromBase; // a persisted deny is a decision, not friction
+        return { verdict: "allow", rule: "--dangerously-allow-all" };
+      },
       // Even in allow-all mode, a child's tool grant must only ever narrow.
       //
       // This has to compose across levels, not just one hop: the earlier
@@ -103,8 +124,10 @@ function applyCliPermissions(base: PermissionEvaluator, args: ParsedArgs): Permi
       // a tool its parent had dropped and get it. Nothing exploited that today
       // only because the broker independently clamps a child's tools to the
       // parent's — but a permission object whose safety depends on a caller
-      // remembering to clamp is not one.
-      intersect: (allowed: string[] | undefined) => allowAllEvaluator(undefined, allowed),
+      // remembering to clamp is not one. `allowAllEvaluator` carries the
+      // narrowed set forward AND keeps consulting `base` for standing denies
+      // at every depth (see its doc comment).
+      intersect: (allowed: string[] | undefined) => allowAllEvaluator(base, undefined, allowed),
     };
   }
 
@@ -605,7 +628,7 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
     try {
       warn(harness.warnings);
       if (args.allowAll) {
-        process.stderr.write("braid: --dangerously-allow-all is active; no tool call will be gated.\n");
+        process.stderr.write("braid: --dangerously-allow-all is active; permission checks are skipped except written-down deny rules.\n");
       }
 
       const prepared = await prepareSession(args, home, harness);
@@ -706,7 +729,7 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
   try {
     warn(harness.warnings);
     if (args.allowAll) {
-      process.stderr.write("braid: --dangerously-allow-all is active; no tool call will be gated.\n");
+      process.stderr.write("braid: --dangerously-allow-all is active; permission checks are skipped except written-down deny rules.\n");
     }
 
     const prepared = await prepareSession(args, home, harness);

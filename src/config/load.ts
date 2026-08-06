@@ -222,4 +222,10 @@ function validateConfig(config: BraidConfig, warnings: string[]): void {
       warnings.push(`sandbox.${list}: expected an array of path strings`);
     }
   }
+
+  // A typo'd taintGating should surface at load rather than silently flipping
+  // destructive-tool gating off — boolean scalar, same shape as the checks above.
+  if (config.taintGating !== undefined && typeof config.taintGating !== "boolean") {
+    warnings.push(`taintGating: expected a boolean, got ${JSON.stringify(config.taintGating)}`);
+  }
 }

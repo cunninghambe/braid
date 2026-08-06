@@ -365,6 +365,70 @@ export function parseApprovalAnswer(line: string | null): ApprovalAnswer {
   return "no";
 }
 
+export interface ResolveApprovalOptions {
+  request: ApprovalRequest;
+  scope: ApprovalScope;
+  reader: LineReader;
+  /** Registers the Ctrl-C canceller for the duration of the read, if any. */
+  setCancel: (fn: (() => void) | undefined) => void;
+}
+
+/**
+ * Answer one approval question against the human on the shared stdin.
+ *
+ * One consumer of stdin, and approval answers never come from a non-TTY
+ * stream. The reader drains piped input eagerly (see `createLineReader`), so
+ * reading an answer here while stdin is piped would swallow the line the next
+ * turn was waiting for: the queued command would be parsed as a "y/n/a" and
+ * silently never run as a turn. On a non-TTY stream, then, the approval fails
+ * closed with a visible reason and consumes nothing — mirroring the headless
+ * "approval unavailable" deny — so every queued line still runs. `setCancel`
+ * lets `startRepl`'s SIGINT handler interrupt an outstanding prompt.
+ */
+export async function resolveApproval(options: ResolveApprovalOptions): Promise<ApprovalDecision> {
+  const { request, scope, reader, setCancel } = options;
+
+  if (!process.stdin.isTTY) {
+    process.stdout.write(
+      `braid: needs approval to run ${request.toolName}, but stdin is not a TTY — ` +
+        "interactive approval is unavailable in a non-interactive run. No queued input was consumed.\n",
+    );
+    return { granted: false, reason: "denied: approval requires an interactive (TTY) stdin" };
+  }
+
+  process.stdout.write(formatApprovalPrompt(request, scope));
+
+  let cancelled = false;
+  const cancelledSignal = new Promise<void>((resolve) => {
+    setCancel(() => {
+      cancelled = true;
+      resolve();
+    });
+  });
+
+  try {
+    // Whichever settles first wins; a line that arrives after a Ctrl-C stays
+    // in the reader's buffer and is picked up by the main prompt.
+    await Promise.race([reader.waitForLine(), cancelledSignal]);
+  } finally {
+    setCancel(undefined);
+  }
+
+  if (cancelled) return { granted: false, reason: "cancelled with Ctrl-C" };
+
+  switch (parseApprovalAnswer(reader.take())) {
+    case "always":
+      process.stdout.write(`braid: approved — remembering ${scope.label} for the rest of this session.\n`);
+      return { granted: true, remember: "session" };
+    case "yes":
+      process.stdout.write("braid: approved (this call only).\n");
+      return { granted: true };
+    default:
+      process.stdout.write("braid: refused.\n");
+      return { granted: false, reason: "the user declined at the approval prompt" };
+  }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Slash commands
 // ─────────────────────────────────────────────────────────────────────────────
@@ -472,43 +536,18 @@ export async function startRepl(options: ReplOptions): Promise<number> {
    * `ask` is not a deny here: there is a human on the other end of `rl`.
    *
    * Runs *during* a turn — the engine is blocked inside a tool call waiting on
-   * this promise — which is why it reads through the shared `reader` rather
-   * than opening a second consumer of stdin.
+   * this promise. Delegates to `resolveApproval`, which reads through the same
+   * single `reader` the prompt uses and never reads from a non-TTY stdin.
    */
-  const requestApproval: ApprovalFn = async (request: ApprovalRequest): Promise<ApprovalDecision> => {
-    const scope = approvalScopeFor(request.toolName, request.input, request.decision);
-    process.stdout.write(formatApprovalPrompt(request, scope));
-
-    let cancelled = false;
-    const cancelledSignal = new Promise<void>((resolve) => {
-      cancelApproval = () => {
-        cancelled = true;
-        resolve();
-      };
+  const requestApproval: ApprovalFn = (request) =>
+    resolveApproval({
+      request,
+      scope: approvalScopeFor(request.toolName, request.input, request.decision),
+      reader,
+      setCancel: (fn) => {
+        cancelApproval = fn;
+      },
     });
-
-    try {
-      // Whichever settles first wins; a line that arrives after a Ctrl-C stays
-      // in the reader's buffer and is picked up by the main prompt.
-      await Promise.race([reader.waitForLine(), cancelledSignal]);
-    } finally {
-      cancelApproval = undefined;
-    }
-
-    if (cancelled) return { granted: false, reason: "cancelled with Ctrl-C" };
-
-    switch (parseApprovalAnswer(reader.take())) {
-      case "always":
-        process.stdout.write(`braid: approved — remembering ${scope.label} for the rest of this session.\n`);
-        return { granted: true, remember: "session" };
-      case "yes":
-        process.stdout.write("braid: approved (this call only).\n");
-        return { granted: true };
-      default:
-        process.stdout.write("braid: refused.\n");
-        return { granted: false, reason: "the user declined at the approval prompt" };
-    }
-  };
 
   /**
    * Register the approver under the session's CURRENT id. Called again as the

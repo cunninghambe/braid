@@ -176,7 +176,7 @@ export interface BrokerDeps {
   writeChildHeader?: (opts: WriteSessionHeaderOpts) => void | Promise<void>;
 }
 
-/** A background child, as seen by the harness (not by the model). */
+  /** A background child, as seen by the harness (not by the model). */
 export interface BackgroundTaskInfo {
   id: string;
   label: string;
@@ -185,9 +185,37 @@ export interface BackgroundTaskInfo {
   status: "running" | "done";
 }
 
+/**
+ * A `DelegateFn` carrying the broker's background-redeem surface.
+ *
+ * Call sites pass `broker.delegate` typed as a plain `DelegateFn` — that is the
+ * `ToolContext.delegate` contract, and the composition root must not be edited
+ * to pass anything wider. So the redeem endpoint rides on the function object
+ * itself: assigning properties keeps the call signature intact, and
+ * `asBrokerDelegate` recovers them on the far side of `attachDelegate`.
+ */
+export interface BrokerDelegate extends DelegateFn {
+  awaitTask(id: string): Promise<DelegateResult>;
+  pendingTasks(): BackgroundTaskInfo[];
+}
+
+/**
+ * Narrow a `DelegateFn` to a `BrokerDelegate` when it carries the background
+ * surface, `undefined` when it doesn't (or is absent entirely). The latter is
+ * how the `Delegate` tool tells the legacy attach path — which only ever had
+ * the spawn endpoint — from a real broker's delegate.
+ */
+export function asBrokerDelegate(fn: DelegateFn | undefined): BrokerDelegate | undefined {
+  if (!fn) return undefined;
+  const candidate = fn as unknown as Partial<BrokerDelegate>;
+  return typeof candidate.awaitTask === "function" && typeof candidate.pendingTasks === "function"
+    ? (candidate as BrokerDelegate)
+    : undefined;
+}
+
 export interface DelegateBroker {
-  /** Hand this to `ToolContext.delegate`. */
-  readonly delegate: DelegateFn;
+  /** Hand this to `ToolContext.delegate`; the redeem surface rides on it. */
+  readonly delegate: BrokerDelegate;
   /** Background children that have not settled yet. */
   pendingTasks(): BackgroundTaskInfo[];
   /**
@@ -879,131 +907,137 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
     }
   }
 
-  // ── entry point ───────────────────────────────────────────────────────────
+  // ── entry points ───────────────────────────────────────────────────────────
 
-  const delegate: DelegateFn = async (req: DelegateRequest): Promise<DelegateResult> => {
-    let planned: Planned;
+  function pendingTasks(): BackgroundTaskInfo[] {
+    return [...tasks.values()].filter((t) => t.info.status === "running").map((t) => ({ ...t.info }));
+  }
+
+  async function awaitTask(id: string): Promise<DelegateResult> {
+    const entry = tasks.get(id);
+    if (!entry) {
+      const known = [...tasks.keys()].join(", ") || "(none)";
+      return refuse(
+        "(unknown task)",
+        toolFailure(`no background task with id "${id}". Known task ids: ${known}.`),
+      );
+    }
     try {
-      // `DelegateFn` is typed on the model-facing request; the `Delegate` tool
-      // hands over the structural superset that also carries `spawnedBy`.
-      planned = plan((req ?? {}) as BrokeredDelegateRequest);
+      return await entry.promise;
     } catch (err) {
-      return refuse(req?.agent ?? req?.model ?? "(unresolved)", {
+      return refuse("(background task)", {
         code: "internal",
-        message: `delegation could not be planned: ${describe(err)}`,
+        message: `background task "${id}" failed: ${describe(err)}`,
         retryable: false,
         cause: err,
       });
     }
-    if (planned.kind === "reject") return planned.result;
-    const p = planned.plan;
+  }
 
-    if (req.background === true) {
-      // §6.9: the last ~5% of budget is reserved for wrap-up, so new background
-      // children don't blow the cap mid-fan-out.
-      if (deps.budget && p.model.engine !== "anthropic" && !deps.budget.canStartBackgroundChild()) {
-        return failure(
-          p,
-          {
-            code: "budget_exhausted",
-            message:
-              `background child on "${p.model.alias}" was not started: the session is inside the ` +
-              `reserved wrap-up margin of its metered budget. Run this in the foreground if it is ` +
-              `essential, or finish and report.`,
-            retryable: false,
-          },
-          zeroUsage(),
-        );
-      }
-
-      const id = nextTaskId();
-      const info: BackgroundTaskInfo = { id, label: p.label, model: p.model.alias, status: "running" };
-      const promise = (async (): Promise<DelegateResult> => {
-        const release = await semaphore.acquire();
-        try {
-          const settled = await spawn(p, { allowFallback: true });
-          // The settled result is retrieved by task id; carrying the id back
-          // keeps it self-identifying for a caller holding several at once.
-          settled.taskId = id;
-          return settled;
-        } catch (err) {
-          const failed = failure(
-            p,
-            { code: "internal", message: `background child failed: ${describe(err)}`, retryable: false, cause: err },
-            zeroUsage(),
-          );
-          failed.taskId = id;
-          return failed;
-        } finally {
-          release();
-          info.status = "done";
-        }
-      })();
-      // Nobody may have awaited it yet; an unhandled rejection would be fatal.
-      promise.catch(() => undefined);
-      tasks.set(id, { info, promise });
-
-      const ack: DelegateResult = {
-        ok: true,
-        // `taskId` is the handle; `result` is prose. They were the same string
-        // once, which meant a coordinator reading the result got an opaque
-        // token and anything reading the handle had to know it was in there.
-        taskId: id,
-        result:
-          `Background task "${id}" is running on ${p.model.alias} (label: ${p.label}). ` +
-          `Its result will be delivered separately.`,
-        model: p.model.alias,
-        usage: zeroUsage(),
-        sessionRef: { sessionId: id, projectHash: parent.ref.projectHash, parentSessionId: parent.ref.sessionId },
-        note:
-          `background task "${id}" started on ${p.model.alias} (label: ${p.label}). It runs while you ` +
-          `continue; its result is delivered separately. Do not wait on it by polling — carry on with ` +
-          `work that does not depend on it.`,
-      };
-      if (p.spawnedBy !== undefined) ack.sessionRef.spawnedBy = p.spawnedBy;
-      return ack;
-    }
-
-    const release = await semaphore.acquire();
-    try {
-      return await spawn(p, { allowFallback: true });
-    } catch (err) {
-      return failure(
-        p,
-        { code: "internal", message: `delegation failed: ${describe(err)}`, retryable: false, cause: err },
-        zeroUsage(),
-      );
-    } finally {
-      release();
-    }
-  };
-
-  return {
-    delegate,
-    pendingTasks(): BackgroundTaskInfo[] {
-      return [...tasks.values()].filter((t) => t.info.status === "running").map((t) => ({ ...t.info }));
-    },
-    async awaitTask(id: string): Promise<DelegateResult> {
-      const entry = tasks.get(id);
-      if (!entry) {
-        const known = [...tasks.keys()].join(", ") || "(none)";
-        return refuse(
-          "(unknown task)",
-          toolFailure(`no background task with id "${id}". Known task ids: ${known}.`),
-        );
-      }
+  const delegate = Object.assign(
+    async (req: DelegateRequest): Promise<DelegateResult> => {
+      let planned: Planned;
       try {
-        return await entry.promise;
+        // `DelegateFn` is typed on the model-facing request; the `Delegate` tool
+        // hands over the structural superset that also carries `spawnedBy`.
+        planned = plan((req ?? {}) as BrokeredDelegateRequest);
       } catch (err) {
-        return refuse("(background task)", {
+        return refuse(req?.agent ?? req?.model ?? "(unresolved)", {
           code: "internal",
-          message: `background task "${id}" failed: ${describe(err)}`,
+          message: `delegation could not be planned: ${describe(err)}`,
           retryable: false,
           cause: err,
         });
       }
+      if (planned.kind === "reject") return planned.result;
+      const p = planned.plan;
+
+      if (req.background === true) {
+        // §6.9: the last ~5% of budget is reserved for wrap-up, so new background
+        // children don't blow the cap mid-fan-out.
+        if (deps.budget && p.model.engine !== "anthropic" && !deps.budget.canStartBackgroundChild()) {
+          return failure(
+            p,
+            {
+              code: "budget_exhausted",
+              message:
+                `background child on "${p.model.alias}" was not started: the session is inside the ` +
+                `reserved wrap-up margin of its metered budget. Run this in the foreground if it is ` +
+                `essential, or finish and report.`,
+              retryable: false,
+            },
+            zeroUsage(),
+          );
+        }
+
+        const id = nextTaskId();
+        const info: BackgroundTaskInfo = { id, label: p.label, model: p.model.alias, status: "running" };
+        const promise = (async (): Promise<DelegateResult> => {
+          const release = await semaphore.acquire();
+          try {
+            const settled = await spawn(p, { allowFallback: true });
+            // The settled result is retrieved by task id; carrying the id back
+            // keeps it self-identifying for a caller holding several at once.
+            settled.taskId = id;
+            return settled;
+          } catch (err) {
+            const failed = failure(
+              p,
+              { code: "internal", message: `background child failed: ${describe(err)}`, retryable: false, cause: err },
+              zeroUsage(),
+            );
+            failed.taskId = id;
+            return failed;
+          } finally {
+            release();
+            info.status = "done";
+          }
+        })();
+        // Nobody may have awaited it yet; an unhandled rejection would be fatal.
+        promise.catch(() => undefined);
+        tasks.set(id, { info, promise });
+
+        const ack: DelegateResult = {
+          ok: true,
+          // `taskId` is the handle; `result` is prose. They were the same string
+          // once, which meant a coordinator reading the result got an opaque
+          // token and anything reading the handle had to know it was in there.
+          taskId: id,
+          result:
+            `Background task "${id}" is running on ${p.model.alias} (label: ${p.label}). ` +
+            `Redeem its result later with Delegate({ taskId: "${id}" }).`,
+          model: p.model.alias,
+          usage: zeroUsage(),
+          sessionRef: { sessionId: id, projectHash: parent.ref.projectHash, parentSessionId: parent.ref.sessionId },
+          note:
+            `background task "${id}" started on ${p.model.alias} (label: ${p.label}). It runs while you ` +
+            `continue; redeem it later with Delegate({ taskId: "${id}" }). Do not wait on it by polling — ` +
+            `carry on with work that does not depend on it.`,
+        };
+        if (p.spawnedBy !== undefined) ack.sessionRef.spawnedBy = p.spawnedBy;
+        return ack;
+      }
+
+      const release = await semaphore.acquire();
+      try {
+        return await spawn(p, { allowFallback: true });
+      } catch (err) {
+        return failure(
+          p,
+          { code: "internal", message: `delegation failed: ${describe(err)}`, retryable: false, cause: err },
+          zeroUsage(),
+        );
+      } finally {
+        release();
+      }
     },
-  };
+    // The redeem/list surface rides on the function object (see `BrokerDelegate`
+    // and `asBrokerDelegate`): the same thing `attachDelegate` hands over typed
+    // as a bare `DelegateFn` is also the one callers narrow back with.
+    { awaitTask, pendingTasks },
+  );
+
+  return { delegate, pendingTasks, awaitTask };
 }
 
 function normalizeFraction(value: number | undefined): number {

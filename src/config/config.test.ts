@@ -137,6 +137,36 @@ describe("loadConfig", () => {
   });
 });
 
+describe("taintGating config", () => {
+  it("defaults to on", () => {
+    expect(defaultConfig.taintGating).toBe(true);
+    expect(defaultConfig.taintGating).not.toBeUndefined();
+  });
+
+  it("lets a user layer turn taint gating off", async () => {
+    await writeFileEnsuringDir(userConfigPath(), `{ "taintGating": false }`);
+    const { config } = await loadConfig(projectDir);
+    expect(config.taintGating).toBe(false);
+  });
+
+  it("lets a project layer re-enable it, project wins", async () => {
+    await writeFileEnsuringDir(userConfigPath(), `{ "taintGating": false }`);
+    await writeFileEnsuringDir(projectConfigPath(projectDir), `{ "taintGating": true }`);
+    const { config } = await loadConfig(projectDir);
+    expect(config.taintGating).toBe(true);
+  });
+
+  it("reports a non-boolean taintGating as a warning, not a crash", async () => {
+    await writeFileEnsuringDir(userConfigPath(), `{ "taintGating": "sometimes" }`);
+    const { config, warnings } = await loadConfig(projectDir);
+    // Value is preserved as written, for doctor to report accurately.
+    expect(config.taintGating).toBe("sometimes" as never);
+    expect(warnings).toEqual(
+      expect.arrayContaining([expect.stringContaining("taintGating: expected a boolean")]),
+    );
+  });
+});
+
 describe("mergeBraidConfig", () => {
   it("deep-merges nested plain objects", () => {
     const merged = mergeBraidConfig(defaultConfig, {

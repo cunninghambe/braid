@@ -61,6 +61,24 @@ export interface ApprovalScope {
 /** Tools whose permission subject is a shell command line. Mirrors the evaluator's set. */
 const COMMAND_TOOLS: ReadonlySet<string> = new Set(["Bash", "Shell", "PowerShell", "Pwsh"]);
 
+/**
+ * Tools a session consumes externally-originated content from.
+ *
+ * The taint gate's trigger set. `mcp__` is structural — every MCP result is
+ * a server's answer, and the user did not write that server, so nothing
+ * matching the prefix can ever be trusted the way tools the user scoped are.
+ * WebFetch/WebSearch beside it are the other two ways content enters that
+ * the model did not generate from local state.
+ */
+function isExternalContentTool(name: string): boolean {
+  return name === "WebFetch" || name === "WebSearch" || name.startsWith("mcp__");
+}
+
+/** Destructive tools a tainted session may not call silently. Deliberately a
+ *  short whitelist, not a complement of "read-only": a future mutating tool
+ *  must be added here by decision, not sweep silently under the gate. */
+const TAINT_DESTRUCTIVE_TOOLS: ReadonlySet<string> = new Set(["Bash", "Write", "Edit"]);
+
 /** Input fields that name a filesystem path, in priority order. Mirrors the evaluator's list. */
 const PATH_FIELDS = ["file_path", "path", "notebook_path"] as const;
 
@@ -398,6 +416,29 @@ export interface ToolExecutorOptions {
   /** Home directory for the protected-config set and the audit log.
    *  Defaults to `os.homedir()`; tests override with a throwaway dir. */
   homeDir?: string;
+  /**
+   * Tools whose results are externally-originated content: a fetched page,
+   * a search result, an MCP server's answer. Consuming any of these marks
+   * the session tainted, which gates destructive tools until a human is
+   * back in the loop (§ spec P7 / README "Permissions"). Prose marks trigger
+   * this, but prose cannot enforce anything — this is the first mechanical
+   * consequence, and the naming here is what makes it possible.
+   */
+  isTainted?: (sessionId: string) => boolean;
+  /**
+   * Record (true, default) or clear (false) the taint flag for a session.
+   * `markTainted(sessionId)` is the shorthand consumed by the executor after
+   * an external-content call; `markTainted(sessionId, false)` is how a fresh
+   * human grant clears it. Optional value so the call sites read as the
+   * two-state toggle the spec describes without a third callback.
+   */
+  markTainted?: (sessionId: string, tainted?: boolean) => void;
+  /**
+   * Master switch. Defaults to OFF when omitted so callers that predate
+   * taint gating (or deliberately construct a plain executor) are unchanged;
+   * `cli/wire.ts` passes `config.taintGating ?? true` through `createRunTool`.
+   */
+  taintGating?: boolean;
 }
 
 export function createToolExecutor(
@@ -439,14 +480,34 @@ export function createToolExecutor(
       return { output: `Permission denied: ${decision.rule ?? name}`, isError: true };
     }
 
-    // Part E: an `allow` on the spelling may still not rewrite the files the
-    // rules are read from. The override converts to `ask`; deny already
-    // denied up top and a native `ask` flows below unchanged.
+    // Part E + taint gate: an `allow` on the spelling may still be downgraded.
+    //
+    // Part E: the rules files themselves — deny already denied up top and a
+    // native `ask` flows below unchanged. Taint gate: a session that has
+    // consumed externally-originated content must not keep silently running
+    // destructive tools. This is the first mechanical consequence of the
+    // data-not-instructions marking; it bounds what injected instructions
+    // could otherwise do silently, and it does not pretend to detect
+    // injection. A fresh human grant clears the taint (below), so the gate
+    // is "one human re-engaged", not a permanent lock.
     let gate = decision;
     let source: AuditSource = "primary";
     if (gate.verdict === "allow") {
+      if (
+        opts.taintGating &&
+        opts.isTainted?.(ctx.sessionRef.sessionId) &&
+        TAINT_DESTRUCTIVE_TOOLS.has(name)
+      ) {
+        // Downgrade to `ask` with a braid-owned rule label; the normal
+        // approval flow then decides — REPL prompts, headless denies with
+        // the standard no-approver message. The rule label is what the
+        // denial names, so a headless refusal is self-explaining.
+        gate = { verdict: "ask", rule: "braid:taint-gate" };
+      }
       const override = await protectedConfigOverride(ctx, name, input, homeDir);
       if (override) {
+        // Narrower, higher-stakes rule wins when both hit: a protected-config
+        // write is the call that must never pass on a label alone.
         gate = override;
         source = "protected-config";
       }
@@ -486,6 +547,16 @@ export function createToolExecutor(
           await appendAudit(audit("ask", source, { rule: gate.rule, approval: "declined" }), homeDir);
           return denialFor(name, gate, outcome);
         }
+        // Any fresh grant clears the taint, remembered or one-off: whichever
+        // shape it took, a real human just answered a real prompt about the
+        // exact call about to run — the operator has re-engaged with what the
+        // session consumed. The memory-hit path above (a grant without a
+        // fresh prompt) deliberately does NOT clear: no new human eyes, so the
+        // session stays tainted for the next destructive call it hasn't shown
+        // anyone yet. Remembering and clearing compose: the grant clears the
+        // flag, so a later re-taint leaves the remembered scope free to
+        // short-circuit while every *new* subject still gates.
+        opts.markTainted?.(ctx.sessionRef.sessionId, false);
         if (outcome.remember === "session") {
           memory?.remember(scope);
           await appendAudit(audit("ask", source, { rule: gate.rule, approval: "remembered" }), homeDir);
@@ -512,6 +583,14 @@ export function createToolExecutor(
     }
 
     await appendAudit(audit("allow", source), homeDir);
-    return handler.run(input, ctx);
+    const result = await handler.run(input, ctx);
+    // Consuming content the user did not write marks the session tainted —
+    // but only on a *successful* read: an error result is the session's own
+    // context, and a failed web/MCP call must not flip destructive-tool
+    // gating on with nothing to show for it.
+    if (!result.isError && isExternalContentTool(name)) {
+      opts.markTainted?.(ctx.sessionRef.sessionId);
+    }
+    return result;
   };
 }
