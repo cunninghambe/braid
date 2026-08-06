@@ -138,7 +138,39 @@ function errorMessage(err: unknown): string {
  * Arrays and primitives in the override replace the base value wholesale.
  */
 export function mergeBraidConfig(base: BraidConfig, override: unknown): BraidConfig {
-  return deepMerge(base, override) as BraidConfig;
+  const merged = deepMerge(base, override) as BraidConfig;
+
+  // sandbox.protect/hide are additive lists, the one place arrays DO NOT
+  // replace wholesale: a project layer must not silently throw away the
+  // user's global `protect`/`hide` when both name the field. Concatenate
+  // user-then-project, deduped (first occurrence wins). Every other array in
+  // the config keeps the wholesale-replace semantics above.
+  const overrideSandbox =
+    isPlainObject(override) ? override["sandbox"] : undefined;
+  if (isPlainObject(overrideSandbox)) {
+    const baseSandbox = base.sandbox;
+    const baseProtect = Array.isArray(baseSandbox.protect) ? baseSandbox.protect : [];
+    const baseHide = Array.isArray(baseSandbox.hide) ? baseSandbox.hide : [];
+    if (Array.isArray(overrideSandbox["protect"])) {
+      merged.sandbox = {
+        ...merged.sandbox,
+        protect: dedupe([...baseProtect, ...overrideSandbox["protect"]]),
+      };
+    }
+    if (Array.isArray(overrideSandbox["hide"])) {
+      merged.sandbox = {
+        ...merged.sandbox,
+        hide: dedupe([...baseHide, ...overrideSandbox["hide"]]),
+      };
+    }
+  }
+
+  return merged;
+}
+
+function dedupe(values: string[]): string[] {
+  const seen = new Set<string>();
+  return values.filter((v) => (seen.has(v) ? false : (seen.add(v), true)));
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -172,6 +204,22 @@ function validateConfig(config: BraidConfig, warnings: string[]): void {
     }
     if (typeof entry.id !== "string" || entry.id.length === 0) {
       warnings.push(`models.${alias}.id: expected a non-empty string`);
+    }
+  }
+
+  // A typo'd sandbox value should surface at load, not as an ugly surprise in
+  // doctor or — worse — as a sandbox that silently never activates.
+  const sandbox = config.sandbox;
+  if (sandbox.mode !== undefined && sandbox.mode !== "auto" && sandbox.mode !== "off") {
+    warnings.push(`sandbox.mode: expected "auto" or "off", got ${JSON.stringify(sandbox.mode)}`);
+  }
+  if (sandbox.network !== undefined && sandbox.network !== "allow" && sandbox.network !== "deny") {
+    warnings.push(`sandbox.network: expected "allow" or "deny", got ${JSON.stringify(sandbox.network)}`);
+  }
+  for (const list of ["protect", "hide"] as const) {
+    const value = sandbox[list];
+    if (value !== undefined && (!Array.isArray(value) || value.some((p) => typeof p !== "string"))) {
+      warnings.push(`sandbox.${list}: expected an array of path strings`);
     }
   }
 }

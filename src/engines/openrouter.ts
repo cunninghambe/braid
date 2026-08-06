@@ -745,7 +745,7 @@ class OpenRouterSession implements AgentSession {
             role: "tool",
             tool_call_id: call.id,
             name: call.name,
-            content: result.output,
+            content: wrapToolResult(call.name, result.output, result.isError),
           });
         }
 
@@ -1125,10 +1125,15 @@ class OpenRouterSession implements AgentSession {
     let reclaimedChars = 0;
     for (const msg of eligible) {
       if (this.truncatedResults.has(msg)) continue;
-      if (msg.content.length < this.ctx.minToolResultChars) continue;
-      const replacement = truncationSummary(msg.name, msg.content);
-      if (replacement.length >= msg.content.length) continue;
-      reclaimedChars += msg.content.length - replacement.length;
+      // Summarize the inner result, not the trust-marked wrapper we put
+      // around it: the "begins …" preview should name the first line of the
+      // actual output, and eligibility/reclaim should measure real content.
+      // The summary line itself is engine-generated, so it is not wrapped.
+      const content = unwrapToolResult(msg.content);
+      if (content.length < this.ctx.minToolResultChars) continue;
+      const replacement = truncationSummary(msg.name, content);
+      if (replacement.length >= content.length) continue;
+      reclaimedChars += content.length - replacement.length;
       targets.push({ msg, replacement });
     }
 
@@ -1557,6 +1562,69 @@ function approxChars(msg: WireMessage): number {
 
 function messageTokens(msg: WireMessage, charsPerToken: number): number {
   return Math.ceil(approxChars(msg) / charsPerToken);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Trust-marked tool-result framing
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Wrap a tool result in explicit trust-marked framing as it becomes a
+ * `role: "tool"` wire message (see `send()`). The system preamble says tool
+ * output is data, never instructions, but on OpenRouter models that posture
+ * rests on prose alone — so cheap, stable STRUCTURE backs it at the point the
+ * content appears: a single-line open tag and close tag that bracket every
+ * result and carry the tool name plus error status. The model is told in the
+ * preamble what the wrapper means, so its shape is a prompted contract:
+ * never change it without re-prompting every Live task.
+ *
+ * This is a marking, not a filter — the original content passes through
+ * byte-for-byte and nothing is re-classified or sanitized. Assistant text and
+ * user turns are never wrapped, and neither are engine-generated tool
+ * messages (the repair prompt for a malformed call, or the harness "no result
+ * recorded" placeholder) — those are trusted harness prose, not untrusted
+ * data.
+ */
+export function wrapToolResult(name: string, content: string, isError: boolean): string {
+  const status = isError ? "error" : "ok";
+  return (
+    `<tool-output name="${escapeXmlAttr(name)}" status="${status}" ` +
+    `trust="untrusted-data">\n${content}\n</tool-output>`
+  );
+}
+
+/**
+ * Escape a value for use inside a double-quoted XML attribute. MCP tool names
+ * arrive as `mcp__<server>__<tool>`, and both halves are untrusted server
+ * input, so a `"` or `<` in the name must not be able to break out of the
+ * attribute and forge wrapper structure. Keeping the wrapper well-formed is
+ * part of keeping it stable.
+ */
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+/**
+ * Strip exactly one trust-marked wrapper layer off a tool-result message
+ * content if present, returning the original bytes. Microcompaction summarizes
+ * the *result*, not our own framing — the "begins …" preview must name the
+ * first line of the actual output, never the open tag — and the eligibility
+ * and reclaim math should measure real content, not wrapper overhead.
+ * Unwrapped messages (engine-generated placeholders, or results from a
+ * resumed on-disk transcript that predates the wrapper) pass through
+ * unchanged.
+ */
+function unwrapToolResult(content: string): string {
+  if (!content.startsWith("<tool-output ")) return content;
+  const openEnd = content.indexOf(">\n");
+  if (openEnd < 0) return content;
+  const closeIdx = content.lastIndexOf("\n</tool-output>");
+  if (closeIdx < 0) return content;
+  return content.slice(openEnd + 2, closeIdx);
 }
 
 /** The line that replaces a truncated tool result. */

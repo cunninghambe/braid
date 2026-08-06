@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtemp, mkdir, writeFile, readFile, rm, utimes } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, utimes, symlink, realpath } from "node:fs/promises";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -23,6 +24,7 @@ import {
   grepTool,
   shellTool,
 } from "./index.js";
+import { createEvaluator } from "../permissions/evaluator.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Fixtures
@@ -329,7 +331,10 @@ describe("Shell", () => {
   it("captures stdout", async () => {
     const ctx = makeCtx(dir);
 
-    const result = await shellTool.run({ command: "Write-Output hello-braid" }, ctx);
+    // The shell is PowerShell on Windows and bash elsewhere; `Write-Output`
+    // only exists in one of them.
+    const hello = process.platform === "win32" ? "Write-Output hello-braid" : "echo hello-braid";
+    const result = await shellTool.run({ command: hello }, ctx);
 
     expect(result.isError).toBe(false);
     expect(result.output).toContain("hello-braid");
@@ -376,7 +381,7 @@ describe("Shell", () => {
 describe("createToolExecutor", () => {
   it("short-circuits on a deny verdict without running the handler", async () => {
     const ctx = makeCtx(dir, fixedVerdict("deny", "Write(*)"));
-    const exec = createToolExecutor(builtinTools, ctx);
+    const exec = createToolExecutor(builtinTools, ctx, undefined, { homeDir: dir });
     const target = join(dir, "should-not-exist.txt");
 
     const result = await exec("Write", { file_path: target, content: "nope" });
@@ -389,7 +394,7 @@ describe("createToolExecutor", () => {
 
   it("treats an ask verdict as a deny with an interactive-approval message", async () => {
     const ctx = makeCtx(dir, fixedVerdict("ask", "Bash(*)"));
-    const exec = createToolExecutor(builtinTools, ctx);
+    const exec = createToolExecutor(builtinTools, ctx, undefined, { homeDir: dir });
 
     const result = await exec("Bash", { command: "Write-Output hi" });
 
@@ -399,7 +404,7 @@ describe("createToolExecutor", () => {
 
   it("runs the handler when the verdict is allow", async () => {
     const ctx = makeCtx(dir, allowAll());
-    const exec = createToolExecutor(builtinTools, ctx);
+    const exec = createToolExecutor(builtinTools, ctx, undefined, { homeDir: dir });
     const target = join(dir, "ok.txt");
 
     const result = await exec("Write", { file_path: target, content: "yes" });
@@ -410,12 +415,148 @@ describe("createToolExecutor", () => {
 
   it("returns isError for an unknown tool name", async () => {
     const ctx = makeCtx(dir, allowAll());
-    const exec = createToolExecutor(builtinTools, ctx);
+    const exec = createToolExecutor(builtinTools, ctx, undefined, { homeDir: dir });
 
     const result = await exec("NotATool", {});
 
     expect(result.isError).toBe(true);
     expect(result.output).toContain("Unknown tool");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Symlink-aware re-check — deny on the REAL path, not the spelling
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Windows without developer mode (or without an elevated shell) refuses to
+// create symlinks; the tests below cannot exercise their subject then, so the
+// whole suite is skipped rather than silently passing.
+const canCreateSymlinks = (() => {
+  const probe = mkdtempSync(join(tmpdir(), "braid-symlink-probe-"));
+  try {
+    symlinkSync(join(probe, "probe-target"), join(probe, "probe-link"));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(probe, { recursive: true, force: true });
+  }
+})();
+
+const symlinkDescribe = canCreateSymlinks ? describe : describe.skip;
+
+symlinkDescribe("createToolExecutor: symlink-aware re-check", () => {
+  /** Guard rule spelling: the deny protects the real directory, cover every platform spelling. */
+  function denyFor(tool: string, realDir: string): string {
+    return `${tool}(${normalizeSlashes(realDir)}/**)`;
+  }
+
+  async function secretFixture(): Promise<{ real: string; link: string }> {
+    const real = join(dir, "real");
+    await mkdir(real);
+    await writeFile(join(real, "secret.txt"), "top secret", "utf-8");
+    const link = join(dir, "link");
+    await symlink(real, link);
+    return { real, link };
+  }
+
+  it("denies a Read through a symlink whose resolved target is deny-protected", async () => {
+    const { real, link } = await secretFixture();
+    const protectedReal = await realpath(real);
+
+    const ctx = makeCtx(dir, createEvaluator({ allow: ["Read(**)"], deny: [denyFor("Read", protectedReal)], ask: [] }));
+    const exec = createToolExecutor(builtinTools, ctx, undefined, { homeDir: dir });
+
+    const result = await exec("Read", { file_path: join(link, "secret.txt") });
+
+    // The spelling-level check allowed it; the resolved-path check must not.
+    expect(result.isError).toBe(true);
+    expect(result.output).toBe(`Permission denied: ${denyFor("Read", protectedReal)}`);
+  });
+
+  it("denies a Write through a symlink, when the leaf does not exist yet", async () => {
+    const real = join(dir, "real");
+    await mkdir(real);
+    const link = join(dir, "link");
+    await symlink(real, link);
+    const protectedReal = await realpath(real);
+
+    const ctx = makeCtx(dir, createEvaluator({ allow: ["Write(**)"], deny: [denyFor("Write", protectedReal)], ask: [] }));
+    const exec = createToolExecutor(builtinTools, ctx, undefined, { homeDir: dir });
+
+    const result = await exec("Write", { file_path: join(link, "new.txt"), content: "x" });
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toBe(`Permission denied: ${denyFor("Write", protectedReal)}`);
+    await expect(readFile(join(real, "new.txt"), "utf-8")).rejects.toThrow();
+  });
+
+  it("denies a Read through a symlink chain", async () => {
+    const { real, link } = await secretFixture();
+    const link2 = join(dir, "link2");
+    await symlink(link, link2); // link2 -> link -> real
+    const protectedReal = await realpath(real);
+
+    const ctx = makeCtx(dir, createEvaluator({ allow: ["Read(**)"], deny: [denyFor("Read", protectedReal)], ask: [] }));
+    const exec = createToolExecutor(builtinTools, ctx, undefined, { homeDir: dir });
+
+    const result = await exec("Read", { file_path: join(link2, "secret.txt") });
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toBe(`Permission denied: ${denyFor("Read", protectedReal)}`);
+  });
+
+  it("still allows a symlinked read under broad allow with no deny rules — no invented prompts", async () => {
+    const { link } = await secretFixture();
+    const ask = approver({ granted: false });
+
+    const ctx = makeCtx(dir, createEvaluator({ allow: ["Read(**)"], deny: [], ask: [] }), ask);
+    const exec = createToolExecutor(builtinTools, ctx, undefined, { homeDir: dir });
+
+    const result = await exec("Read", { file_path: join(link, "secret.txt") });
+
+    expect(result.isError).toBe(false);
+    expect(result.output).toContain("top secret");
+    expect(ask.calls).toHaveLength(0);
+  });
+
+  it("ignores an `ask` verdict from the resolved re-check instead of re-prompting", async () => {
+    const { real, link } = await secretFixture();
+    const protectedReal = await realpath(real);
+    const ask = approver({ granted: false });
+
+    // The deny-less ask rule only matches the RESOLVED path, so the primary
+    // check on the link spelling allows; the re-check against the real path
+    // would ask. The asymmetry contract: it must not.
+    const ctx = makeCtx(
+      dir,
+      createEvaluator({ allow: ["Read(**)"], deny: [], ask: [`Read(${normalizeSlashes(protectedReal)}/**)`] }),
+      ask,
+    );
+    const exec = createToolExecutor(builtinTools, ctx, undefined, { homeDir: dir });
+
+    const result = await exec("Read", { file_path: join(link, "secret.txt") });
+
+    expect(result.isError).toBe(false);
+    expect(result.output).toContain("top secret");
+    expect(ask.calls).toHaveLength(0);
+  });
+});
+
+describe("createToolExecutor: resolved re-check leaves ordinary paths alone", () => {
+  it("allows a read of a non-symlinked file (no second-check block, no prompt)", async () => {
+    const file = join(dir, "plain.txt");
+    await writeFile(file, "plain", "utf-8");
+    const ask = approver({ granted: false });
+
+    const ctx = makeCtx(dir, createEvaluator({ allow: ["Read(**)"], deny: [], ask: [] }), ask);
+    const exec = createToolExecutor(builtinTools, ctx, undefined, { homeDir: dir });
+
+    const result = await exec("Read", { file_path: file });
+
+    expect(result.isError).toBe(false);
+    expect(result.output).toContain("plain");
+    expect(ask.calls).toHaveLength(0);
   });
 });
 
@@ -516,7 +657,7 @@ describe("createToolExecutor: ask with an approver", () => {
   it("runs the tool when the human grants approval", async () => {
     const ask = approver({ granted: true });
     const ctx = makeCtx(dir, fixedVerdict("ask", "Write(*)"), ask);
-    const exec = createToolExecutor(builtinTools, ctx);
+    const exec = createToolExecutor(builtinTools, ctx, undefined, { homeDir: dir });
     const target = join(dir, "approved.txt");
 
     const result = await exec("Write", { file_path: target, content: "yes" });
@@ -531,7 +672,7 @@ describe("createToolExecutor: ask with an approver", () => {
   it("denies — and never runs the tool — when the human refuses, quoting the reason", async () => {
     const ask = approver({ granted: false, reason: "not on a shared box" });
     const ctx = makeCtx(dir, fixedVerdict("ask", "Write(*)"), ask);
-    const exec = createToolExecutor(builtinTools, ctx);
+    const exec = createToolExecutor(builtinTools, ctx, undefined, { homeDir: dir });
     const target = join(dir, "refused.txt");
 
     const result = await exec("Write", { file_path: target, content: "no" });
@@ -545,7 +686,7 @@ describe("createToolExecutor: ask with an approver", () => {
 
   it("keeps the old non-interactive message when no approver is attached", async () => {
     const ctx = makeCtx(dir, fixedVerdict("ask", "Bash(*)"));
-    const exec = createToolExecutor(builtinTools, ctx, new ApprovalMemory());
+    const exec = createToolExecutor(builtinTools, ctx, new ApprovalMemory(), { homeDir: dir });
 
     const result = await exec("Bash", { command: "Write-Output hi" });
 
@@ -558,7 +699,7 @@ describe("createToolExecutor: ask with an approver", () => {
   it("never routes a deny to the approval prompt", async () => {
     const ask = approver({ granted: true });
     const ctx = makeCtx(dir, fixedVerdict("deny", "Write(*)"), ask);
-    const exec = createToolExecutor(builtinTools, ctx, new ApprovalMemory());
+    const exec = createToolExecutor(builtinTools, ctx, new ApprovalMemory(), { homeDir: dir });
     const target = join(dir, "denied.txt");
 
     const result = await exec("Write", { file_path: target, content: "nope" });
@@ -572,7 +713,7 @@ describe("createToolExecutor: ask with an approver", () => {
   it("never prompts on an allow", async () => {
     const ask = approver({ granted: true });
     const ctx = makeCtx(dir, allowAll(), ask);
-    const exec = createToolExecutor(builtinTools, ctx, new ApprovalMemory());
+    const exec = createToolExecutor(builtinTools, ctx, new ApprovalMemory(), { homeDir: dir });
 
     await exec("Write", { file_path: join(dir, "allowed.txt"), content: "ok" });
 
@@ -583,7 +724,7 @@ describe("createToolExecutor: ask with an approver", () => {
     const ctx = makeCtx(dir, fixedVerdict("ask", "Write(*)"), async () => {
       throw new Error("terminal went away");
     });
-    const exec = createToolExecutor(builtinTools, ctx, new ApprovalMemory());
+    const exec = createToolExecutor(builtinTools, ctx, new ApprovalMemory(), { homeDir: dir });
     const target = join(dir, "broken-approver.txt");
 
     const result = await exec("Write", { file_path: target, content: "nope" });
@@ -602,8 +743,8 @@ describe("createToolExecutor: remember for the session", () => {
 
     // A fresh executor per call, exactly as createRunTool builds one per
     // invocation: the memory, not the closure, is what carries the grant.
-    const first = await createToolExecutor(builtinTools, ctx, memory)("Bash", { command: "echo remembered" });
-    const second = await createToolExecutor(builtinTools, ctx, memory)("Bash", { command: "echo remembered" });
+    const first = await createToolExecutor(builtinTools, ctx, memory, { homeDir: dir })("Bash", { command: "echo remembered" });
+    const second = await createToolExecutor(builtinTools, ctx, memory, { homeDir: dir })("Bash", { command: "echo remembered" });
 
     expect(first.isError).toBe(false);
     expect(second.isError).toBe(false);
@@ -616,8 +757,8 @@ describe("createToolExecutor: remember for the session", () => {
     const memory = new ApprovalMemory();
     const ctx = makeCtx(dir, fixedVerdict("ask", "Bash(*)"), ask);
 
-    await createToolExecutor(builtinTools, ctx, memory)("Bash", { command: "echo one" });
-    const second = await createToolExecutor(builtinTools, ctx, memory)("Bash", { command: "echo two" });
+    await createToolExecutor(builtinTools, ctx, memory, { homeDir: dir })("Bash", { command: "echo one" });
+    const second = await createToolExecutor(builtinTools, ctx, memory, { homeDir: dir })("Bash", { command: "echo two" });
 
     expect(ask.calls).toHaveLength(2);
     expect(second.isError).toBe(true);
@@ -630,8 +771,8 @@ describe("createToolExecutor: remember for the session", () => {
     const ctx = makeCtx(dir, fixedVerdict("ask", "Write(*)"), ask);
     const target = join(dir, "once.txt");
 
-    await createToolExecutor(builtinTools, ctx, memory)("Write", { file_path: target, content: "a" });
-    await createToolExecutor(builtinTools, ctx, memory)("Write", { file_path: target, content: "b" });
+    await createToolExecutor(builtinTools, ctx, memory, { homeDir: dir })("Write", { file_path: target, content: "a" });
+    await createToolExecutor(builtinTools, ctx, memory, { homeDir: dir })("Write", { file_path: target, content: "b" });
 
     expect(ask.calls).toHaveLength(2);
     expect(memory.size).toBe(0);
@@ -644,8 +785,8 @@ describe("createToolExecutor: remember for the session", () => {
     const ctx = makeCtx(dir, fixedVerdict("ask", "Write(*)"), ask);
     const target = join(dir, "scoped.txt");
 
-    await createToolExecutor(builtinTools, ctx, mine)("Write", { file_path: target, content: "a" });
-    await createToolExecutor(builtinTools, ctx, theirs)("Write", { file_path: target, content: "b" });
+    await createToolExecutor(builtinTools, ctx, mine, { homeDir: dir })("Write", { file_path: target, content: "a" });
+    await createToolExecutor(builtinTools, ctx, theirs, { homeDir: dir })("Write", { file_path: target, content: "b" });
 
     expect(ask.calls).toHaveLength(2);
     expect(mine.size).toBe(1);
@@ -660,9 +801,9 @@ describe("createToolExecutor: remember for the session", () => {
     const ctx = makeCtx(dir, evaluator, ask);
     const target = join(dir, "revoked.txt");
 
-    const first = await createToolExecutor(builtinTools, ctx, memory)("Write", { file_path: target, content: "a" });
+    const first = await createToolExecutor(builtinTools, ctx, memory, { homeDir: dir })("Write", { file_path: target, content: "a" });
     verdict = { verdict: "deny", rule: "Write(**/revoked.txt)" };
-    const second = await createToolExecutor(builtinTools, ctx, memory)("Write", { file_path: target, content: "b" });
+    const second = await createToolExecutor(builtinTools, ctx, memory, { homeDir: dir })("Write", { file_path: target, content: "b" });
 
     expect(first.isError).toBe(false);
     expect(second.isError).toBe(true);

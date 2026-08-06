@@ -11,13 +11,16 @@ import type {
   ToolResult,
 } from "../types.js";
 import { createHash } from "node:crypto";
-import { readTool, confinePath } from "./read.js";
+import { homedir } from "node:os";
+import * as path from "node:path";
+import { readTool, confinePath, resolveRealPath } from "./read.js";
 import { writeTool } from "./write.js";
 import { editTool } from "./edit.js";
 import { globTool } from "./glob.js";
 import { grepTool } from "./grep.js";
 import { shellTool } from "./shell.js";
 import { skillTool } from "./skill.js";
+import { appendAudit, type AuditRecord, type AuditSource, type AuditVerdict } from "../usage/audit.js";
 
 export { readTool, confinePath } from "./read.js";
 export { writeTool } from "./write.js";
@@ -190,6 +193,105 @@ export class ApprovalMemory {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Part E — protected config paths (self-config integrity)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The files whose contents ARE the permission and MCP rules a later session
+ * runs under.
+ *
+ * A session whose tools can write any of these can rewrite the rules its own
+ * next session executes — persistent privilege escalation that no amount of
+ * deny-rule enumeration closes, because `allow: Write(**)` is a legitimate
+ * rule for ordinary files and must stay one. The specific names can't be
+ * listed in the evaluator (it serves arbitrary user settings); they are
+ * defended in the gate instead, where the tool name and the concrete target
+ * path are both in hand.
+ *
+ * "Canonical, slash-normalized absolute spellings": resolved absolute paths
+ * with backslashes flattened, so an exact comparison against them never fails
+ * on Windows drive-letter/separator variance. The caller compares the whole
+ * path — exact-file match, never a prefix — so a future `settings.json.d/`
+ * isn't caught by a prefix test while `settings.local.json` stays covered.
+ */
+export function protectedConfigPaths(cwd: string, homeDir: string): string[] {
+  return [
+    path.join(homeDir, ".claude", "settings.json"),
+    path.join(homeDir, ".claude", "settings.local.json"),
+    path.join(cwd, ".claude", "settings.json"),
+    path.join(cwd, ".claude", "settings.local.json"),
+    path.join(homeDir, ".braid", "config.jsonc"),
+    path.join(cwd, "braid.config.jsonc"),
+    path.join(homeDir, ".claude.json"),
+  ].map((p) => path.resolve(p).replace(/\\/g, "/"));
+}
+
+/** Mutating tools that can rewrite a file the next session will read its rules
+ *  from. Read can observe a rules file; only these two change what runs. */
+const PROTECTED_MUTATORS: ReadonlySet<string> = new Set(["Write", "Edit"]);
+
+/**
+ * Part E gate: a call the primary rules `allow`ed may still not rewrite the
+ * config files those rules are loaded from.
+ *
+ * Runs only after the primary gate returned `allow` — a `deny` still denies
+ * first, and an `ask` already walks the approval flow, so converting it again
+ * would double-prompt. The target is resolved with `confinePath` plus
+ * `resolveRealPath` so a symlink spelling cannot dodge the protection — and the
+ * protected spellings are pushed through the *same* `resolveRealPath`, so a
+ * symlink inside the home or cwd path (a `/tmp` → `/private/tmp` home, a
+ * relocated project dir) matches instead of silently missing — and on an exact
+ * match this returns an `ask` decision labelled `braid:protected-config`; the
+ * normal approval machinery then prompts the REPL with that reason, and
+ * headless/delegated runs deny with the "no approver" message, for free. An
+ * allow rule must never silently vouch for rewriting the rules.
+ */
+async function protectedConfigOverride(
+  ctx: ToolContext,
+  name: string,
+  input: unknown,
+  homeDir: string,
+): Promise<PermissionDecision | undefined> {
+  if (!PROTECTED_MUTATORS.has(name)) return undefined;
+
+  const obj =
+    typeof input === "object" && input !== null ? (input as Record<string, unknown>) : undefined;
+  if (!obj) return undefined;
+
+  // Resolve the protected set once per call, through the same realpath
+  // machinery the target below goes through, so neither side can hide behind
+  // a symlink the other side doesn't see. resolveRealPath never throws — it
+  // returns the input unchanged on failure — so this can't block either.
+  const protectedPaths: string[] = [];
+  for (const p of protectedConfigPaths(ctx.cwd, homeDir)) {
+    protectedPaths.push((await resolveRealPath(p)).replace(/\\/g, "/"));
+  }
+
+  // First path field present — the one the evaluator checked the rules against.
+  for (const field of PATH_FIELDS) {
+    const value = obj[field];
+    if (typeof value !== "string") continue;
+
+    const confined = confinePath(ctx.cwd, value);
+    if (!confined.ok) return undefined; // handler reports the confinement error
+
+    let real: string;
+    try {
+      real = await resolveRealPath(confined.path);
+    } catch {
+      // Mirror `resolvedPathDenial`: a path we cannot vouch for must never
+      // block a call on its own.
+      return undefined;
+    }
+    if (protectedPaths.includes(real.replace(/\\/g, "/"))) {
+      return { verdict: "ask", rule: "braid:protected-config" };
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // The gate
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -202,6 +304,74 @@ function denialFor(name: string, decision: PermissionDecision, outcome: { reason
       `${reason ? ` (${reason})` : ""}.`,
     isError: true,
   };
+}
+
+/** A deny found by `resolvedPathDenial`: the denial-shaped result plus the
+ *  matched rule, so the audit record can name it (and the rule it matched is
+ *  already in the message for the model). */
+interface ResolvedDenial {
+  denial: ToolResult;
+  rule?: string;
+}
+
+/**
+ * Second, deny-only permission check against the real path a call's path
+ * argument resolves to; used by `createToolExecutor` once the primary gate has
+ * passed. Returns a denial-shaped ToolResult when the resolved path matches a
+ * deny rule the spelling-side check missed, and undefined otherwise.
+ *
+ * Both `ctx.permissions.check` and `confinePath` operate on the path
+ * *spelling* — §6.5 — so a call through a symlink that points at a
+ * deny-protected directory sails past a deny rule written against the target.
+ * Re-running the rules against `resolveRealPath`'s answer closes that hole.
+ *
+ * The asymmetry is the point, and it is deliberate: this check may only turn
+ * an otherwise-passed call into a `deny`. A resolved `ask` or `allow` proceeds
+ * with the original verdict — it never prompts — and any failure to resolve
+ * skips the check entirely. Were a resolved `ask` allowed to re-prompt,
+ * routine file access would prompt constantly on symlink-heavy systems
+ * (macOS `/tmp` → `/private/tmp`, the Nix store's hashed paths), while the
+ * fail-open this closes — a deny silently missing its real target — is the
+ * security property. Deny is a decision, not a question; the user wrote the
+ * rule down precisely so it could not be overtuned; `allow` may be granted on
+ * the spelling and re-affirmed on the target for free.
+ */
+async function resolvedPathDenial(
+  ctx: ToolContext,
+  name: string,
+  input: unknown,
+): Promise<ResolvedDenial | undefined> {
+  const obj =
+    typeof input === "object" && input !== null ? (input as Record<string, unknown>) : undefined;
+  if (!obj) return undefined;
+
+  // PATH_FIELDS is in priority order, mirroring the evaluator's `subjectFor`:
+  // the first field present is the one the rules were (and will be) checked
+  // against, so it is the one the real-path re-check must resolve.
+  for (const field of PATH_FIELDS) {
+    const value = obj[field];
+    if (typeof value !== "string") continue;
+
+    const confined = confinePath(ctx.cwd, value);
+    if (!confined.ok) return undefined; // handler will report the confinement error
+
+    let real: string;
+    try {
+      real = await resolveRealPath(confined.path);
+    } catch {
+      // Resolution must never block a call it cannot vouch for.
+      return undefined;
+    }
+    if (real === confined.path) return undefined; // no symlink in play; nothing new to check
+
+    const recheck = ctx.permissions.check(name, { ...obj, [field]: real });
+    if (recheck.verdict === "deny") {
+      // Same denial shape as the primary gate: name the matched rule.
+      return { denial: { output: `Permission denied: ${recheck.rule ?? name}`, isError: true }, rule: recheck.rule };
+    }
+    return undefined;
+  }
+  return undefined;
 }
 
 /**
@@ -224,12 +394,20 @@ function denialFor(name: string, decision: PermissionDecision, outcome: { reason
  * hit short-circuits the prompt (but nothing else — the evaluator still runs,
  * so a later `deny` rule still wins).
  */
+export interface ToolExecutorOptions {
+  /** Home directory for the protected-config set and the audit log.
+   *  Defaults to `os.homedir()`; tests override with a throwaway dir. */
+  homeDir?: string;
+}
+
 export function createToolExecutor(
   handlers: ToolHandler[],
   ctx: ToolContext,
   memory?: ApprovalMemory,
+  opts: ToolExecutorOptions = {},
 ): ToolExecutor {
   const byName = new Map<string, ToolHandler>(handlers.map((h) => [h.definition.name, h]));
+  const homeDir = opts.homeDir ?? homedir();
 
   return async (name: string, input: unknown): Promise<ToolResult> => {
     const handler = byName.get(name);
@@ -237,43 +415,103 @@ export function createToolExecutor(
       return { output: `Unknown tool: ${name}`, isError: true };
     }
 
+    // ── Audit scaffolding ────────────────────────────────────────────────────
+    //
+    // One record per gated call, whatever the verdict, other than a broken
+    // ledger (appendAudit never throws — best-effort, per its contract). The
+    // subject is the same scope label a human approver would be shown, so the
+    // log and the prompt cross-reference.
+    const subject = approvalScopeFor(name, input).label;
+    const ts = new Date().toISOString();
+    const audit = (verdict: AuditVerdict, source: AuditSource, extra: Partial<AuditRecord> = {}): AuditRecord => ({
+      ts,
+      session: ctx.sessionRef.sessionId,
+      tool: name,
+      subject,
+      verdict,
+      source,
+      ...extra,
+    });
+
     const decision = ctx.permissions.check(name, input);
     if (decision.verdict === "deny") {
+      await appendAudit(audit("deny", "primary", { rule: decision.rule }), homeDir);
       return { output: `Permission denied: ${decision.rule ?? name}`, isError: true };
     }
-    if (decision.verdict === "ask") {
+
+    // Part E: an `allow` on the spelling may still not rewrite the files the
+    // rules are read from. The override converts to `ask`; deny already
+    // denied up top and a native `ask` flows below unchanged.
+    let gate = decision;
+    let source: AuditSource = "primary";
+    if (gate.verdict === "allow") {
+      const override = await protectedConfigOverride(ctx, name, input, homeDir);
+      if (override) {
+        gate = override;
+        source = "protected-config";
+      }
+    }
+
+    if (gate.verdict === "ask") {
       const requestApproval = ctx.requestApproval;
       // `ctx.cwd` is read here, at approval time, so the scope records the
       // directory the call would actually run in — not the one the session
       // started in.
-      const scope = approvalScopeFor(name, input, decision, ctx.cwd);
+      const scope = approvalScopeFor(name, input, gate, ctx.cwd);
 
       if (!memory?.has(scope)) {
         if (!requestApproval) {
+          await appendAudit(audit("ask", source, { rule: gate.rule, approval: "unavailable" }), homeDir);
           return {
             output:
-              `Permission denied: ${decision.rule ?? name} requires interactive approval, ` +
+              `Permission denied: ${gate.rule ?? name} requires interactive approval, ` +
               `which is unavailable in this non-interactive run.`,
             isError: true,
           };
         }
 
-        const request: ApprovalRequest = { toolName: name, input, decision };
+        const request: ApprovalRequest = { toolName: name, input, decision: gate };
         let outcome: ApprovalDecision;
         try {
           outcome = await requestApproval(request);
         } catch (e) {
           // A broken approver must fail closed: the tool has not been approved.
-          return denialFor(name, decision, {
+          await appendAudit(audit("ask", source, { rule: gate.rule, approval: "unavailable" }), homeDir);
+          return denialFor(name, gate, {
             reason: `approval prompt failed: ${e instanceof Error ? e.message : String(e)}`,
           });
         }
 
-        if (!outcome.granted) return denialFor(name, decision, outcome);
-        if (outcome.remember === "session") memory?.remember(scope);
+        if (!outcome.granted) {
+          await appendAudit(audit("ask", source, { rule: gate.rule, approval: "declined" }), homeDir);
+          return denialFor(name, gate, outcome);
+        }
+        if (outcome.remember === "session") {
+          memory?.remember(scope);
+          await appendAudit(audit("ask", source, { rule: gate.rule, approval: "remembered" }), homeDir);
+        } else {
+          await appendAudit(audit("ask", source, { rule: gate.rule, approval: "granted" }), homeDir);
+        }
+      } else {
+        await appendAudit(audit("ask", source, { rule: gate.rule, approval: "remembered" }), homeDir);
       }
     }
 
+    // ── Second, deny-only check on the resolved real path ──────────────────
+    //
+    // The gate above decided on the path *spelling* (§6.5). A symlink
+    // `docs/config -> ~/.ssh/config` spells one thing and names another, so a
+    // deny rule written against the target is invisible to everything before
+    // this point — and the handler must not open a file a deny protects just
+    // because it was asked with a name that isn't the name on disk. May only
+    // strengthen to deny; never re-prompt (see `resolvedPathDenial`).
+    const resolved = await resolvedPathDenial(ctx, name, input);
+    if (resolved) {
+      await appendAudit(audit("deny", "resolved-path", { rule: resolved.rule }), homeDir);
+      return resolved.denial;
+    }
+
+    await appendAudit(audit("allow", source), homeDir);
     return handler.run(input, ctx);
   };
 }

@@ -110,7 +110,12 @@ const REAL_SETTINGS_ALLOW: string[] = [
 ];
 
 describe("real ~/.claude/settings.local.json rules actually fire", () => {
-  const real = createEvaluator(rules({ allow: REAL_SETTINGS_ALLOW }));
+  // The fixture is a WINDOWS settings file, and on Windows braid's shell tool
+  // spawns powershell.exe — so these rules are exercised under the powershell
+  // dialect, the shell their commands would actually be canonicalized by.
+  const real = createEvaluator(rules({ allow: REAL_SETTINGS_ALLOW }), {
+    shellDialect: "powershell",
+  });
 
   it("has the shape counts the fixture claims", () => {
     expect(REAL_SETTINGS_ALLOW).toHaveLength(38);
@@ -308,7 +313,9 @@ describe("glob semantics follow the subject, not the pattern", () => {
 
   it("treats `\\` in a pattern as an escape, so parentheses can be literal", () => {
     const ev = createEvaluator(rules({ allow: ["Bash(echo \\(hi\\))"] }));
-    expect(ev.check("Bash", { command: "echo (hi)" }).verdict).toBe("allow");
+    // Quoted, as bash requires — the unquoted spelling `echo (hi)` is a bash
+    // syntax error, so only this form can ever execute.
+    expect(ev.check("Bash", { command: 'echo "(hi)"' }).verdict).toBe("allow");
     expect(ev.check("Bash", { command: "echo hi" }).verdict).toBe("ask");
   });
 
@@ -501,6 +508,199 @@ describe("chained commands", () => {
     expect(ev.check("PowerShell", { command: '& "C:\\Program Files\\app.exe" --v' }).verdict).toBe(
       "allow",
     );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Canonicalization — the matcher sees what the shell resolves
+//
+// Every input below was verified against a live bash with a spy binary: each
+// one really executes `rm` while no clause STARTS with `rm`, so a deny rule
+// anchored on the command word sailed past. Rules now match the canonical
+// (decoded) command text, and every one of these must DENY. See the
+// "Shell-word canonicalization" section of evaluator.ts.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("deny rules match the resolved command, not its spelling", () => {
+  /** Every one of these executes rm under bash (spy-verified). */
+  const SPELLINGS = [
+    ['double-quoted command word', '"rm" -rf /tmp/x'],
+    ["backslash-escaped command word", "r\\m -rf /tmp/x"],
+    ["empty-string spliced", "r''m -rf /tmp/x"],
+    ["ANSI-C hex quoting", "$'\\x72\\x6d' -rf /tmp/x"],
+    ["subshell grouping", "(rm -rf /tmp/x)"],
+    ["brace group", "{ rm -rf /tmp/x; }"],
+    ["brace expansion", "{rm,-rf} /tmp/x"],
+    ["if/then keyword", "if true; then rm -rf /tmp/x; fi"],
+    ["while loop", "while true; do rm -rf /tmp/x; break; done"],
+    ["time keyword", "time rm -rf /tmp/x"],
+    ["pipeline negation", "! rm -rf /tmp/x"],
+    ["command builtin", "command rm -rf /tmp/x"],
+    ["exec builtin", "exec rm -rf /tmp/x"],
+    ["env wrapper", "env rm -rf /tmp/x"],
+    ["env with its own flags", "env -i FOO=bar rm -rf /tmp/x"],
+    ["variable assignment prefix", "FOO=bar rm -rf /tmp/x"],
+    ["function definition", "f() { rm -rf /tmp/x; }"],
+  ] as const;
+
+  it("deny: Bash(rm *) catches every quoting/grammar spelling of rm", () => {
+    const ev = createEvaluator(rules({ deny: ["Bash(rm *)"] }));
+    for (const [label, command] of SPELLINGS) {
+      expect(ev.check("Bash", { command }).verdict, label).toBe("deny");
+    }
+  });
+
+  it("deny: Bash(rm:*) catches them as a prefix rule too", () => {
+    const ev = createEvaluator(rules({ deny: ["Bash(rm:*)"] }));
+    for (const [label, command] of SPELLINGS) {
+      expect(ev.check("Bash", { command }).verdict, label).toBe("deny");
+    }
+  });
+
+  it("deny still wins under a broad allow", () => {
+    const ev = createEvaluator(rules({ allow: ["Bash"], deny: ["Bash(rm *)"] }));
+    for (const [label, command] of SPELLINGS) {
+      expect(ev.check("Bash", { command }).verdict, label).toBe("deny");
+    }
+  });
+
+  it("PowerShell backtick-escaped command words are decoded before matching", () => {
+    const ev = createEvaluator(rules({ deny: ["Bash(rm *)"] }), { shellDialect: "powershell" });
+    expect(ev.check("Bash", { command: "r`m -rf x" }).verdict).toBe("deny");
+    expect(ev.check("Bash", { command: '"rm" -rf x' }).verdict).toBe("deny");
+  });
+
+  it("finite glob classes in the command word expand to what bash resolves", () => {
+    // `/bin/r[m]` runs /bin/rm. The deny must name the path-qualified word —
+    // `Bash(rm *)` not matching `/bin/rm` is the pinned command-word parity —
+    // but the class spelling must not slip past a rule that does name it.
+    const ev = createEvaluator(rules({ deny: ["Bash(/bin/rm *)"] }));
+    expect(ev.check("Bash", { command: "/bin/rm -rf /tmp/x" }).verdict).toBe("deny");
+    expect(ev.check("Bash", { command: "/bin/r[m] -rf /tmp/x" }).verdict).toBe("deny");
+    expect(ev.check("Bash", { command: "/bin/r[m-x] -rf /tmp/x" }).verdict).toBe("deny");
+  });
+});
+
+describe("deny rules see hidden commands", () => {
+  it("catches rm inside $(...) and backticks, which no top-level clause shows", () => {
+    const ev = createEvaluator(rules({ deny: ["Bash(rm *)"] }));
+    expect(ev.check("Bash", { command: "echo $(rm -rf /tmp/x)" }).verdict).toBe("deny");
+    expect(ev.check("Bash", { command: "echo `rm -rf /tmp/x`" }).verdict).toBe("deny");
+    expect(ev.check("Bash", { command: "echo $(echo $(rm -rf /tmp/x))" }).verdict).toBe("deny");
+  });
+
+  it("catches rm inside eval and nested-shell -c arguments", () => {
+    const ev = createEvaluator(rules({ deny: ["Bash(rm *)"] }));
+    expect(ev.check("Bash", { command: 'eval "rm -rf /tmp/x"' }).verdict).toBe("deny");
+    expect(ev.check("Bash", { command: "sh -c 'rm -rf /tmp/x'" }).verdict).toBe("deny");
+    expect(ev.check("Bash", { command: 'bash -c "rm -rf /tmp/x"' }).verdict).toBe("deny");
+  });
+
+  it("decodes a nested shell's base64 -enc payload (UTF-16LE) for deny matching", () => {
+    const ev = createEvaluator(rules({ deny: ["Bash(rm *)"] }));
+    const enc = Buffer.from("rm -rf /tmp/x", "utf16le").toString("base64");
+    expect(ev.check("Bash", { command: `powershell -enc ${enc}` }).verdict).toBe("deny");
+  });
+
+  it("still extracts under a broad allow — deny wins", () => {
+    const ev = createEvaluator(rules({ allow: ["Bash"], deny: ["Bash(rm *)"] }));
+    expect(ev.check("Bash", { command: "echo $(rm -rf /tmp/x)" }).verdict).toBe("deny");
+  });
+});
+
+describe("canonical allow matching", () => {
+  it("allows the same command spelled through quotes — it IS that command", () => {
+    const ev = createEvaluator(rules({ allow: ["Bash(echo *)"] }));
+    expect(ev.check("Bash", { command: '"echo" hi' }).verdict).toBe("allow");
+    expect(ev.check("Bash", { command: "e'ch'o hi" }).verdict).toBe("allow");
+    expect(ev.check("Bash", { command: "echo hi" }).verdict).toBe("allow");
+  });
+
+  it("still refuses substitution, and now refuses undecodable quoting too", () => {
+    const ev = createEvaluator(rules({ allow: ["Bash(echo *)"] }));
+    expect(ev.check("Bash", { command: "echo $(x)" }).verdict).toBe("ask");
+    expect(ev.check("Bash", { command: 'echo "unterminated' }).verdict).toBe("ask");
+  });
+
+  it("ignores keyword-only clauses left by control-flow splitting", () => {
+    const ev = createEvaluator(rules({ allow: ["Bash(echo *)"] }));
+    // Every clause that executes something is echo; `fi` executes nothing and
+    // must not be held against the rule.
+    expect(ev.check("Bash", { command: "if echo a; then echo b; fi" }).verdict).toBe("allow");
+  });
+
+  it("arg-targeted rules see ~, $HOME and /./ the way the kernel resolves them", () => {
+    const ev = createEvaluator(rules({ deny: ["Bash(rm -rf /home/brad/.ssh*)"] }), {
+      homeDir: "/home/brad",
+    });
+    expect(ev.check("Bash", { command: "rm -rf /home/brad/.ssh/id_rsa" }).verdict).toBe("deny");
+    expect(ev.check("Bash", { command: "rm -rf ~/.ssh/id_rsa" }).verdict).toBe("deny");
+    expect(ev.check("Bash", { command: "rm -rf $HOME/.ssh/id_rsa" }).verdict).toBe("deny");
+    expect(ev.check("Bash", { command: "rm -rf /home/brad/./.ssh/id_rsa" }).verdict).toBe("deny");
+  });
+});
+
+describe("redirect operators are not command separators", () => {
+  it("everyday stderr redirects keep their allow", () => {
+    const ev = createEvaluator(rules({ allow: ["Bash(git *)"] }));
+    expect(ev.check("Bash", { command: "git status" }).verdict).toBe("allow");
+    expect(ev.check("Bash", { command: "git status 2>&1" }).verdict).toBe("allow");
+    expect(ev.check("Bash", { command: "git log &> /dev/null" }).verdict).toBe("allow");
+    expect(ev.check("Bash", { command: "git log >| out" }).verdict).toBe("allow");
+    // A piped second command still needs its own rule — that part is unchanged.
+    expect(ev.check("Bash", { command: "git log 2>&1 | head" }).verdict).toBe("ask");
+  });
+
+  it("a real second command behind & still splits and denies", () => {
+    const ev = createEvaluator(rules({ allow: ["Bash(git *)"], deny: ["Bash(rm *)"] }));
+    expect(ev.check("Bash", { command: "git status & rm -rf /tmp/x" }).verdict).toBe("deny");
+  });
+});
+
+describe("subjects the filesystem reads differently than the matcher spelled", () => {
+  it("a filename containing a newline is caught by a path deny", () => {
+    const ev = createEvaluator(rules({ deny: ["Read(/tmp/**)"] }));
+    expect(ev.check("Read", { file_path: "/tmp/evil\nsecret" }).verdict).toBe("deny");
+  });
+
+  it("such filenames really exist — the bypass was live, not theoretical", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "braid-nl-"));
+    try {
+      const p = join(dir, "evil\nsecret");
+      await writeFile(p, "x");
+      const ev = createEvaluator(rules({ deny: [`Read(${dir}/**)`] }));
+      expect(ev.check("Read", { file_path: p }).verdict).toBe("deny");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("WebFetch(domain:) folds the trailing-dot FQDN spelling of the same host", () => {
+    const ev = createEvaluator(rules({ deny: ["WebFetch(domain:evil.example)"] }));
+    expect(ev.check("WebFetch", { url: "https://evil.example/x" }).verdict).toBe("deny");
+    expect(ev.check("WebFetch", { url: "https://evil.example./x" }).verdict).toBe("deny");
+    expect(ev.check("WebFetch", { url: "https://evil.example:443/x" }).verdict).toBe("deny");
+    expect(ev.check("WebFetch", { url: "https://www.evil.example/x" }).verdict).toBe("ask");
+  });
+});
+
+describe("documented limits that remain deliberate", () => {
+  it("external wrapper binaries stay unmatched — the sudo parity family", () => {
+    // sudo is pinned above; nice/nohup/xargs are the same shape: a DIFFERENT
+    // program whose own arguments braid does not reinterpret. Matching them
+    // would diverge from Claude Code; deny with Bash(nice:*) etc. if intended.
+    const ev = createEvaluator(rules({ allow: ["Bash"], deny: ["Bash(rm *)"] }));
+    expect(ev.check("Bash", { command: "nice rm -rf /tmp/x" }).verdict).toBe("allow");
+    expect(ev.check("Bash", { command: "nohup rm -rf /tmp/x" }).verdict).toBe("allow");
+  });
+
+  it("`*`/`?` globs in the command word need the filesystem, so they are unvouchable", () => {
+    // `/bin/r? x` really does resolve through the directory listing — the
+    // matcher can't see it, so no patterned allow may vouch for the line.
+    // (Bare `allow: Bash` vouches everything by definition and is unaffected.)
+    const ev = createEvaluator(rules({ allow: ["Bash(/bin/*)"] }));
+    expect(ev.check("Bash", { command: "/bin/rm x" }).verdict).toBe("allow");
+    expect(ev.check("Bash", { command: "/bin/r? x" }).verdict).toBe("ask");
   });
 });
 

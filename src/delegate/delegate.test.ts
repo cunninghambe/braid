@@ -1372,7 +1372,7 @@ describe("delegation edges", () => {
     // where the engine hands it over.
     const store = new ToolContextStore("/repo", PERMS);
     store.attachDelegate("parent-1", broker.delegate);
-    const runTool = createRunTool(() => [createDelegateTool()], store);
+    const runTool = createRunTool(() => [createDelegateTool()], store, { homeDir: "/repo" });
 
     const res = await runTool("Delegate", { model: "flash", prompt: "do it" }, invocation("call_abc"));
 
@@ -1401,7 +1401,7 @@ describe("delegation edges", () => {
     );
     const store = new ToolContextStore("/repo", PERMS);
     store.attachDelegate("parent-1", broker.delegate);
-    const runTool = createRunTool(() => [createDelegateTool()], store);
+    const runTool = createRunTool(() => [createDelegateTool()], store, { homeDir: "/repo" });
 
     await runTool("Delegate", { model: "flash", prompt: "one" }, invocation("call_1"));
     await runTool("Delegate", { model: "flash", prompt: "two" }, invocation("call_2"));

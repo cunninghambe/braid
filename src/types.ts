@@ -424,6 +424,24 @@ export interface BraidConfig {
     allowUnregistered: boolean;
   };
   permissions: { sources: string[] };
+  /**
+   * Linux OS-sandbox for the shell tool (bubblewrap). This is the second wall
+   * behind the textual permission matcher, not a replacement for it. All
+   * sub-fields are optional; `defaults.ts` pins the real values. `protect` and
+   * `hide` entries may use `~` / `$HOME`; they are expanded against the
+   * process home and existence-filtered when the sandbox plan is built
+   * (src/tools/shell.ts). See README "Sandbox (Linux)".
+   */
+  sandbox: {
+    /** "auto" (default): sandbox when a functional bwrap exists; "off": never. */
+    mode?: "auto" | "off";
+    /** "deny" adds `bwrap --unshare-net` (breaks package installs). */
+    network?: "allow" | "deny";
+    /** Extra paths layered READ-ONLY over the root, appended to the built-ins. */
+    protect?: string[];
+    /** Paths rendered inaccessible: directory -> empty tmpfs, file -> /dev/null. */
+    hide?: string[];
+  };
   mcp: { enabled: boolean; deferLoadingAbove: number };
 }
 

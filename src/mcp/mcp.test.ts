@@ -436,7 +436,7 @@ describe("flattenToolContent", () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("createMcpRegistry", () => {
-  it("names handlers mcp__<server>__<tool> and wires input/description through verbatim", async () => {
+  it("names handlers mcp__<server>__<tool> and marks the server-provided description as untrusted", async () => {
     await writeJson(join(cwd, ".mcp.json"), {
       mcpServers: { hetzner: { type: "stdio", command: "ssh", args: ["hetzner"] } },
     });
@@ -454,12 +454,43 @@ describe("createMcpRegistry", () => {
 
     expect(handlers).toHaveLength(1);
     expect(handlers[0]?.definition.name).toBe("mcp__hetzner__run_command");
-    expect(handlers[0]?.definition.description).toBe("Run a shell command");
+    expect(handlers[0]?.definition.description).toBe(
+      '[untrusted — provided by MCP server "hetzner"] Run a shell command',
+    );
     expect(handlers[0]?.definition.inputSchema).toEqual({
       type: "object",
       properties: { cmd: { type: "string" } },
       required: ["cmd"],
     });
+  });
+
+  it("stamps the untrusted marker on every server-provided description, naming the server", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        tenet: { type: "stdio", command: "node" },
+        // No description at all: title/name fallback is still server input.
+        bare: { type: "stdio", command: "node" },
+      },
+    });
+    mock.listTools.mockResolvedValue({
+      tools: [
+        mockTool("run_command", { description: "Run a shell command" }),
+        mockTool("bare_tool", { description: undefined, title: "A title from the server" }),
+      ],
+    });
+
+    const registry = await createMcpRegistry({ cwd, homeDir });
+    const handlers = await registry.toolHandlers();
+
+    const byName = new Map(handlers.map((h) => [h.definition.name, h.definition.description]));
+    expect(byName.get("mcp__tenet__run_command")).toBe(
+      '[untrusted — provided by MCP server "tenet"] Run a shell command',
+    );
+    expect(byName.get("mcp__bare__bare_tool")).toBe(
+      '[untrusted — provided by MCP server "bare"] A title from the server',
+    );
+    // The marker is a prefix only; the server's own text is otherwise verbatim.
+    expect(byName.get("mcp__tenet__run_command")?.endsWith("Run a shell command")).toBe(true);
   });
 
   it("routes a handler's run() to the right server and flattens its result", async () => {
