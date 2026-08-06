@@ -266,7 +266,12 @@ describe("intersect() is monotonically non-widening", () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("--dangerously-allow-all narrows like everything else", () => {
-  /** Mirrors `applyCliPermissions(..., {allowAll: true})` in src/cli/run.ts. */
+  /**
+   * Mirrors the NARROWING half of `applyCliPermissions(..., {allowAll: true})`
+   * in src/cli/run.ts. The other half — persisted `deny` rules in the base
+   * evaluator still win under the flag — is covered by unit tests in
+   * src/cli/cli.test.ts; the narrowing invariant here is orthogonal to it.
+   */
   function allowAllEvaluator(
     granted: ReadonlySet<string> | undefined,
     allowed: string[] | undefined,

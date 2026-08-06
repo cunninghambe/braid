@@ -992,6 +992,99 @@ describe("background children", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Background redemption through the tool, via attachDelegate
+//
+// This is the smuggle test: the composition root hands `broker.delegate` to
+// `ToolContextStore.attachDelegate` as a bare `DelegateFn`, and the store sets
+// it on `ctx.delegate` unchanged. If the background surface does not survive
+// that round trip, the tool cannot redeem anything in production — so these
+// tests exercise the real glue (store -> for() -> ctx -> asBrokerDelegate)
+// rather than hand-constructing a context with the capability wired in.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("background redemption through attachDelegate", () => {
+  const PERMS = createEvaluator({ allow: ["Delegate"], deny: [], ask: [] });
+
+  function invocation(toolCallId: string, sessionId = "parent-1"): ToolInvocation {
+    return {
+      toolCallId,
+      sessionRef: { sessionId, projectHash: "proj" },
+      cwd: "/repo",
+      depth: 0,
+      permissions: PERMS,
+      abortSignal: new AbortController().signal,
+    };
+  }
+
+  /** The real glue: broker.delegate -> ToolContextStore.attachDelegate -> Delegate tool. */
+  function harness() {
+    const gate = deferred();
+    const or = new FakeEngine("openrouter", {
+      flash: {
+        turns: [[usage(0.01), done("found the regression in discounts.ts")]],
+        onStart: () => gate.promise,
+      },
+    });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")], newTaskId: () => "task-1" }));
+    const store = new ToolContextStore("/repo", PERMS);
+    store.attachDelegate("parent-1", broker.delegate);
+    const runTool = createRunTool(() => [createDelegateTool()], store, { homeDir: "/repo" });
+    return { gate, broker, runTool };
+  }
+
+  it("redeems a background task by id, and listTasks shows it only while running", async () => {
+    const { gate, broker, runTool } = harness();
+
+    const ack = await broker.delegate({ model: "flash", prompt: "bisect", background: true, label: "log-digger" });
+    expect(ack.ok).toBe(true);
+    // The ack says how to redeem — that is the whole point of the fix.
+    expect(ack.result).toContain('Delegate({ taskId: "task-1" })');
+
+    // While the child is still gated, listTasks shows it.
+    const during = await runTool("Delegate", { listTasks: true }, invocation("call_list_1"));
+    expect(during.isError).toBe(false);
+    expect(during.output).toContain("task-1");
+    expect(during.output).toContain("log-digger");
+    expect(during.output).toContain("flash");
+
+    gate.release();
+    const redeemed = await runTool("Delegate", { taskId: "task-1" }, invocation("call_redeem"));
+
+    expect(redeemed.isError).toBe(false);
+    expect(redeemed.output).toContain("found the regression in discounts.ts");
+    expect(redeemed.output).toContain("model flash");
+    expect(redeemed.meta?.["taskId"]).toBe("task-1");
+
+    // After settlement the task is gone from listTasks, and the result was
+    // already redeemed (awaitTask resolves it once — the task map is done).
+    const after = await runTool("Delegate", { listTasks: true }, invocation("call_list_2"));
+    expect(after.isError).toBe(false);
+    expect(after.output).toContain("No background tasks");
+  });
+
+  it("renders a failed background task as a structured failure on redeem", async () => {
+    const gate = deferred();
+    const or = new FakeEngine("openrouter", {
+      flash: { throwOnStart: "provider 500", onStart: () => gate.promise },
+    });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")], newTaskId: () => "task-9" }));
+    const store = new ToolContextStore("/repo", PERMS);
+    store.attachDelegate("parent-1", broker.delegate);
+    const runTool = createRunTool(() => [createDelegateTool()], store, { homeDir: "/repo" });
+
+    await broker.delegate({ model: "flash", prompt: "x", background: true });
+    gate.release();
+
+    const redeemed = await runTool("Delegate", { taskId: "task-9" }, invocation("call_fail"));
+
+    expect(redeemed.isError).toBe(true);
+    expect(redeemed.output).toContain("provider 500");
+    expect(redeemed.meta?.["taskId"]).toBe("task-9");
+    expect(redeemed.meta?.["errorCode"]).toBe("internal");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Structured output
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1147,9 +1240,12 @@ describe("Delegate tool", () => {
     const props = schema["properties"] as Record<string, unknown>;
 
     expect(Object.keys(props).sort()).toEqual(
-      ["agent", "background", "expect", "label", "model", "prompt", "system", "tools"].sort(),
+      ["agent", "background", "expect", "label", "listTasks", "model", "prompt", "system", "taskId", "tools"].sort(),
     );
-    expect(schema["required"]).toEqual(["prompt"]);
+    // No required set: `prompt` is required for spawning but `taskId`/`listTasks`
+    // are prompt-less modes, and a client-side schema demanding `prompt` would make
+    // them uncallable. The parser enforces spawn-mode's prompt.
+    expect(schema["required"]).toEqual([]);
     expect(tool.definition.name).toBe("Delegate");
   });
 
@@ -1336,6 +1432,66 @@ describe("Delegate tool", () => {
     expect(res.meta?.["taskId"]).toBe("task-7");
     expect(res.meta?.["spawnedBy"]).toBe("call_abc");
     expect((res.meta?.["perModelUsage"] as unknown[]).length).toBe(2);
+  });
+
+  it("rejects taskId/listTasks combined with spawn fields or each other", async () => {
+    const broker = createBroker(makeDeps({ engines: [new FakeEngine("openrouter"), new FakeEngine("anthropic")] }));
+    const tool = createDelegateTool(broker.delegate);
+
+    for (const bad of [
+      { taskId: "task-1", prompt: "x" },
+      { taskId: "task-1", model: "flash" },
+      { taskId: "task-1", background: true },
+      { listTasks: true, prompt: "x" },
+      { listTasks: true, model: "flash" },
+      { taskId: "task-1", listTasks: true },
+      { taskId: "" },
+      { listTasks: false },
+    ]) {
+      const res = await tool.run(bad, ctxWith());
+      expect(res.isError).toBe(true);
+      expect(res.output).toContain("invalid Delegate input");
+    }
+  });
+
+  it("surfaces an unknown-id refusal naming the known task ids", async () => {
+    const gate = deferred();
+    const or = new FakeEngine("openrouter", {
+      flash: { turns: [[done("late")]], onStart: () => gate.promise },
+    });
+    const broker = createBroker(makeDeps({ engines: [or, new FakeEngine("anthropic")], newTaskId: () => "task-1" }));
+    const tool = createDelegateTool(broker.delegate);
+
+    // A known id must exist for the refusal to be able to name it.
+    await broker.delegate({ model: "flash", prompt: "x", background: true });
+
+    const res = await tool.run({ taskId: "task-404" }, ctxWith());
+
+    expect(res.isError).toBe(true);
+    expect(res.output).toContain('no background task with id "task-404"');
+    expect(res.output).toContain("task-1");
+  });
+
+  it("explains results are unavailable when the delegate is not a broker delegate", async () => {
+    // A legacy-style delegate: a plain DelegateFn with no background surface.
+    const tool = createDelegateTool(async () => okResult());
+
+    for (const bad of [{ taskId: "task-1" }, { listTasks: true }]) {
+      const res = await tool.run(bad, ctxWith());
+      expect(res.isError).toBe(false);
+      expect(res.output).toContain("not available");
+      expect(res.output).toContain("redeem");
+    }
+  });
+
+  it("explains results are unavailable when there is no delegate at all", async () => {
+    const tool = createDelegateTool(); // no fallback, and ctx has no delegate
+
+    for (const bad of [{ taskId: "task-1" }, { listTasks: true }]) {
+      const res = await tool.run(bad, ctxWith());
+      expect(res.isError).toBe(false);
+      expect(res.output).toContain("not available");
+    }
   });
 });
 

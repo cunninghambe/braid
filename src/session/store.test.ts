@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AgentEvent } from "../types.js";
 import {
@@ -204,6 +204,69 @@ describe("redaction", () => {
     await appendEvent(projectHash, sessionId, event, home);
     const [record] = await readTranscript(sessionId, home);
     expect((record as { event: AgentEvent }).event).toEqual(event);
+  });
+});
+
+describe("env-aware secret scrubbing", () => {
+  const projectHash = "env-redact";
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("scrubs the value of a secret-named env var from a record on disk", async () => {
+    const secret = "sk-or-v1-abc123def456ghi789jkl";
+    vi.stubEnv("OPENROUTER_API_KEY", secret);
+    const event: AgentEvent = {
+      type: "tool_call",
+      id: "call_env_1",
+      name: "Bash",
+      input: { command: `curl -H "Authorization: Bearer ${secret}" https://api.example.com` },
+    };
+    await appendEvent(projectHash, "env-session-1", event, home);
+    const [record] = await readTranscript("env-session-1", home);
+    const text = JSON.stringify(record);
+    expect(text).not.toContain(secret);
+    expect(text).toContain("[redacted]");
+  });
+
+  it("does not collect or scrub non-secret env vars (e.g. PATH)", async () => {
+    const path = "/opt/braid/something/very/long/path-here";
+    vi.stubEnv("PATH", path);
+    const event: AgentEvent = {
+      type: "tool_call",
+      id: "call_env_2",
+      name: "Bash",
+      input: { command: `echo ${path}` },
+    };
+    await appendEvent(projectHash, "env-session-2", event, home);
+    const [record] = await readTranscript("env-session-2", home);
+    expect(JSON.stringify(record)).toContain(path);
+  });
+
+  it("scrubs a secret value containing regex metacharacters ($, (, .)", async () => {
+    const secret = "s3cr$et(pa.ss)wo.rd";
+    vi.stubEnv("BRAID_TEST_CREDENTIAL", secret);
+    const event: AgentEvent = {
+      type: "tool_call",
+      id: "call_env_3",
+      name: "Bash",
+      input: { command: `curl -d '${secret}' https://api.example.com` },
+    };
+    await appendEvent(projectHash, "env-session-3", event, home);
+    const [record] = await readTranscript("env-session-3", home);
+    const text = JSON.stringify(record);
+    expect(text).not.toContain(secret);
+    expect(text).toContain("[redacted]");
+  });
+
+  it("ignores values shorter than 8 characters", async () => {
+    const short = "shorty";
+    vi.stubEnv("BRAID_TEST_API_KEY", short);
+    const event: AgentEvent = { type: "tool_result", id: "call_env_4", name: "Bash", output: `my ${short} secret`, isError: false };
+    await appendEvent(projectHash, "env-session-4", event, home);
+    const [record] = await readTranscript("env-session-4", home);
+    expect(JSON.stringify(record)).toContain(short);
   });
 });
 

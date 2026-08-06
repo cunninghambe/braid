@@ -82,8 +82,9 @@ Options:
       --allow <rule>             Grant a permission rule for this run only,
                                  e.g. --allow "Bash(git *)" --allow Glob
                                  (repeatable; deny rules in settings still win)
-      --dangerously-allow-all    Skip every permission check. Use only on code
-                                 you trust with a model you are supervising.
+      --dangerously-allow-all    Skip allow/ask checks and prompting; persisted
+                                 deny rules still apply. Use only on code you
+                                 trust with a model you are supervising.
   -c, --continue                 Continue the most recent session
   -h, --help                     Show this help
   -v, --version                  Show version

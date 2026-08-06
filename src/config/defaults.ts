@@ -92,6 +92,11 @@ export const defaultConfig: BraidConfig = {
     allowUnregistered: false, // raw "openrouter:vendor/model" refs off by default
   },
   permissions: { sources: ["claude-settings"] }, // reuse .claude/settings.json
+  // Once a session consumes externally-originated content (a fetch or an MCP
+  // result), destructive tools stop being silently allowed until a human
+  // approves one call. Default ON; `false` restores pure allow-rule behavior.
+  // See README "Permissions".
+  taintGating: true,
   sandbox: {
     // Off for the shell tool whenever bwrap is missing or cannot function —
     // notably Ubuntu ≥23.10's AppArmor userns restriction — and `braid doctor`

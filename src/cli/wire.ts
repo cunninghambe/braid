@@ -180,15 +180,30 @@ export class ToolContextStore {
 export function createRunTool(
   getHandlers: () => ToolHandler[],
   store: ToolContextStore,
-  opts: { homeDir?: string } = {},
+  opts: { homeDir?: string; taintGating?: boolean } = {},
 ): RunToolFn {
+  // Per-process, per-session taint flags. The store already keys everything
+  // else by session id; live here (not in the store) because a flag is state
+  // the tool runtime must mutate on grant, and the store's contract is
+  // context/approver plumbing. `True` only: absence means untainted.
+  const tainted = new Map<string, boolean>();
+  const isTainted = (sessionId: string): boolean => tainted.get(sessionId) === true;
+  const markTainted = (sessionId: string, value?: boolean): void => {
+    if (value === false) tainted.delete(sessionId);
+    else tainted.set(sessionId, true);
+  };
+
   return async (name, input, invocation): Promise<ToolResult> => {
     const ctx = store.for(invocation);
     const executor = createToolExecutor(
       getHandlers(),
       ctx,
       store.approvalMemory(invocation.sessionRef.sessionId),
-      opts,
+      {
+        ...opts,
+        isTainted,
+        markTainted,
+      },
     );
     return executor(name, input);
   };
@@ -243,7 +258,12 @@ export async function buildHarness(opts: BuildHarnessOptions): Promise<Harness> 
   }
 
   const store = new ToolContextStore(opts.cwd, opts.permissions);
-  const runTool = createRunTool(() => tools, store, { homeDir: opts.homeDir });
+  // `?? true`: taintGating is new, so an ancient/no config must not silently
+  // disable the default-on gate; `false` in config is the explicit opt-out.
+  const runTool = createRunTool(() => tools, store, {
+    homeDir: opts.homeDir,
+    taintGating: config.taintGating ?? true,
+  });
 
   const engines = createEngineRegistry({
     runTool,

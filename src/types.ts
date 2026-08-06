@@ -443,6 +443,14 @@ export interface BraidConfig {
     hide?: string[];
   };
   mcp: { enabled: boolean; deferLoadingAbove: number };
+  /**
+   * Untrusted-content gating. When true (default), once a session has consumed
+   * externally-originated content (a WebFetch/WebSearch result or any MCP tool
+   * result), destructive tools (`Bash`, `Write`, `Edit`) are downgraded from
+   * `allow` to `ask` until a human approves one call — structure behind the
+   * data-not-instructions preamble. See README "Permissions".
+   */
+  taintGating?: boolean;
 }
 
 export interface ModelConfigEntry {

@@ -17,12 +17,14 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { parseArgs } from "./args.js";
 import {
+  applyCliPermissions,
   coordinatorSessionOpts,
   findRegisteredSelector,
   resolveResume,
   resumeModelSwitchNotice,
   trackSessionIdentity,
 } from "./run.js";
+import { createEvaluator } from "../permissions/evaluator.js";
 import {
   budgetSnapshotFromBudget,
   createLineReader,
@@ -493,6 +495,64 @@ describe("trackSessionIdentity", () => {
     ref.sessionId = "a-later-id";
     expect(identity.settle()).toEqual([]);
     expect(identity.sessionId).toBe("engine-id");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// applyCliPermissions: CLI permission overrides on top of the settings file
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("applyCliPermissions: --dangerously-allow-all honors persistent denies", () => {
+  const allowAllArgs = () => {
+    const args = parseArgs(["--dangerously-allow-all"], "/proj");
+    expect(args.allowAll).toBe(true);
+    return args;
+  };
+
+  it("a written-down deny rule still wins over the escape hatch", () => {
+    // The flag drops allow/ask friction, not a deny the user wrote down on
+    // purpose: `Bash(rm *)` must deny `rm -rf x` even with --dangerously-allow-all.
+    const base = createEvaluator({ allow: [], deny: ["Bash(rm *)"], ask: [] });
+    const evaluator = applyCliPermissions(base, allowAllArgs());
+
+    const denied = evaluator.check("Bash", { command: "rm -rf x" });
+    expect(denied.verdict).toBe("deny");
+    expect(denied.rule).toBe("Bash(rm *)");
+
+    // Everything the deny does not cover is unrestricted.
+    expect(evaluator.check("Bash", { command: "git status" }).verdict).toBe("allow");
+    expect(evaluator.check("WebFetch", { url: "https://example.com" }).verdict).toBe("allow");
+  });
+
+  it("a deny on a whole tool still denies all of it", () => {
+    const base = createEvaluator({ allow: [], deny: ["WebFetch"], ask: [] });
+    const evaluator = applyCliPermissions(base, allowAllArgs());
+
+    expect(evaluator.check("WebFetch", { url: "https://example.com" }).verdict).toBe("deny");
+    expect(evaluator.check("Bash", { command: "echo hi" }).verdict).toBe("allow");
+  });
+
+  it("narrowing still composes across two levels, and a base deny fires after it", () => {
+    const base = createEvaluator({ allow: [], deny: ["Bash(rm *)"], ask: [] });
+    const evaluator = applyCliPermissions(base, allowAllArgs());
+
+    const child = evaluator.intersect(["Read", "Grep"]);
+    const grandchild = child.intersect(["Read", "Bash"]);
+
+    // A grandchild still cannot recover a tool its parent dropped...
+    expect(grandchild.check("Grep", {}).verdict).toBe("deny");
+    // ...a granted tool still runs...
+    expect(grandchild.check("Read", {}).verdict).toBe("allow");
+    // ...and the standing deny fires even on a tool the narrowing granted.
+    expect(grandchild.check("Bash", { command: "rm -rf x" }).verdict).toBe("deny");
+  });
+
+  it("a deny inside base's own narrowing (grantedTools) still wins one level down", () => {
+    const base = createEvaluator({ allow: [], deny: [], ask: [] }).intersect(["Read"]);
+    const evaluator = applyCliPermissions(base, allowAllArgs());
+
+    expect(evaluator.check("Read", {}).verdict).toBe("allow");
+    expect(evaluator.check("Grep", {}).verdict).toBe("deny");
   });
 });
 

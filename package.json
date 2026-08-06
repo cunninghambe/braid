@@ -16,7 +16,8 @@
     "dev": "tsx src/cli/index.ts",
     "test": "vitest run",
     "test:e2e": "vitest run test/e2e",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "test:fuzz": "FUZZ_COUNT=5000 vitest run test/fuzz"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.222",

@@ -90,6 +90,60 @@ const REDACTED = "[redacted]";
  *  apiKey, AUTH_TOKEN, clientSecret, DB_PASSWORD, ...). */
 const SENSITIVE_KEY = /key|token|secret|password/i;
 
+/** Env-var NAMEs that mark their VALUE as secret regardless of its shape
+ *  (`OPENROUTER_API_KEY`, `DB_PASSWORD`, `AWS_SECRET_ACCESS_KEY`, ...). */
+const AMBIENT_SECRET_NAME = /key|token|secret|password|credential/i;
+
+interface AmbientSecrets {
+  values: string[];
+  /** Length of the shortest collected secret, to short-circuit the scrub. */
+  shortest: number;
+}
+
+let ambientSecrets: AmbientSecrets | null = null;
+let ambientFingerprint: string | null = null;
+
+/**
+ * Why-env-values: the realistic transcript leak is the operator's own key
+ * pasted verbatim into a Bash command or tool result — a shape no regex like
+ * the ones below can recognize, but `process.env` can. Env values are process
+ * input (the operator's shell), not attacker-controlled transcript text, so a
+ * false positive can only over-redact a transcript string into `[redacted]` —
+ * never under-redact. Over-redaction is the safe direction.
+ *
+ * Computed once per process: instead of re-scanning on every call we cache,
+ * and only re-derive when the relevant env entries actually changed (the
+ * calling process editing its own env — what `vi.stubEnv` does in tests; it
+ * never happens in normal operation). Longest values are sorted first so a
+ * longer secret scrubs before its own substrings could be matched.
+ */
+function secretEnvValues(): AmbientSecrets {
+  const relevant = Object.entries(process.env)
+    .filter(([name]) => AMBIENT_SECRET_NAME.test(name))
+    .map(([name, value]) => `${name}=${value ?? ""}`)
+    .sort();
+  const fingerprint = relevant.join("\u0000");
+  if (ambientSecrets !== null && ambientFingerprint === fingerprint) return ambientSecrets;
+  ambientFingerprint = fingerprint;
+  const values = relevant
+    .map((pair) => pair.slice(pair.indexOf("=") + 1))
+    .filter(isPlausibleSecret)
+    .sort((a, b) => b.length - a.length);
+  ambientSecrets = {
+    values,
+    shortest: values.reduce((min, v) => (v.length < min ? v.length : min), Number.MAX_SAFE_INTEGER),
+  };
+  return ambientSecrets;
+}
+
+/** An env value long enough to be a key, and not obviously a path/flag. */
+function isPlausibleSecret(value: string): boolean {
+  if (value.length < 8) return false;
+  if (/^(true|false|yes|no|on|off|null|undefined|-?\d+(\.\d+)?)$/i.test(value)) return false; // booleans/numbers
+  if (value.includes("/") && /^[A-Za-z0-9_./~-]+$/.test(value)) return false; // slash-y path chars only
+  return true;
+}
+
 /** Substrings that look like a credential no matter which field they're in —
  *  covers a secret pasted inline into a longer string, e.g. a Bash command.
  *
@@ -103,6 +157,12 @@ export function redactString(value: string): string {
   out = out.replace(/xox[baprs]-[A-Za-z0-9-]{10,}/g, REDACTED); // Slack tokens
   out = out.replace(/AKIA[0-9A-Z]{12,}/g, REDACTED); // AWS access key IDs
   out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{20,}/g, `Bearer ${REDACTED}`); // long bearer tokens
+  const ambient = secretEnvValues();
+  // Skip the split/join pass entirely when no input this short could hold any
+  // collected secret; the fingerprint check itself is a couple of string ops.
+  if (ambient.values.length > 0 && value.length >= ambient.shortest) {
+    for (const secret of ambient.values) out = out.split(secret).join(REDACTED); // plain, literal replacement
+  }
   return out;
 }
 
