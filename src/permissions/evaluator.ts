@@ -154,23 +154,80 @@ function subjectFor(toolName: string, input: unknown): Subject {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
+ * Collapses `.` and `..` segments textually.
+ *
+ * The tool runtime resolves the path before touching disk (`confinePath` calls
+ * `path.resolve`), so a rule matched against the *unresolved* spelling is
+ * matching a different string than the one that gets opened:
+ * `Read(/c/users/me/.ssh/**)` in `deny` missed `C:/Users/me/x/../.ssh/id_rsa`
+ * while the tool cheerfully read `C:/Users/me/.ssh/id_rsa`. The check subject
+ * and the filesystem target must be the same path.
+ *
+ * A leading `..` that would climb above the root is dropped rather than kept,
+ * matching `path.resolve`.
+ */
+function collapseDotSegments(input: string): string {
+  if (!input.includes("..") && !input.includes("./")) return input;
+  const leadingSlash = input.startsWith("/");
+  const out: string[] = [];
+  for (const segment of input.split("/")) {
+    if (segment === "." || segment === "") continue;
+    if (segment === "..") {
+      if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
+      else if (!leadingSlash) out.push("..");
+      continue;
+    }
+    out.push(segment);
+  }
+  return (leadingSlash ? "/" : "") + out.join("/");
+}
+
+/**
  * Puts a path into one canonical spelling so a rule and a call can be compared
  * at all. Backslashes become `/`; runs of separators collapse (which is what
  * turns Claude Code's absolute-path marker in `Read(//c//**)` into `/c/**`);
- * and a leading drive is folded to the lowercase `/c` form so the Windows
- * spelling `C:/Users/x` and the msys spelling `/c/Users/x` are the same path.
+ * `.`/`..` segments collapse; and a leading drive is folded to the lowercase
+ * `/c` form so the Windows spelling `C:/Users/x` and the msys spelling
+ * `/c/Users/x` are the same path.
  *
- * Only the drive letter is case-folded. Folding the whole path would make
- * `Read(**\/Secret.txt)` match `secret.txt`, which is a permission change, not
- * a normalization.
+ * **On Windows the whole path is case-folded**, because NTFS is
+ * case-insensitive: `C:/Users/Me/.SSH/id_rsa` and `C:/Users/me/.ssh/id_rsa`
+ * are the *same file*, so a rule that distinguishes them is not expressing a
+ * permission, it is expressing a typo. Not folding made `deny` under-match —
+ * the fail-open direction — while `allow` still matched via a broad rule,
+ * turning a protected path into a full `allow`. Elsewhere the filesystem is
+ * case-sensitive and two spellings really are two files, so folding there
+ * would over-match on the `allow` side; hence the platform check.
  */
 function normalizePath(input: string): string {
-  const slashed = input.replace(/\\/g, "/").replace(/\/{2,}/g, "/");
-  const drive = /^([A-Za-z]):(?=\/|$)/.exec(slashed);
-  if (drive) return `/${(drive[1] as string).toLowerCase()}${slashed.slice(2)}`;
-  const msys = /^\/([A-Za-z])(?=\/|$)/.exec(slashed);
-  if (msys) return `/${(msys[1] as string).toLowerCase()}${slashed.slice(2)}`;
-  return slashed;
+  const slashed = collapseDotSegments(input.replace(/\\/g, "/").replace(/\/{2,}/g, "/"));
+  const cased = PATHS_ARE_CASE_INSENSITIVE ? slashed.toLowerCase() : slashed;
+  const drive = /^([A-Za-z]):(?=\/|$)/.exec(cased);
+  if (drive) return `/${(drive[1] as string).toLowerCase()}${cased.slice(2)}`;
+  const msys = /^\/([A-Za-z])(?=\/|$)/.exec(cased);
+  if (msys) return `/${(msys[1] as string).toLowerCase()}${cased.slice(2)}`;
+  return cased;
+}
+
+/** Windows and macOS default to case-insensitive filesystems; Linux does not. */
+const PATHS_ARE_CASE_INSENSITIVE = process.platform === "win32" || process.platform === "darwin";
+
+/**
+ * Strips PowerShell's call operator from the head of a command clause.
+ *
+ * `&` is not a program — it is syntax the shell removes, so `& rm -rf x` runs
+ * exactly `rm -rf x`. Treating the operator as part of the command meant a
+ * clause no longer *started* with `rm`, and `deny: Bash(rm *)` sailed past it.
+ * That is a zero-cost prefix anything can prepend to defeat any command deny
+ * rule, on the shell braid actually spawns on Windows.
+ *
+ * Applied to rule patterns as well as to clauses, so a rule deliberately
+ * written `Bash(& "C:\Tools\app.exe":*)` still matches its own invocation.
+ */
+function stripCallOperator(clause: string): string {
+  let out = clause.trimStart();
+  while (out.startsWith("&")) out = out.slice(1).trimStart();
+  return out;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -371,7 +428,9 @@ function splitCommand(command: string): string[] {
   }
   parts.push(current);
 
-  return parts.map((p) => p.trim()).filter((p) => p.length > 0);
+  // `stripCallOperator` runs per clause, not on the whole line, so `a & & b`
+  // and `& rm …` are both reduced to the command that actually executes.
+  return parts.map((p) => stripCallOperator(p.trim())).filter((p) => p.length > 0);
 }
 
 /**
@@ -414,6 +473,10 @@ function hasCommandSubstitution(command: string): boolean {
     if (c === "`") return true;
     if (c === "$" && command[i + 1] === "(") return true;
     if ((c === "<" || c === ">") && command[i + 1] === "(") return true;
+    // PowerShell array-subexpression `@(...)`. It executes its contents just
+    // like `$(...)`, and braid spawns powershell.exe on Windows — so leaving it
+    // out let `git log @(<anything>)` be vouched for by `Bash(git *)`.
+    if (c === "@" && command[i + 1] === "(") return true;
   }
   return false;
 }
@@ -477,7 +540,10 @@ function plainMatcher(predicate: Predicate): Matcher {
 function commandLineMatcher(predicate: Predicate, splittable: boolean): Matcher {
   return {
     test(value: string, mode: MatchMode): boolean {
-      if (!splittable) return predicate(value);
+      // Strip here too: a pattern that itself contains an operator is matched
+      // whole, and that path would otherwise still see the raw `& ` prefix
+      // while the pattern had already had it removed.
+      if (!splittable) return predicate(stripCallOperator(value));
       const clauses = splitCommand(value);
       if (clauses.length === 0) return false;
       if (mode === "restrict") return clauses.some(predicate);
@@ -493,17 +559,24 @@ function compilePattern(pattern: string, kind: SubjectKind, homeDir: string | un
     return plainMatcher(domainPredicate(pattern.slice("domain:".length)));
   }
 
-  const splittable = kind === "command" && !OPERATOR_CHARS.test(pattern);
+  // Clauses have their call operator stripped before matching, so a pattern
+  // that carries one must be stripped identically or it can never match.
+  const source = kind === "command" ? stripCallOperator(pattern) : pattern;
 
-  if (pattern.endsWith(":*")) {
-    let prefix = unescapeLiteral(pattern.slice(0, -2));
+  // Computed from the STRIPPED source: a leading `&` is syntax, not an
+  // operator the author wrote to describe a chain, so it must not switch the
+  // pattern into whole-line (unsplittable) matching.
+  const splittable = kind === "command" && !OPERATOR_CHARS.test(source);
+
+  if (source.endsWith(":*")) {
+    let prefix = unescapeLiteral(source.slice(0, -2));
     if (kind === "path") prefix = normalizePath(expandHome(prefix, homeDir));
     else if (kind === "command") prefix = prefix.replace(/\s+$/, "");
     const predicate = prefixPredicate(prefix, kind);
     return kind === "command" ? commandLineMatcher(predicate, splittable) : plainMatcher(predicate);
   }
 
-  let tokenized = tokenize(pattern);
+  let tokenized = tokenize(source);
   if (kind === "path") tokenized = normalizePath(expandHome(tokenized, homeDir));
   const regex = tokenizedToRegExp(tokenized, kind);
   const predicate: Predicate = (value) => regex.test(value);

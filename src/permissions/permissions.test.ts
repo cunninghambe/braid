@@ -368,9 +368,57 @@ describe("chained commands", () => {
     expect(ev.check("Bash", { command: "gh repo list &" }).verdict).toBe("allow");
   });
 
-  it("still treats & as PowerShell's call operator in call position", () => {
+  it("the call operator is stripped, so it cannot be used to slip past a deny", () => {
+    // `&` is syntax PowerShell removes, not a program: `& rm -rf x` runs
+    // exactly `rm -rf x`. Keeping it as part of the clause meant the clause no
+    // longer STARTED with `rm`, so `deny: Bash(rm *)` missed — a zero-cost
+    // prefix that defeated any command deny rule on the shell braid actually
+    // spawns on Windows. Regression introduced by the earlier carve-out that
+    // exempted `&` in call position; both spellings must deny.
+    const ev = createEvaluator(rules({ allow: ["Bash"], deny: ["Bash(rm *)"] }));
+    for (const command of ["rm -rf /tmp/x", "& rm -rf /tmp/x", "&rm -rf /tmp/x", "&  &  rm -rf /tmp/x"]) {
+      expect(ev.check("Bash", { command }).verdict).toBe("deny");
+    }
+  });
+
+  it("still matches a rule deliberately written with the call operator", () => {
+    // Stripping applies to the pattern as well as the clause, so an author who
+    // writes the operator into the rule is not silently left with a dead rule.
     const ev = createEvaluator(rules({ allow: ['Bash(& "C:\\Tools\\app.exe":*)'] }));
     expect(ev.check("Bash", { command: '& "C:\\Tools\\app.exe" --version' }).verdict).toBe("allow");
+    expect(ev.check("Bash", { command: '"C:\\Tools\\app.exe" --version' }).verdict).toBe("allow");
+  });
+
+  it("a path deny rule survives .. traversal", () => {
+    // The tool resolves the path before opening it (`confinePath` calls
+    // path.resolve), so matching the UNRESOLVED spelling checked a different
+    // string than the one actually read: the deny missed, the broad allow
+    // caught, and the protected file was returned under a full "allow".
+    const ev = createEvaluator(rules({ allow: ["Read(**)"], deny: ["Read(/c/Users/me/.ssh/**)"] }));
+    expect(ev.check("Read", { file_path: "C:/Users/me/.ssh/id_rsa" }).verdict).toBe("deny");
+    expect(ev.check("Read", { file_path: "C:/Users/me/x/../.ssh/id_rsa" }).verdict).toBe("deny");
+    expect(ev.check("Read", { file_path: "C:/Users/me/./.ssh/id_rsa" }).verdict).toBe("deny");
+    expect(ev.check("Read", { file_path: "C:/Users/me/docs/notes.txt" }).verdict).toBe("allow");
+  });
+
+  it.runIf(process.platform === "win32")(
+    "a path deny rule survives case variation on a case-insensitive filesystem",
+    () => {
+      // On NTFS these are the SAME file, so a rule that distinguishes them is
+      // expressing a typo rather than a permission — and the difference fell
+      // in the fail-open direction.
+      const ev = createEvaluator(rules({ allow: ["Read(**)"], deny: ["Read(/c/Users/me/.ssh/**)"] }));
+      expect(ev.check("Read", { file_path: "C:/Users/Me/.SSH/id_rsa" }).verdict).toBe("deny");
+      expect(ev.check("Read", { file_path: "C:\\Users\\Me\\.ssh\\id_rsa" }).verdict).toBe("deny");
+    },
+  );
+
+  it("PowerShell's @(...) subexpression blocks an allow rule from vouching", () => {
+    // `@( … )` executes its contents exactly like `$( … )`. The substitution
+    // guard knew only bash's forms, so `git log @(anything)` was vouched for.
+    const ev = createEvaluator(rules({ allow: ["Bash(git *)"] }));
+    expect(ev.check("Bash", { command: "git log @(rm -rf /tmp/x)" }).verdict).toBe("ask");
+    expect(ev.check("Bash", { command: "git log --oneline" }).verdict).toBe("allow");
   });
 
   it("process substitution blocks an allow rule from vouching", () => {
