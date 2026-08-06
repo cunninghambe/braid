@@ -110,11 +110,35 @@ async function loadServersFromFile(
     return result;
   }
 
-  for (const [name, rawEntry] of Object.entries(mcpServers as Record<string, unknown>)) {
+  for (const [rawName, rawEntry] of Object.entries(mcpServers as Record<string, unknown>)) {
+    const name = sanitizeServerName(rawName);
+    if (name !== rawName) {
+      warnings.push(
+        `mcp: ${filePath} server "${rawName}" contains characters that are illegal in a tool ` +
+          `name; using "${name}" instead (tools appear as mcp__${name}__<tool>)`,
+      );
+    }
     const normalized = normalizeEntry(name, rawEntry, source, filePath, warnings);
     if (normalized) result.set(name, normalized);
   }
   return result;
+}
+
+/**
+ * Make a config key safe to embed in a tool name.
+ *
+ * Tool names must match `^[a-zA-Z0-9_-]{1,128}$`. A server key with a space in
+ * it would otherwise mint `mcp__weird name__do_it`, and an invalid name in the
+ * list invalidates the WHOLE request's tools — one oddly-named server in
+ * `~/.claude.json` would take down every session, not just its own tools.
+ *
+ * Double underscores are collapsed because `__` is the field separator in
+ * `mcp__<server>__<tool>`; leaving them in would make the name ambiguous to
+ * parse back apart.
+ */
+export function sanitizeServerName(name: string): string {
+  const cleaned = name.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/_{2,}/g, "_");
+  return cleaned.length > 0 ? cleaned.slice(0, 64) : "server";
 }
 
 function normalizeEntry(

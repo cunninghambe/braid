@@ -43,9 +43,10 @@ export interface EngineDependencies {
    * build it rather than passing a pre-built instance. Ignored when
    * `anthropic` is set. `{}` is meaningful: it selects every default,
    * including the real Claude Agent SDK — and, since `runTool` is supplied
-   * from `deps.runTool` below, the in-process MCP server that carries
-   * `Delegate` and any other tool the Claude Code CLI does not provide
-   * natively (SPEC §6.2).
+   * from `deps.runTool` below, the in-process MCP servers that carry
+   * `Delegate`, any other tool the Claude Code CLI does not provide natively
+   * (SPEC §6.2), and braid's MCP-registry tools republished under their own
+   * `mcp__<server>__<tool>` names (SPEC §6.13).
    */
   anthropicDeps?: AnthropicEngineDeps;
 }

@@ -167,7 +167,15 @@ export async function buildHarness(opts: BuildHarnessOptions): Promise<Harness> 
   const tools: ToolHandler[] = [...builtinTools, delegateTool];
   let mcp: McpRegistry | undefined;
 
-  if (!opts.withoutMcp && config.mcp.enabled) {
+  // Whether braid's own MCP layer is meant to run this session. It also decides
+  // what the Anthropic engine is allowed to load on its own: the Claude Code CLI
+  // reads the very same `~/.claude.json` / `<project>/.mcp.json` braid does, so
+  // without this the engine would happily reconnect every server the user just
+  // told braid not to use, and `mcp.enabled: false` would mean "off on
+  // OpenRouter, on for Claude".
+  const mcpEnabled = !opts.withoutMcp && config.mcp.enabled;
+
+  if (mcpEnabled) {
     try {
       mcp = await createMcpRegistry({
         cwd: opts.cwd,
@@ -193,7 +201,19 @@ export async function buildHarness(opts: BuildHarnessOptions): Promise<Harness> 
     // the Agent SDK. Braid passes no credentials here and never sets the
     // subprocess environment — the CLI inherits the ambient one and uses
     // whatever auth it already has. That is the entire subscription story.
-    anthropicDeps: {},
+    //
+    // MCP needs nothing else here: the engine reads `SessionOpts.tools`, and
+    // every `mcp__<server>__<tool>` handler the registry produced above is in
+    // it. The engine republishes each one on an in-process MCP server named
+    // `<server>`, so the CLI re-derives the identical `mcp__<server>__<tool>`
+    // the OpenRouter engine advertises, served over the single connection
+    // braid already owns (SPEC §6.13).
+    // `alwaysLoadLimit` mirrors the OpenRouter side's `deferLoadingAbove`, so a
+    // large MCP roster is not pinned into every prompt on one engine and
+    // deferred on the other.
+    anthropicDeps: mcpEnabled
+      ? { alwaysLoadLimit: config.mcp.deferLoadingAbove }
+      : { strictMcpConfig: true, alwaysLoadLimit: config.mcp.deferLoadingAbove },
   });
 
   return {

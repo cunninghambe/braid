@@ -38,11 +38,11 @@
  *    OpenRouter engine is never loaded on this path; it exists so `RunToolFn`
  *    has exactly one definition rather than two that must be kept in sync.
  *
- * ── Injected tools (SPEC §6.2) ──────────────────────────────────────────────
+ * ── Injected tools (SPEC §6.2, §6.13) ───────────────────────────────────────
  *
  * `SessionOpts.tools` is the session's grant. Tools the CLI already provides
- * are left alone; the rest are exposed to Claude through an **in-process MCP
- * server** handed to the SDK as `Options.mcpServers`, and executed by the same
+ * are left alone; the rest are exposed to Claude through **in-process MCP
+ * servers** handed to the SDK as `Options.mcpServers`, and executed by the same
  * `runTool` the OpenRouter engine uses. Verified against
  * `@anthropic-ai/claude-agent-sdk@0.3.222` (claudeCodeVersion 2.1.222):
  *
@@ -68,6 +68,69 @@
  *    `params._meta["claudecode/toolUseId"]` and becomes
  *    `ToolInvocation.toolCallId`, which is what populates `spawnedBy` on a
  *    delegated child.
+ *
+ * ── MCP servers reach Claude through braid's own client (SPEC §6.13) ────────
+ *
+ * A tool already named `mcp__<server>__<tool>` — one of braid's MCP-registry
+ * handlers — is NOT folded into the `braid` server (which would rename it
+ * `mcp__braid__mcp__<server>__<tool>` and break naming parity). It goes into an
+ * in-process server named `<server>` carrying the bare `<tool>`, so the CLI
+ * re-derives the *identical* `mcp__<server>__<tool>` the OpenRouter engine uses.
+ *
+ * SPEC §6.13's stated plan was to forward the discovered `McpServerConfig`
+ * entries verbatim as stdio/http SDK server configs and let the CLI spawn them.
+ * That is not what this does, deliberately:
+ *
+ *  - **`cli/wire.ts` has already connected them.** It builds the MCP registry
+ *    and calls `toolHandlers()` before any engine starts, so braid holds a live
+ *    client per server. Handing the same `command`/`args` to the SDK would ask
+ *    the CLI to start a *second* one — on this machine, a second `ssh` tunnel to
+ *    a remote box — with a tool roster that can drift from braid's.
+ *  - **Naming and gating are identical by construction**, not by coincidence:
+ *    the advertised name, description and JSON Schema are the very
+ *    `ToolDefinition` objects the OpenRouter engine sends, and the call is
+ *    executed by the same `runTool` behind the same evaluator. A CLI-side
+ *    connection would be re-derived from the server, and is invisible to
+ *    braid's tool registry, its transcripts, and a delegated child's grant.
+ *  - **`_meta: {"anthropic/alwaysLoad": true}`** keeps them out of the CLI's
+ *    tool-search deferral. That is what actually made them *reachable*: before
+ *    this, the CLI did connect these servers from its own settings, but their
+ *    tools sat behind `ToolSearch` and never appeared in the model's roster —
+ *    which read, from the outside, as "MCP does not reach this engine".
+ *
+ * Measured against 0.3.222 on 2026-08-05, and the second point is the one that
+ * bites:
+ *
+ *  1. An `{type:"sdk"}` entry passed under the same name as a server the CLI
+ *     discovers from `~/.claude.json` **wins the tool namespace**: `system/init`
+ *     lists one `opencode`, and only the proxy's tools appear under
+ *     `mcp__opencode__…` (probed with a uniquely-named marker tool).
+ *  2. It does **not** stop the CLI *connecting* its own copy. The process tree
+ *     of one real `braid -p` run shows `node dist/cli/index.js` with both
+ *     `ssh hetzner …` and `node opencode-mcp/index.js` as direct children
+ *     (braid's), and the SDK's `claude.exe` child with a second pair of its own.
+ *     The CLI's copies are inert — their tools are shadowed by the proxy — but
+ *     the processes are real.
+ *  3. `strictMcpConfig: true` is the only switch that suppresses them, and it is
+ *     all-or-nothing: with it set, `system/init.mcp_servers` contains *only* the
+ *     servers braid passed. The claude.ai account connectors (Gmail, Drive,
+ *     Notion, Calendar, Microsoft 365 — ~101 tools on this install) go with
+ *     them, and braid cannot republish those: they are account-level OAuth proxy
+ *     servers, absent from every config file braid reads.
+ *
+ * So it is off by default. Silently deleting a hundred tools the user already
+ * has is a worse failure than a duplicate stdio process whose output nothing
+ * reads, and the deliverable — the same `mcp__server__tool` names, in the
+ * roster, behind the same evaluator, on both engines — holds either way. Set
+ * `strictMcpConfig` when you want the Anthropic session's MCP surface to be
+ * exactly braid's and nothing more; `cli/wire.ts` sets it when braid's MCP layer
+ * is off entirely, where "no MCP" has to mean no MCP.
+ *
+ * The remaining asymmetry, stated rather than hidden: tools the CLI carries and
+ * braid cannot (the account connectors, and any server braid discovered but
+ * failed to connect) exist on this engine and not on OpenRouter. They are still
+ * gated by `canUseTool`, so they are never *less* governed than a braid tool —
+ * they are just not part of the shared roster.
  */
 
 import { createHash, randomUUID } from "node:crypto";
@@ -133,6 +196,18 @@ export interface AnthropicEngineDeps {
   settingSources?: SdkSettingSource[];
   /** Explicit `claude` binary; the SDK's bundled one is used when unset. */
   pathToClaudeCodeExecutable?: string;
+  /**
+   * How many proxied MCP tools may be pinned into every prompt before the
+   * engine stops stamping `anthropic/alwaysLoad` and lets the SDK defer them
+   * behind tool search.
+   *
+   * Mirrors `config.mcp.deferLoadingAbove` (default 40). Pinning is not free:
+   * each published schema costs roughly 400 input tokens on every turn, so an
+   * unbounded roster silently taxes the whole session. braid's own tools are
+   * always pinned regardless — a coordinator that cannot see `Delegate` will
+   * never search for it.
+   */
+  alwaysLoadLimit?: number;
   /** Extra roots the CLI may read (the `--add-dir` equivalent). */
   additionalDirectories?: string[];
   /**
@@ -149,26 +224,39 @@ export interface AnthropicEngineDeps {
    * the CLI and never injected, because the native implementations are the
    * parity reference braid's own copies were written against.
    *
-   * The default answers yes for `NATIVE_TOOL_NAMES`, and — when
-   * `settingSources` includes `"user"` or `"project"` — also for anything
-   * named `mcp__…`, because those are the very settings files braid's own MCP
-   * discovery reads (`~/.claude.json`, `<project>/.mcp.json`), so the CLI
-   * connects the same servers itself. Verified live on 2026-08-05: with
-   * `settingSources: ["user", "project"]` the CLI's `system/init` reported the
-   * `hetzner` and `opencode` servers connected; with `settingSources: []` it
-   * reported neither, and braid's copies are then injected instead.
+   * The default answers yes for `NATIVE_TOOL_NAMES` and nothing else. In
+   * particular it answers **no** for `mcp__…` names even though the CLI reads
+   * the same `~/.claude.json` / `<project>/.mcp.json` braid's MCP discovery
+   * does. Deferring to the CLI there was the old behaviour and it was wrong in
+   * practice: the CLI's copies of those tools are deferred behind `ToolSearch`,
+   * so they never reach the model's roster, and their names/schemas come from a
+   * connection braid does not own. Braid proxies them instead (module header).
    */
   isNativeTool?: (name: string) => boolean;
   /**
-   * Name of the in-process MCP server carrying the injected tools. Becomes the
-   * `mcp__<name>__<tool>` prefix Claude sees. Default `"braid"`.
+   * Name of the in-process MCP server carrying braid's own injected tools
+   * (`Delegate` and friends). Becomes the `mcp__<name>__<tool>` prefix Claude
+   * sees for them. Default `"braid"`. Tools that already carry an
+   * `mcp__<server>__` prefix keep their own server name instead.
    */
   injectedServerName?: string;
   /**
-   * Extra MCP servers to hand the SDK. The injected-tool server is added to
-   * this map under `injectedServerName` and wins on a key collision.
+   * Extra MCP servers to hand the SDK. Servers braid builds for this session
+   * are merged over this map and win on a key collision.
    */
   mcpServers?: Record<string, SdkMcpServerConfig>;
+  /**
+   * Forbid the CLI from loading MCP configuration of its own (`.mcp.json`,
+   * user settings, plugins, account connectors), so the session sees exactly
+   * the servers braid hands it and nothing else. Maps to `--strict-mcp-config`.
+   *
+   * This is also the only way to stop the CLI opening its own duplicate
+   * connection to a stdio server braid has already spawned — see the module
+   * header for the measurement and for why it is nonetheless off by default.
+   * `cli/wire.ts` turns it on when braid's MCP layer is disabled, where "no
+   * MCP" must mean no MCP on either engine.
+   */
+  strictMcpConfig?: boolean;
   /** Native sub-agent definitions for Claude-model delegation (§6.2). */
   agents?: Record<string, SdkAgentDefinition>;
   /** Skill filter; unset leaves the CLI's own defaults in place. */
@@ -190,6 +278,9 @@ const DEFAULT_INJECTED_SERVER = "braid";
 
 /** Version reported to the CLI on MCP `initialize`. Cosmetic. */
 const INJECTED_SERVER_VERSION = "1.0.0";
+
+/** Mirrors `config.mcp.deferLoadingAbove`. See `AnthropicEngineDeps.alwaysLoadLimit`. */
+const DEFAULT_ALWAYS_LOAD_LIMIT = 40;
 
 /**
  * Tool names the bundled Claude Code CLI provides on its own.
@@ -254,29 +345,57 @@ export const NATIVE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "Write",
 ]);
 
-/** A tool braid hands to Claude through the in-process MCP server. */
+/** A tool braid hands to Claude through an in-process MCP server. */
 interface InjectedTool {
   /** braid's own name — what permission rules and `runTool` are keyed on. */
   braidName: string;
-  /** What the model sees: `mcp__<server>__<braidName>`. */
+  /** What the model sees: `mcp__<serverName>__<serverTool>`. */
   exposedName: string;
+  /** Which in-process server publishes it. */
+  serverName: string;
+  /** Its name *within* that server (unprefixed). */
+  serverTool: string;
   definition: ToolDefinition;
 }
 
 /** See `AnthropicEngineDeps.isNativeTool`. */
-export function defaultIsNativeTool(
-  settingSources: readonly SdkSettingSource[],
-): (name: string) => boolean {
-  const cliLoadsSharedMcp =
-    settingSources.includes("user") || settingSources.includes("project");
-  return (name) =>
-    NATIVE_TOOL_NAMES.has(name) || (cliLoadsSharedMcp && name.startsWith("mcp__"));
+export function defaultIsNativeTool(): (name: string) => boolean {
+  return (name) => NATIVE_TOOL_NAMES.has(name);
 }
+
+/** Legal MCP server name — what survives the `mcp__<server>__<tool>` round-trip. */
+const SERVER_NAME_RE = /^[a-zA-Z0-9_-]+$/;
 
 /** MCP server names are `[a-zA-Z0-9_-]`; anything else becomes `_`. */
 function sanitizeServerName(name: string): string {
   const cleaned = name.replace(/[^a-zA-Z0-9_-]/g, "_");
   return cleaned.length > 0 ? cleaned : DEFAULT_INJECTED_SERVER;
+}
+
+/**
+ * Split an `mcp__<server>__<tool>` name that braid's MCP registry minted.
+ *
+ * The separator is the FIRST `__` after the prefix: server names may contain
+ * single underscores (`claude_ai_Gmail`) and tool names may contain `__`, so
+ * splitting on the last one — or on every one — mis-parses both.
+ *
+ * Returns `undefined` unless the result round-trips exactly, i.e. the server
+ * segment is a legal MCP server name and the tool segment is non-empty. A name
+ * that does not round-trip is better published under the `braid` server (where
+ * `toolAliases` still routes the original name) than under a mangled server
+ * name that would silently differ from what the OpenRouter engine advertises.
+ */
+export function parseMcpToolName(
+  name: string,
+): { server: string; tool: string } | undefined {
+  if (!name.startsWith("mcp__")) return undefined;
+  const rest = name.slice("mcp__".length);
+  const cut = rest.indexOf("__");
+  if (cut <= 0) return undefined;
+  const server = rest.slice(0, cut);
+  const tool = rest.slice(cut + 2);
+  if (tool.length === 0 || !SERVER_NAME_RE.test(server)) return undefined;
+  return { server, tool };
 }
 
 /**
@@ -403,6 +522,8 @@ class AnthropicSession implements AgentSession {
 
   /** `mcp__<server>__<tool>` prefix for tools braid injects. */
   private readonly injectedServerName: string;
+  /** Proxied-tool budget for `anthropic/alwaysLoad`; see the deps field. */
+  private readonly alwaysLoadLimit: number;
   /** Injected tools, keyed by the name the model and `canUseTool` see. */
   private readonly injected: ReadonlyMap<string, InjectedTool>;
 
@@ -424,13 +545,25 @@ class AnthropicSession implements AgentSession {
     this.injectedServerName = sanitizeServerName(
       deps.injectedServerName ?? DEFAULT_INJECTED_SERVER,
     );
+    this.alwaysLoadLimit = deps.alwaysLoadLimit ?? DEFAULT_ALWAYS_LOAD_LIMIT;
     this.injected = this.selectInjectedTools();
   }
 
   /**
    * Split `opts.tools` into "the CLI already has this" and "braid must supply
-   * it". Stable for the life of the session: the tool list is part of the
+   * it", and decide which in-process server publishes each of the latter.
+   * Stable for the life of the session: the tool list is part of the
    * cache-relevant prefix and must not move between query rebuilds.
+   *
+   * A tool already named `mcp__<server>__<tool>` keeps that exact name by being
+   * published as `<tool>` on a server named `<server>` — see the module header.
+   * Everything else lands on the `braid` server under its bare name.
+   *
+   * Keyed by exposed name, first writer wins. That matters in exactly one case:
+   * an upstream MCP server literally named `braid`, whose `mcp__braid__X` would
+   * collide with a braid tool named `X`. `opts.tools` puts braid's own tools
+   * first (built-ins, then `Delegate`, then MCP handlers), so braid's own tool
+   * keeps the name and the upstream one is dropped rather than shadowing it.
    */
   private selectInjectedTools(): ReadonlyMap<string, InjectedTool> {
     const injected = new Map<string, InjectedTool>();
@@ -438,16 +571,22 @@ class AnthropicSession implements AgentSession {
     // calls that can only fail. Better to run on the native tools alone.
     if (!this.deps.runTool) return injected;
 
-    const isNative =
-      this.deps.isNativeTool ?? defaultIsNativeTool(this.settingSources());
+    const isNative = this.deps.isNativeTool ?? defaultIsNativeTool();
 
     for (const definition of this.opts.tools) {
       if (isNative(definition.name)) continue;
-      const exposedName = `mcp__${this.injectedServerName}__${definition.name}`;
+
+      const upstream = parseMcpToolName(definition.name);
+      const serverName = upstream ? upstream.server : this.injectedServerName;
+      const serverTool = upstream ? upstream.tool : definition.name;
+      const exposedName = `mcp__${serverName}__${serverTool}`;
       if (injected.has(exposedName)) continue;
+
       injected.set(exposedName, {
         braidName: definition.name,
         exposedName,
+        serverName,
+        serverTool,
         definition,
       });
     }
@@ -672,22 +811,24 @@ class AnthropicSession implements AgentSession {
     if (this.deps.additionalDirectories) {
       options.additionalDirectories = this.deps.additionalDirectories;
     }
-    const injectedServer = await this.buildInjectedServer();
-    if (this.deps.mcpServers || injectedServer) {
-      const servers: Record<string, SdkMcpServerConfig> = { ...this.deps.mcpServers };
-      if (injectedServer) servers[this.injectedServerName] = injectedServer;
-      options.mcpServers = servers;
+    const injectedServers = await this.buildInjectedServers();
+    if (this.deps.mcpServers || Object.keys(injectedServers).length > 0) {
+      // Braid's servers are merged last so they win on a key collision — and,
+      // in the CLI, so a proxied `<server>` replaces the same-named entry the
+      // CLI would otherwise have spawned from `~/.claude.json`/`.mcp.json`.
+      options.mcpServers = { ...this.deps.mcpServers, ...injectedServers };
     }
-    if (injectedServer) {
-      // The model is told about `Delegate`; the CLI advertises
-      // `mcp__braid__Delegate`. This routes the bare name onto the real one
-      // instead of failing the call as an unknown tool.
-      const aliases: Record<string, string> = {};
-      for (const tool of this.injected.values()) {
-        aliases[tool.braidName] = tool.exposedName;
-      }
-      options.toolAliases = aliases;
+    // The model is told about `Delegate`; the CLI advertises
+    // `mcp__braid__Delegate`. This routes the bare name onto the real one
+    // instead of failing the call as an unknown tool. Proxied MCP tools need no
+    // entry: their braid name and their exposed name are the same string.
+    const aliases: Record<string, string> = {};
+    for (const tool of this.injected.values()) {
+      if (tool.braidName !== tool.exposedName) aliases[tool.braidName] = tool.exposedName;
     }
+    if (Object.keys(aliases).length > 0) options.toolAliases = aliases;
+
+    if (this.deps.strictMcpConfig) options.strictMcpConfig = true;
 
     if (this.deps.agents) options.agents = this.deps.agents;
     if (this.deps.skills) options.skills = this.deps.skills;
@@ -704,32 +845,71 @@ class AnthropicSession implements AgentSession {
   // ── injected tools ────────────────────────────────────────────────────────
 
   /**
-   * Build the in-process MCP server carrying `this.injected`.
+   * Build the in-process MCP servers carrying `this.injected`, one per
+   * `serverName` group: `braid` for braid's own tools, and one named after each
+   * upstream MCP server whose tools braid's client already holds.
    *
-   * A fresh instance per query: the SDK binds an instance to one transport, and
+   * Fresh instances per query: the SDK binds an instance to one transport, and
    * a rebuilt query (the resume path) gets a new one. The *advertised* tool list
    * is byte-identical across rebuilds, which is what prompt caching cares about.
    *
-   * Returns `undefined` when there is nothing to inject, so a session whose
-   * grant the CLI already covers never configures an MCP server at all.
+   * Returns `{}` when there is nothing to inject, so a session whose grant the
+   * CLI already covers never configures an MCP server at all.
    */
-  private async buildInjectedServer(): Promise<SdkMcpServerConfig | undefined> {
-    if (this.injected.size === 0) return undefined;
+  private async buildInjectedServers(): Promise<Record<string, SdkMcpServerConfig>> {
+    if (this.injected.size === 0) return {};
+
+    const groups = new Map<string, InjectedTool[]>();
+    for (const tool of this.injected.values()) {
+      const bucket = groups.get(tool.serverName);
+      if (bucket) bucket.push(tool);
+      else groups.set(tool.serverName, [tool]);
+    }
 
     const kit = await loadMcpServerKit();
+    const servers: Record<string, SdkMcpServerConfig> = {};
+    // `alwaysLoad` pins a tool's schema into every prompt. That is right for
+    // braid's own handful, and wrong for a large proxied roster: on this
+    // machine the CLI also contributes claude.ai connector tools, so stamping
+    // every proxied tool put 30+ schemas in front of every turn (~400 tokens
+    // each, measured). Past the configured threshold, let the SDK's own
+    // tool-search deferral do its job — the same discipline `deferLoadingAbove`
+    // already applies on the OpenRouter side.
+    const proxiedCount = [...groups].reduce(
+      (n, [name, members]) => (name === this.injectedServerName ? n : n + members.length),
+      0,
+    );
+    const pinProxied = proxiedCount <= this.alwaysLoadLimit;
+    for (const [serverName, members] of groups) {
+      servers[serverName] = this.buildInjectedServer(kit, serverName, members, pinProxied);
+    }
+    return servers;
+  }
+
+  /** One in-process MCP server publishing `members` under `serverName`. */
+  private buildInjectedServer(
+    kit: McpServerKit,
+    serverName: string,
+    members: readonly InjectedTool[],
+    pinProxied: boolean,
+  ): SdkMcpServerConfig {
+    const isBraidsOwn = serverName === this.injectedServerName;
     const server = new kit.Server(
-      { name: this.injectedServerName, version: INJECTED_SERVER_VERSION },
+      { name: serverName, version: INJECTED_SERVER_VERSION },
       {
         capabilities: { tools: {} },
-        instructions:
-          "Tools provided by the braid harness itself. They behave exactly as " +
-          "described in the session's system prompt, where they are referred to " +
-          "by their unprefixed names.",
+        instructions: isBraidsOwn
+          ? "Tools provided by the braid harness itself. They behave exactly as " +
+            "described in the session's system prompt, where they are referred to " +
+            "by their unprefixed names."
+          : `Tools from the "${serverName}" MCP server, relayed by the braid ` +
+            `harness over its own connection to that server so both of braid's ` +
+            `engines see the same tools under the same names.`,
       },
     );
 
-    const tools = [...this.injected.values()].map((tool) => ({
-      name: tool.braidName,
+    const tools = members.map((tool) => ({
+      name: tool.serverTool,
       description: tool.definition.description,
       // Published verbatim — braid's schemas are already JSON Schema, and the
       // whole point of the low-level server is not to rewrite them.
@@ -737,15 +917,17 @@ class AnthropicSession implements AgentSession {
       ...(tool.definition.readOnly === true
         ? { annotations: { readOnlyHint: true } }
         : {}),
-      // Keep these out of tool-search deferral: a coordinator that cannot see
-      // `Delegate` in its prompt will never think to look for it.
-      _meta: { "anthropic/alwaysLoad": true },
+      // braid's own tools are always pinned: a coordinator that cannot see
+      // `Delegate` in its prompt will never think to look for it. Proxied MCP
+      // tools are pinned only while the roster is small enough to be worth the
+      // per-turn tokens (see `pinProxied`).
+      ...(isBraidsOwn || pinProxied ? { _meta: { "anthropic/alwaysLoad": true } } : {}),
     }));
 
     server.setRequestHandler(kit.ListToolsRequestSchema, () => ({ tools }));
     server.setRequestHandler(kit.CallToolRequestSchema, async (request, extra) => {
       const result = await this.callInjectedTool(
-        request.params.name,
+        `mcp__${serverName}__${request.params.name}`,
         request.params.arguments,
         injectedToolCallId(request.params._meta, extra.requestId),
       );
@@ -757,7 +939,7 @@ class AnthropicSession implements AgentSession {
 
     return {
       type: "sdk",
-      name: this.injectedServerName,
+      name: serverName,
       // The Agent SDK types `instance` as its own bundled `McpServer`, but at
       // runtime it only ever calls `instance.connect(transport)` — which the
       // low-level `Server` implements identically. Verified against 0.3.222.
@@ -771,20 +953,23 @@ class AnthropicSession implements AgentSession {
   /**
    * Execute one injected tool call through the shared runtime.
    *
+   * `exposedName` is the full `mcp__<server>__<tool>` the model called; the
+   * lookup maps it back to the name the rest of the harness knows the tool by,
+   * which for a proxied MCP tool is the same string and for `Delegate` is the
+   * bare one.
+   *
    * Never throws: an MCP handler that rejects surfaces to the model as a
    * transport-level error instead of a recoverable tool result.
    */
   private async callInjectedTool(
-    exposedTool: string,
+    exposedName: string,
     args: unknown,
     toolCallId: string,
   ): Promise<{ output: string; isError: boolean }> {
     const runTool = this.deps.runTool;
-    const tool = this.injected.get(
-      `mcp__${this.injectedServerName}__${exposedTool}`,
-    );
+    const tool = this.injected.get(exposedName);
     if (!runTool || !tool) {
-      return { output: `Unknown tool: ${exposedTool}`, isError: true };
+      return { output: `Unknown tool: ${exposedName}`, isError: true };
     }
 
     const invocation: ToolInvocation = {

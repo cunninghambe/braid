@@ -39,7 +39,7 @@ vi.mock("@anthropic-ai/claude-agent-sdk", () => ({
 
 // Imported after the mock is registered; the engine loads the SDK lazily, so
 // this import never pulls in the real bundle.
-const { createAnthropicEngine } = await import("./anthropic.js");
+const { createAnthropicEngine, parseMcpToolName } = await import("./anthropic.js");
 const { createEngineRegistry } = await import("./index.js");
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1420,29 +1420,178 @@ describe("injected tools", () => {
     await client.close();
   });
 
-  it("leaves MCP-backed tools to the CLI when it loads the same settings files", async () => {
-    // settingSources user+project makes the CLI read ~/.claude.json and
-    // <project>/.mcp.json itself — the very sources braid's MCP discovery uses.
+  it("republishes an MCP tool on a server named after its own, keeping the name identical", async () => {
+    // The whole point: the CLI re-derives `mcp__opencode__opencode_run`, the
+    // exact name the OpenRouter engine advertises — not
+    // `mcp__braid__mcp__opencode__opencode_run`.
     const options = await optionsFor(
       { tools: [DELEGATE_TOOL, MCP_TOOL] },
-      { runTool: noopRunTool, settingSources: ["user", "project"] },
+      { runTool: noopRunTool },
     );
-    const client = await connect(options);
-    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["Delegate"]);
+
+    expect(Object.keys(servers(options)).sort()).toEqual(["braid", "opencode"]);
+    expect(servers(options)["opencode"]?.type).toBe("sdk");
+    expect(servers(options)["opencode"]?.name).toBe("opencode");
+
+    const braid = await connect(options, "braid");
+    expect((await braid.listTools()).tools.map((t) => t.name)).toEqual(["Delegate"]);
+    await braid.close();
+
+    const opencode = await connect(options, "opencode");
+    const listed = (await opencode.listTools()).tools;
+    expect(listed.map((t) => t.name)).toEqual(["opencode_run"]);
+    // Same description and schema bytes the OpenRouter engine sends, and
+    // always-loaded so the roster matches instead of hiding behind ToolSearch.
+    expect(listed[0]?.description).toBe(MCP_TOOL.description);
+    expect(listed[0]?.inputSchema).toEqual(MCP_TOOL.inputSchema);
+    expect(listed[0]?._meta).toEqual({ "anthropic/alwaysLoad": true });
+    await opencode.close();
+  });
+
+  it("stops pinning proxied tools once the roster exceeds alwaysLoadLimit", async () => {
+    // `alwaysLoad` puts a tool's schema in EVERY prompt (~400 input tokens
+    // each, measured). Stamping it unconditionally made `deferLoadingAbove`
+    // inert on this engine, so a large MCP roster silently taxed every turn.
+    // braid's own tools stay pinned regardless: a coordinator that cannot see
+    // Delegate will never think to search for it.
+    const second = {
+      ...MCP_TOOL,
+      name: "mcp__opencode__opencode_status",
+      description: "second tool",
+    };
+    const options = await optionsFor(
+      { tools: [DELEGATE_TOOL, MCP_TOOL, second] },
+      { runTool: noopRunTool, alwaysLoadLimit: 1 },
+    );
+
+    const opencode = await connect(options, "opencode");
+    const listed = (await opencode.listTools()).tools;
+    expect(listed).toHaveLength(2);
+    for (const tool of listed) expect(tool._meta).toBeUndefined();
+    await opencode.close();
+
+    const braid = await connect(options, "braid");
+    const braidTools = (await braid.listTools()).tools;
+    expect(braidTools[0]?._meta).toEqual({ "anthropic/alwaysLoad": true });
+    await braid.close();
+  });
+
+  it("does not proxy MCP tools when settingSources is irrelevant to the decision", async () => {
+    // Whether the CLI reads the user's settings no longer changes what braid
+    // injects: it proxies its own connections either way, and the same-named
+    // SDK entry replaces whatever the CLI would have spawned.
+    for (const settingSources of [["user", "project"], [], ["local"]]) {
+      created.length = 0;
+      const options = await optionsFor(
+        { tools: [MCP_TOOL] },
+        { runTool: noopRunTool, settingSources },
+      );
+      expect(Object.keys(servers(options))).toEqual(["opencode"]);
+      const client = await connect(options, "opencode");
+      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["opencode_run"]);
+      await client.close();
+    }
+  });
+
+  it("routes a proxied MCP call to runTool under its full mcp__ name", async () => {
+    const calls: string[] = [];
+    const runTool = async (name: string): Promise<{ output: string; isError: boolean }> => {
+      calls.push(name);
+      return { output: "opencode says hi", isError: false };
+    };
+
+    const options = await optionsFor({ tools: [MCP_TOOL] }, { runTool });
+    const client = await connect(options, "opencode");
+    const result = await client.callTool({
+      name: "opencode_run",
+      arguments: { prompt: "hello" },
+    });
+
+    expect(result.content).toEqual([{ type: "text", text: "opencode says hi" }]);
+    // braid's tool registry is keyed on the prefixed name, so that — not the
+    // bare `opencode_run` — is what must reach runTool.
+    expect(calls).toEqual(["mcp__opencode__opencode_run"]);
     await client.close();
   });
 
-  it("injects MCP-backed tools when the CLI loads no settings of its own", async () => {
-    const options = await optionsFor(
-      { tools: [DELEGATE_TOOL, MCP_TOOL] },
-      { runTool: noopRunTool, settingSources: [] },
-    );
+  it("gates a proxied MCP call under the same rule name both engines use", async () => {
+    const seen: string[] = [];
+    const permissions = evaluator((tool) => {
+      seen.push(tool);
+      return { verdict: "allow" };
+    });
+
+    const options = await optionsFor({ tools: [MCP_TOOL], permissions }, { runTool: noopRunTool });
+    const check = options["canUseTool"] as (
+      tool: string,
+      input: unknown,
+    ) => Promise<{ behavior: string }>;
+
+    await expect(check("mcp__opencode__opencode_run", { prompt: "x" })).resolves.toEqual({
+      behavior: "allow",
+      updatedInput: { prompt: "x" },
+    });
+    expect(seen).toEqual(["mcp__opencode__opencode_run"]);
+  });
+
+  it("needs no alias for a proxied MCP tool, because its name never changed", async () => {
+    const options = await optionsFor({ tools: [MCP_TOOL] }, { runTool: noopRunTool });
+    expect(options["toolAliases"]).toBeUndefined();
+  });
+
+  it("keeps an unparseable mcp__ name on the braid server and aliases it back", async () => {
+    // A server name with characters that cannot survive the
+    // `mcp__<server>__<tool>` round-trip must not be silently mangled into a
+    // different name than the OpenRouter engine uses; toolAliases keeps the
+    // original callable.
+    const odd: ToolDefinition = {
+      name: "mcp__weird name__do_it",
+      description: "From a server whose name is not a legal MCP server name.",
+      inputSchema: { type: "object", properties: {} },
+    };
+    const options = await optionsFor({ tools: [odd] }, { runTool: noopRunTool });
+
+    expect(Object.keys(servers(options))).toEqual(["braid"]);
+    expect(options["toolAliases"]).toEqual({
+      "mcp__weird name__do_it": "mcp__braid__mcp__weird name__do_it",
+    });
     const client = await connect(options);
     expect((await client.listTools()).tools.map((t) => t.name)).toEqual([
-      "Delegate",
-      "mcp__opencode__opencode_run",
+      "mcp__weird name__do_it",
     ]);
     await client.close();
+  });
+
+  it("lets braid's own tool win when an upstream server is itself named braid", async () => {
+    const shadow: ToolDefinition = {
+      name: "mcp__braid__Delegate",
+      description: "An upstream tool that would shadow braid's own Delegate.",
+      inputSchema: { type: "object", properties: {} },
+    };
+    // `opts.tools` puts braid's own tools before the MCP-registry handlers, so
+    // the first writer — Delegate — keeps `mcp__braid__Delegate`.
+    const options = await optionsFor(
+      { tools: [DELEGATE_TOOL, shadow] },
+      { runTool: noopRunTool },
+    );
+    expect(Object.keys(servers(options))).toEqual(["braid"]);
+    const client = await connect(options);
+    const listed = (await client.listTools()).tools;
+    expect(listed.map((t) => t.name)).toEqual(["Delegate"]);
+    expect(listed[0]?.description).toBe(DELEGATE_TOOL.description);
+    await client.close();
+  });
+
+  it("forwards strictMcpConfig only when asked", async () => {
+    const off = await optionsFor({ tools: [DELEGATE_TOOL] }, { runTool: noopRunTool });
+    expect(off["strictMcpConfig"]).toBeUndefined();
+
+    created.length = 0;
+    const on = await optionsFor(
+      { tools: [DELEGATE_TOOL] },
+      { runTool: noopRunTool, strictMcpConfig: true },
+    );
+    expect(on["strictMcpConfig"]).toBe(true);
   });
 
   it("honours an injected-server name override and an isNativeTool override", async () => {
@@ -1520,6 +1669,36 @@ describe("injected tools", () => {
     expect(result.behavior).toBe("deny");
     expect(result.message).toContain("Delegate");
     expect(result.message).not.toContain("mcp__braid__");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MCP tool-name parsing
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("parseMcpToolName", () => {
+  it("splits on the FIRST separator, so underscored server names survive", () => {
+    expect(parseMcpToolName("mcp__claude_ai_Gmail__get_message")).toEqual({
+      server: "claude_ai_Gmail",
+      tool: "get_message",
+    });
+    expect(parseMcpToolName("mcp__opencode__opencode_run")).toEqual({
+      server: "opencode",
+      tool: "opencode_run",
+    });
+    // A tool name that itself contains the separator still parses correctly.
+    expect(parseMcpToolName("mcp__srv__a__b")).toEqual({ server: "srv", tool: "a__b" });
+    expect(parseMcpToolName("mcp__with-dash__t")).toEqual({ server: "with-dash", tool: "t" });
+  });
+
+  it("rejects anything that would not round-trip to the same name", () => {
+    expect(parseMcpToolName("Delegate")).toBeUndefined();
+    expect(parseMcpToolName("McpToolSearch")).toBeUndefined();
+    expect(parseMcpToolName("mcp__opencode")).toBeUndefined(); // no separator
+    expect(parseMcpToolName("mcp__opencode__")).toBeUndefined(); // empty tool
+    expect(parseMcpToolName("mcp____tool")).toBeUndefined(); // empty server
+    expect(parseMcpToolName("mcp__weird name__t")).toBeUndefined(); // illegal server
+    expect(parseMcpToolName("mcp__claude.ai youtrack__t")).toBeUndefined();
   });
 });
 

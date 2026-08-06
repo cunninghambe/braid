@@ -129,6 +129,25 @@ describe("discoverMcpServers", () => {
     expect(result.warnings).toEqual([]);
   });
 
+  it("sanitizes a server key that would mint an API-invalid tool name", async () => {
+    // Tool names must match ^[a-zA-Z0-9_-]{1,128}$, and ONE invalid name
+    // invalidates the whole request's tool list — so a single oddly-keyed
+    // server in ~/.claude.json would break every session, not just its own
+    // tools. `__` is collapsed because it is the mcp__server__tool separator.
+    await writeJson(join(homeDir, ".claude.json"), {
+      mcpServers: {
+        "weird name": { type: "stdio", command: "node", args: ["x.js"] },
+        "a__b": { type: "stdio", command: "node", args: ["y.js"] },
+      },
+    });
+
+    const result = await discoverMcpServers(cwd, homeDir);
+    const names = result.servers.map((s) => s.name).sort();
+    expect(names).toEqual(["a_b", "weird_name"]);
+    for (const n of names) expect(n).toMatch(/^[a-zA-Z0-9_-]+$/);
+    expect(result.warnings.some((w) => w.includes("weird name"))).toBe(true);
+  });
+
   it("parses the real ~/.claude.json shape (hetzner + opencode)", async () => {
     await writeJson(join(homeDir, ".claude.json"), REAL_CLAUDE_JSON_FIXTURE);
 
