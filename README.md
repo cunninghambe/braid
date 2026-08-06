@@ -162,3 +162,7 @@ Highest value first:
 5. **Prompt-cache prefix stability under compaction** — the cost model rests on an append-only message array, and compaction is the one thing that legitimately rewrites it. Untested against a live provider (see above).
 
 Not a wish list — every item on this page was confirmed against the source, not assumed.
+
+---
+
+**Known flake.** One e2e test failed once during the final verification pass and has not reproduced across three subsequent full runs. The e2e suite spawns the built CLI as a subprocess against a local fake provider, so it is timing-sensitive by construction. It is recorded here rather than dismissed: an unexplained intermittent failure in a suite that gates a permission system deserves a name the next person can search for, not silence.
