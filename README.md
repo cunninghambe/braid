@@ -126,6 +126,6 @@ fable (anthropic)   48 files  77570 in / 715 out / 38478 cached / subscription
 - **No interactive permission prompts.** An unmatched tool call denies in the REPL exactly like it does headless; there's no "approve this once" prompt loop yet.
 - **`/model` doesn't switch models** — it only shows the current one.
 - **`permissions.defaultMode` is not honored** — braid enforces `allow`/`deny`/`ask` only; `braid doctor` warns when your settings set one, since this machine's does (`"auto"`).
-- **No `braid serve`** — the LAN-daemon milestone (M5) hasn't started.
+- **No `braid serve`, and none planned.** The LAN-daemon milestone was cut, not deferred: it assumed that using Kimi or DeepSeek meant reaching the other machine, and it doesn't — both run from here against the OpenRouter API, under the same skills, permissions, and budget accounting as the Anthropic models. A daemon whose `POST /sessions/:id/messages` executes `Bash` is a real remote-code-execution surface, and it would have bought nothing the API key doesn't already buy. Work that must genuinely happen *on* another box is already covered by that box's MCP server and ssh.
 
 Not a wish list — every item above was confirmed against the source, not assumed.
