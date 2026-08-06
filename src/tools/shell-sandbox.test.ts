@@ -478,12 +478,16 @@ describe("live bubblewrap sandbox", () => {
       hide: [{ path: secret, isDir: false }],
     });
 
-    // ro-bind /dev/null: the hidden file reads as zero bytes (content gone).
+    // ro-bind /dev/null: the hidden file's content is gone. The failure mode
+    // differs by bwrap flavour: userns bwrap lets the file open and it reads
+    // as zero bytes, while setuid bwrap (this host) denies the open outright
+    // with EACCES — the device-node bind is not readable inside the sandbox.
+    // Both are "hidden"; accept either.
     const read = await shellTool.run(
       { command: `wc -c < "${secret}"`, timeout: 30_000 },
       ctx,
     );
-    expect(read.output.trim()).toBe("0");
+    expect(read.output.trim() === "0" || read.output.includes("Permission denied")).toBe(true);
 
     // ...and it is still read-only, so it cannot be written either.
     const write = await shellTool.run(
