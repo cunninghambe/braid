@@ -41,6 +41,7 @@ import {
 } from "../session/store.js";
 import { appendUsage, formatUsageTable, summarize } from "../usage/ledger.js";
 import type { SessionBudget } from "../usage/budget.js";
+import type { DelegateBroker, ParentSession } from "../delegate/index.js";
 
 export interface ReplOptions {
   harness: Harness;
@@ -62,6 +63,15 @@ export interface ReplOptions {
    *  suppresses the header write (already on disk) and is forwarded to the
    *  engine so it can rehydrate (Anthropic) or at least share the transcript id. */
   resumeFrom?: SessionRef;
+  /**
+   * Builds this session's delegation broker, once its `ref` exists.
+   *
+   * A factory rather than a broker because `parent.ref` is only known after
+   * `startSession` returns. Omitted in tests that never delegate; when it is
+   * absent the `Delegate` tool reports itself unavailable, which is the same
+   * behaviour a leaf child gets.
+   */
+  makeBroker?: (parent: ParentSession) => DelegateBroker;
 }
 
 const HELP_TEXT = `Slash commands:
@@ -506,8 +516,24 @@ export async function startRepl(options: ReplOptions): Promise<number> {
    * when the CLI reports the id it actually used, and tool contexts are keyed
    * by whatever id the engine stamps on its invocations.
    */
+  const broker = options.makeBroker?.({
+    ref: session.ref,
+    model,
+    depth: 0,
+    tools: harness.tools.map((t) => t.definition),
+    permissions,
+    ...(label !== undefined ? { label } : {}),
+  });
+
+  /**
+   * Re-registered on the same schedule as the approver, and for the same
+   * reason: the Anthropic engine can reconcile its session id mid-turn, and
+   * both the approver and the broker are keyed by the id the engine stamps on
+   * its tool invocations.
+   */
   const syncApproval = (): void => {
     harness.contexts.attachApproval(session.ref.sessionId, requestApproval);
+    if (broker) harness.contexts.attachDelegate(session.ref.sessionId, broker.delegate);
   };
   syncApproval();
 

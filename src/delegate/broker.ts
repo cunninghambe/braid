@@ -152,6 +152,15 @@ export interface BrokerDeps {
   abortSignal?: AbortSignal;
   /** Ledger sink. Never awaited on the delegation path; failures are ignored. */
   onUsage?: (record: UsageRecord) => void | Promise<void>;
+  /**
+   * Register a broker for a freshly-spawned child, so the child can delegate
+   * too.
+   *
+   * Injected because the broker does not own the tool-context registry — the
+   * composition root does, exactly as with `runTool`. Omit it and delegation
+   * is one level deep no matter what `delegation.maxDepth` says.
+   */
+  attachDelegate?: (sessionId: string, delegate: DelegateFn) => void;
   /** Injectable for deterministic background task ids in tests. */
   newTaskId?: () => string;
   /** Injectable context assembler; defaults to `assembleContext`. */
@@ -492,6 +501,30 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
         abortSignal: deps.abortSignal,
         prompt: p.prompt,
         expect: p.expect,
+        // Give the child its own broker so it can delegate in turn — without
+        // this, `delegation.maxDepth` above 1 advertises a depth that does not
+        // exist: a child's `ctx.delegate` stays undefined and its `Delegate`
+        // tool reports "unavailable". Only built while the child is still
+        // above the cap; a leaf gets nothing, which is what makes the depth
+        // limit real rather than advisory. The sub-broker inherits the child's
+        // budget slice, so a grandchild's spend still lands on the same
+        // parent chain.
+        onChildSession: (ref) => {
+          if (childDepth >= maxDepth || !deps.attachDelegate) return;
+          const sub = createBroker({
+            ...deps,
+            parent: {
+              ref,
+              model: p.model,
+              depth: childDepth,
+              tools: childTools,
+              permissions: childPermissions,
+              ...(p.label ? { label: p.label } : {}),
+            },
+            ...(slice ? { budget: slice } : {}),
+          });
+          deps.attachDelegate(ref.sessionId, sub.delegate);
+        },
       });
     } catch (err) {
       // A throwing engine is a programmer error somewhere below us. It must
@@ -1005,6 +1038,16 @@ interface RunChildOpts {
   abortSignal?: AbortSignal;
   prompt: string;
   expect?: { type: "json_schema"; schema: JsonSchema };
+  /**
+   * Fired once the child's session exists, before its first turn.
+   *
+   * This is the hook that makes delegation deeper than one level possible: a
+   * child can only delegate if something registers a broker under ITS session
+   * id, and only the caller — which holds the registry — can do that. The id
+   * is not known until `startSession` returns, hence a callback rather than a
+   * value.
+   */
+  onChildSession?: (ref: SessionRef) => void;
 }
 
 /**
@@ -1025,6 +1068,8 @@ async function runChild(opts: RunChildOpts): Promise<ChildRun> {
     label: opts.label,
     abortSignal: opts.abortSignal,
   });
+
+  opts.onChildSession?.(session.ref);
 
   try {
     const first = await drive(session.send({ type: "text", text: opts.prompt }));

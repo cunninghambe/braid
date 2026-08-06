@@ -31,6 +31,7 @@ import type {
   AgentSession,
   BraidConfig,
   DelegateRequest,
+  DelegateFn,
   DelegateResult,
   Engine,
   EngineId,
@@ -212,6 +213,8 @@ interface DepsOverrides {
   /** Collector for child transcript headers; defaults to a no-op. */
   writeChildHeader?: (opts: WriteSessionHeaderOpts) => void;
   onUsage?: (record: UsageRecord) => void;
+  /** Records the brokers the broker registers for its own children. */
+  attachDelegate?: (sessionId: string, delegate: DelegateFn) => void;
 }
 
 function makeDeps(o: DepsOverrides = {}): BrokerDeps {
@@ -246,6 +249,7 @@ function makeDeps(o: DepsOverrides = {}): BrokerDeps {
   if (o.childBudgetFraction !== undefined) deps.childBudgetFraction = o.childBudgetFraction;
   if (o.newTaskId) deps.newTaskId = o.newTaskId;
   if (o.onUsage) deps.onUsage = o.onUsage;
+  if (o.attachDelegate) deps.attachDelegate = o.attachDelegate;
   return deps;
 }
 
@@ -493,6 +497,51 @@ describe("child context", () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("limits", () => {
+  it("registers a broker for each child, so maxDepth: 2 is really two levels", async () => {
+    // Without this the depth cap was advisory in the wrong direction: the
+    // broker was only ever attached to the ROOT session, so a depth-1 child's
+    // ctx.delegate stayed undefined and its Delegate tool reported itself
+    // unavailable. `maxDepth: 2` advertised a level that did not exist.
+    const or = new FakeEngine("openrouter");
+    const attached: Array<{ sessionId: string; delegate: unknown }> = [];
+    const broker = createBroker(
+      makeDeps({
+        engines: [or, new FakeEngine("anthropic")],
+        config: config({ maxDepth: 2 }),
+        depth: 0,
+        attachDelegate: (sessionId, delegate) => attached.push({ sessionId, delegate }),
+      }),
+    );
+
+    const result = await broker.delegate({ model: "flash", prompt: "do a thing" });
+
+    expect(result.ok).toBe(true);
+    // The child got a broker of its own, keyed by its own session id.
+    expect(attached).toHaveLength(1);
+    expect(attached[0]?.sessionId).toBe(result.sessionRef.sessionId);
+    expect(typeof attached[0]?.delegate).toBe("function");
+  });
+
+  it("gives a leaf child no broker, so the cap stays real", async () => {
+    // A depth-1 child under maxDepth: 1 is a leaf. Handing it a broker would
+    // make the cap unenforceable one level down.
+    const or = new FakeEngine("openrouter");
+    const attached: string[] = [];
+    const broker = createBroker(
+      makeDeps({
+        engines: [or, new FakeEngine("anthropic")],
+        config: config({ maxDepth: 1 }),
+        depth: 0,
+        attachDelegate: (sessionId) => attached.push(sessionId),
+      }),
+    );
+
+    const result = await broker.delegate({ model: "flash", prompt: "do a thing" });
+
+    expect(result.ok).toBe(true);
+    expect(attached).toEqual([]);
+  });
+
   it("refuses to spawn at the depth cap and explains the cap", async () => {
     const or = new FakeEngine("openrouter");
     const broker = createBroker(

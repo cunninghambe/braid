@@ -18,7 +18,7 @@ import { discoverSkills } from "../context/skills.js";
 import { discoverAgents } from "../context/agents.js";
 import { loadClaudeMdChain, loadMemoryIndex, buildEnvInfo } from "../context/knowledge.js";
 import { assembleContext } from "../context/assemble.js";
-import { createBroker } from "../delegate/index.js";
+import { createBroker, type DelegateBroker, type ParentSession } from "../delegate/index.js";
 import { appendUsage, summarize, formatUsageTable } from "../usage/ledger.js";
 import { createSessionBudget } from "../usage/budget.js";
 import type { ModelRegistry } from "../models/registry.js";
@@ -653,6 +653,32 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
       // will file its transcript under this id whatever the engine does with
       // it; fixing that belongs in repl.ts, which must pass `sessionId` through
       // to `startSession` and settle the id the same way.
+      // The REPL builds its own session, so it gets a factory rather than a
+      // broker: `parent.ref` cannot exist until `startSession` returns. Without
+      // this a REPL session could not delegate at all — the broker was only
+      // ever constructed on the headless path.
+      const { agents: replAgents } = await discoverAgents(args.cwd, home);
+      const makeBroker = (parent: ParentSession): DelegateBroker =>
+        createBroker({
+          config: harness.config,
+          models: harness.models,
+          engines: harness.engines,
+          agents: replAgents,
+          parent,
+          context: {
+            cwd: args.cwd,
+            homeDir: home,
+            now,
+            skills,
+            claudeMd: claudeMd.chain,
+            memoryIndex: memory.content,
+            env,
+          },
+          ...(budget ? { budget } : {}),
+          onUsage: (record) => void appendUsage(record, home),
+          attachDelegate: (id, delegate) => harness.contexts.attachDelegate(id, delegate),
+        });
+
       return await startRepl({
         harness,
         model,
@@ -661,6 +687,7 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
         cwd: args.cwd,
         sessionId,
         projectHash,
+        makeBroker,
         home,
         skills,
         budget,
@@ -766,6 +793,10 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
       context: { cwd: args.cwd, homeDir: home, now, skills, claudeMd: claudeMd.chain, memoryIndex: memory.content, env },
       budget,
       onUsage: (record) => void appendUsage(record, home),
+      // Lets the broker register a broker for each child it spawns, so a child
+      // can delegate too. Without it `delegation.maxDepth` is capped at 1 in
+      // practice regardless of its configured value.
+      attachDelegate: (id, delegate) => harness.contexts.attachDelegate(id, delegate),
     });
 
     // Attach the broker under the ENGINE's session id, not braid's: tool
