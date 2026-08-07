@@ -164,9 +164,7 @@ Confirmed against the source, not recalled. Ordered by how likely each is to bit
 
 **Unfinished polish**
 
-- **REPL output is raw streamed text**, not rendered markdown.
-- **Claude→Claude delegation goes through the broker** rather than the Agent SDK's native `agents` short-circuit. A performance optimization, not a capability gap.
-- **MCP transports are stdio only.** Both of this machine's servers are stdio; HTTP/SSE degrade with a clear warning rather than a guess.
+- Nothing user-visible remains on this list from the original set: REPL output is rendered markdown on a TTY (buffered per text segment, raw when piped), MCP servers connect over stdio **and** both HTTP transports, and foreground Claude→Claude delegation can run in-process through the Agent SDK's native `agents` (wired in the composition root; cross-engine, background, `expect`, and budget-sliced work always uses the broker, so refusal/re-route handling is never skipped).
 
 **Test coverage that doesn't exist yet**
 

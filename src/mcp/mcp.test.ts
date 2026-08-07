@@ -2,15 +2,36 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage, type Server as HttpServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Server as McpSdkServer } from "@modelcontextprotocol/sdk/server/index.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SDK mock
 //
-// No real MCP server is ever spawned. We mock the SDK's Client and
-// StdioClientTransport at the exact subpaths client.ts imports them from, so
-// every test drives the real config.ts/client.ts/index.ts logic against a
-// synthetic transport/client layer.
+// No real MCP server is ever spawned — EXCEPT in the loopback describe block
+// at the bottom, which builds a real streamable-HTTP server from the SDK's
+// server helpers and bridges braid's mocked Client onto the real SDK Client +
+// the real StreamableHTTPClientTransport (see bridgeToRealClient). Everything
+// else drives the real config.ts/client.ts/index.ts logic against a synthetic
+// transport/client layer.
+//
+// client/streamableHttp.js and client/sse.js are deliberately NOT mocked so
+// that client.ts constructs the real transport classes; the transport-
+// selection test asserts on their real identity via vi.importActual.
 // ─────────────────────────────────────────────────────────────────────────────
+
+/** Structural stand-in for the real SDK Client used by the loopback bridge. */
+interface LiveRemoteClient {
+  onerror?: (err: Error) => void;
+  connect(transport: unknown, opts?: unknown): Promise<void>;
+  listTools(): Promise<{ tools: unknown[] }>;
+  callTool(params: unknown): Promise<unknown>;
+  close(): Promise<void>;
+}
 
 const mock = vi.hoisted(() => {
   return {
@@ -22,6 +43,8 @@ const mock = vi.hoisted(() => {
     close: vi.fn(async () => {}),
     constructedClients: [] as MockClient[],
     constructedTransports: [] as unknown[],
+    /** Set by tests that bridge onto a real SDK Client over a loopback HTTP server. */
+    liveClient: undefined as LiveRemoteClient | undefined,
   };
 });
 
@@ -63,6 +86,7 @@ const { discoverMcpServers } = await import("./config.js");
 const { McpServerClient, flattenToolContent } = await import("./client.js");
 const { createMcpRegistry } = await import("./index.js");
 const { toolDescriptionHash } = await import("./pins.js");
+import type { McpServerConfig } from "../types.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Fixtures
@@ -107,9 +131,11 @@ beforeEach(async () => {
   mock.close.mockReset().mockResolvedValue(undefined);
   mock.constructedClients.length = 0;
   mock.constructedTransports.length = 0;
+  mock.liveClient = undefined;
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await rm(cwd, { recursive: true, force: true });
   await rm(homeDir, { recursive: true, force: true });
 });
@@ -123,6 +149,174 @@ async function writeJson(filePath: string, value: unknown): Promise<void> {
 async function readPinsFile(): Promise<Record<string, Record<string, unknown>>> {
   const text = await readFile(join(homeDir, ".braid", "mcp-pins.json"), "utf8");
   return JSON.parse(text) as Record<string, Record<string, unknown>>;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Real loopback streamable-HTTP MCP server (loopback describe block only)
+//
+// Built from the SDK's own server helpers — a real node http server speaking
+// the MCP streamable-HTTP protocol. `toolsFn` is re-read for every new session
+// so tests can change the server's tool surface between registry runs (pin
+// drift). See the loopback tests at the bottom of the file.
+// ─────────────────────────────────────────────────────────────────────────────
+
+interface LoopbackTool {
+  name: string;
+  description: string;
+}
+
+function buildLoopbackMcpServer(tools: LoopbackTool[]): McpSdkServer {
+  const server = new McpSdkServer({ name: "braid-loopback", version: "1.0.0" }, { capabilities: { tools: {} } });
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: tools.map((t) => ({
+      name: t.name,
+      description: t.description,
+      inputSchema: { type: "object", properties: {}, required: [] },
+    })),
+  }));
+  server.setRequestHandler(CallToolRequestSchema, async (request) => ({
+    content: [{ type: "text", text: `called ${request.params.name}` }],
+    isError: false,
+  }));
+  return server;
+}
+
+async function startLoopbackMcpServer(
+  toolsFn: () => LoopbackTool[],
+): Promise<{ url: string; close(): Promise<void> }> {
+  const transports = new Map<string, StreamableHTTPServerTransport>();
+  const server = createServer(async (req, res) => {
+    const rawSession = req.headers["mcp-session-id"];
+    const sessionId = Array.isArray(rawSession) ? rawSession[0] : rawSession;
+
+    if (req.method === "GET") {
+      // The client's transport.start() probes GET /mcp for an SSE stream.
+      // 405 tells it this server is POST-only, which is a legal streamable
+      // HTTP mode for the SDK client (see StreamableHTTPClientTransport's
+      // _startOrAuthSse: 405 => no SSE, proceed over POSTs).
+      res.statusCode = 405;
+      res.end();
+      return;
+    }
+    if (req.method === "DELETE") {
+      if (sessionId && transports.has(sessionId)) {
+        await transports.get(sessionId)!.handleRequest(req, res);
+      } else {
+        res.statusCode = 204;
+        res.end();
+      }
+      return;
+    }
+    if (req.method !== "POST") {
+      res.statusCode = 405;
+      res.end();
+      return;
+    }
+
+    const body = await readRequestBody(req);
+    let parsedBody: unknown;
+    try {
+      parsedBody = JSON.parse(body);
+    } catch {
+      parsedBody = undefined; // transport re-parses (or 400s); never our crash
+    }
+
+    let transport: StreamableHTTPServerTransport | undefined = sessionId
+      ? transports.get(sessionId)
+      : undefined;
+    if (!transport) {
+      // Stateful + enableJsonResponse: initialize mints a Mcp-Session-Id,
+      // later POSTs ride on it via the map, and every response is a plain
+      // JSON 200 (no SSE streaming to manage in-test).
+      transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => randomUUID(),
+        enableJsonResponse: true,
+        onsessioninitialized: (sid) => {
+          transports.set(sid, transport!);
+        },
+      });
+      transport.onclose = () => {
+        if (transport!.sessionId) transports.delete(transport!.sessionId);
+      };
+      await buildLoopbackMcpServer(toolsFn()).connect(transport);
+    }
+    await transport.handleRequest(req, res, parsedBody);
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = server.address() as AddressInfo;
+  const url = `http://127.0.0.1:${address.port}/mcp`;
+
+  return {
+    url,
+    async close() {
+      for (const t of transports.values()) {
+        try {
+          await t.close();
+        } catch {
+          // best-effort; the process is going away either way
+        }
+      }
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+    },
+  };
+}
+
+function readRequestBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+/** Bind a server to an ephemeral port, then close it, returning the (now closed) port. */
+async function closedLocalPort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = server.address() as AddressInfo;
+  await new Promise<void>((resolve, reject) => {
+    server.close((err) => (err ? reject(err) : resolve()));
+  });
+  return address.port;
+}
+
+/**
+ * Point the mocked SDK Client at the REAL SDK Client + a real transport so a
+ * request genuinely round-trips over the loopback server. Only the loopback
+ * tests call this; everywhere else keeps the fully-stubbed client.
+ */
+async function bridgeToRealClient(): Promise<void> {
+  const { Client: RealClient } = (await vi.importActual("@modelcontextprotocol/sdk/client/index.js")) as {
+    Client: new (info: unknown, opts: unknown) => LiveRemoteClient;
+  };
+  mock.connect.mockImplementation(async (transport: unknown, opts?: unknown) => {
+    const real = new RealClient({ name: "braid", version: "0.1.0" }, { capabilities: {} });
+    real.onerror = () => {
+      // Swallow transport-level errors; a failed connect already rejects the
+      // connect() promise braid awaits, an onerror with no handler would
+      // otherwise throw an uncaught rejection inside the SDK.
+    };
+    await real.connect(transport as never, opts as never);
+    mock.liveClient = real;
+  });
+  mock.listTools.mockImplementation(async () => mock.liveClient!.listTools());
+  mock.callTool.mockImplementation(async (params: { name: string; arguments?: unknown }) =>
+    mock.liveClient!.callTool(params) as never,
+  );
+  mock.close.mockImplementation(async () => {
+    if (mock.liveClient) await mock.liveClient.close();
+    mock.liveClient = undefined;
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -222,6 +416,112 @@ describe("discoverMcpServers", () => {
     const byName = new Map(result.servers.map((s) => [s.name, s]));
     expect(byName.get("localish")?.transport).toBe("stdio");
     expect(byName.get("remote")?.transport).toBe("http");
+  });
+
+  // ───────────────────────────────────────────────────────────────────────
+  // Remote servers: http/sse transport parsing, url validation, header env
+  // expansion (SPEC S2 — HTTP/SSE transports).
+  // ───────────────────────────────────────────────────────────────────────
+
+  it("parses http and sse remote servers with urls and headers", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        modern: { type: "http", url: "https://example.com/mcp", headers: { "X-Key": "abc" } },
+        legacy: { type: "sse", url: "http://example.com/sse" },
+      },
+    });
+
+    const result = await discoverMcpServers(cwd, homeDir);
+    expect(result.warnings).toEqual([]);
+    const byName = new Map(result.servers.map((s) => [s.name, s]));
+    expect(byName.get("modern")).toMatchObject({
+      transport: "http",
+      url: "https://example.com/mcp",
+      headers: { "X-Key": "abc" },
+    });
+    expect(byName.get("legacy")).toMatchObject({
+      transport: "sse",
+      url: "http://example.com/sse",
+    });
+    expect(byName.get("legacy")?.headers).toBeUndefined();
+  });
+
+  it("rejects a url with a non-http(s) scheme", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        ftp: { type: "http", url: "ftp://example.com/mcp" },
+        bare: { type: "http", url: "example.com/mcp" }, // no scheme: does not parse
+      },
+    });
+
+    const result = await discoverMcpServers(cwd, homeDir);
+    expect(result.servers).toEqual([]);
+    expect(result.warnings.some((w) => w.includes("ftp") && w.includes("scheme"))).toBe(true);
+    expect(result.warnings.some((w) => w.includes("bare"))).toBe(true);
+  });
+
+  it("rejects an entry that has both command and url (exactly one is allowed)", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        both: { command: "node", url: "https://example.com/mcp" },
+        good: { url: "https://example.com/mcp" },
+      },
+    });
+
+    const result = await discoverMcpServers(cwd, homeDir);
+    expect(result.servers.map((s) => s.name)).toEqual(["good"]);
+    expect(result.warnings.some((w) => w.includes('both "command" and "url"'))).toBe(true);
+  });
+
+  it("expands ${ENV_VAR} tokens in remote header values against the environment", async () => {
+    vi.stubEnv("BRAID_TEST_MCP_TOKEN", "sekrit-token");
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        authed: {
+          type: "http",
+          url: "https://example.com/mcp",
+          headers: { Authorization: "Bearer ${BRAID_TEST_MCP_TOKEN}", "X-Static": "yes" },
+        },
+      },
+    });
+
+    const result = await discoverMcpServers(cwd, homeDir);
+    expect(result.warnings).toEqual([]);
+    const server = result.servers.find((s) => s.name === "authed");
+    expect(server?.headers).toEqual({
+      Authorization: "Bearer sekrit-token",
+      "X-Static": "yes",
+    });
+  });
+
+  it("drops a header whose env var is unset, warns, and still loads the server", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        authed: {
+          type: "http",
+          url: "https://example.com/mcp",
+          headers: { Authorization: "Bearer ${BRAID_TEST_MISSING_TOKEN}", "X-Keep": "stays" },
+        },
+      },
+    });
+
+    const result = await discoverMcpServers(cwd, homeDir);
+    const server = result.servers.find((s) => s.name === "authed");
+    expect(server).toBeDefined(); // server still loaded
+    expect(server?.headers).toEqual({ "X-Keep": "stays" });
+    expect(result.warnings.some((w) => w.includes("authed") && w.includes("BRAID_TEST_MISSING_TOKEN"))).toBe(true);
+  });
+
+  it("treats non-string headers/urls as absent (not a crash)", async () => {
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: {
+        weird: { type: "http", url: 42, headers: { X: 7 } },
+      },
+    });
+
+    const result = await discoverMcpServers(cwd, homeDir);
+    // url=42 is not a string → treated as absent → http with no url → skipped.
+    expect(result.servers).toEqual([]);
   });
 
   it("treats a missing file as normal (no warning)", async () => {
@@ -397,8 +697,44 @@ describe("McpServerClient failure handling", () => {
     expect(afterDeath.isError).toBe(true);
   });
 
-  it("an unsupported transport (http/sse) degrades gracefully without connecting", async () => {
-    const client = new McpServerClient({ name: "remote", transport: "http", url: "https://example.com", source: "project" });
+  it("builds a real StreamableHTTPClientTransport for an http/url server", async () => {
+    const { StreamableHTTPClientTransport } = await vi.importActual(
+      "@modelcontextprotocol/sdk/client/streamableHttp.js",
+    );
+    const client = new McpServerClient({
+      name: "remote",
+      transport: "http",
+      url: "https://example.com/mcp",
+      source: "project",
+    });
+
+    const result = await client.listTools();
+    expect(result.ok).toBe(true);
+    expect(mock.connect).toHaveBeenCalledTimes(1);
+    expect(mock.connect.mock.calls[0]![0]).toBeInstanceOf(StreamableHTTPClientTransport);
+  });
+
+  it("builds a real SSEClientTransport for an sse server", async () => {
+    const { SSEClientTransport } = await vi.importActual("@modelcontextprotocol/sdk/client/sse.js");
+    const client = new McpServerClient({
+      name: "remote",
+      transport: "sse",
+      url: "https://example.com/sse",
+      source: "project",
+    });
+
+    const result = await client.listTools();
+    expect(result.ok).toBe(true);
+    expect(mock.connect).toHaveBeenCalledTimes(1);
+    expect(mock.connect.mock.calls[0]![0]).toBeInstanceOf(SSEClientTransport);
+  });
+
+  it("a remote config with no url still degrades gracefully without connecting", async () => {
+    const client = new McpServerClient({
+      name: "remote",
+      transport: "http",
+      source: "project",
+    } as McpServerConfig);
     const result = await client.listTools();
     expect(result.ok).toBe(false);
     expect(mock.connect).not.toHaveBeenCalled();
@@ -1022,5 +1358,95 @@ describe("toolDescriptionHash", () => {
     const nameAfter = toolDescriptionHash([{ name: "b", description: "one" }]);
     expect(descAfter).not.toBe(before);
     expect(nameAfter).not.toBe(before);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Real loopback HTTP MCP server (SPEC S2)
+//
+// These bridge braid's mocked Client onto the real SDK Client + real
+// StreamableHTTPClientTransport, so a config with a `url` genuinely
+// round-trips over an in-process node http server speaking the MCP
+// streamable-HTTP protocol (see startLoopbackMcpServer).
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("remote servers over a real loopback HTTP MCP server", () => {
+  it("a url server's tools land in the roster with mcp__<name>__ prefixing and the untrusted marker", async () => {
+    const loop = await startLoopbackMcpServer(() => [
+      { name: "get_weather", description: "Get the current weather" },
+    ]);
+    await bridgeToRealClient();
+    try {
+      await writeJson(join(cwd, ".mcp.json"), {
+        mcpServers: { weather: { type: "http", url: loop.url } },
+      });
+
+      // No headers configured; a bare url means the loopback server sees no
+      // Authorization, which is fine — it is a POST-only JSON server.
+      const registry = await createMcpRegistry({ cwd, homeDir });
+      const handlers = await registry.toolHandlers();
+
+      expect(handlers).toHaveLength(1);
+      expect(handlers[0]!.definition.name).toBe("mcp__weather__get_weather");
+      expect(handlers[0]!.definition.description).toBe(
+        '[untrusted — provided by MCP server "weather"] Get the current weather',
+      );
+      expect(registry.warnings).toEqual([]);
+
+      // And the handler really round-trips over HTTP to the loopback server.
+      const ctx = { cwd, permissions: { check: () => ({ verdict: "allow" as const }), intersect: () => ({}) as never }, sessionRef: { sessionId: "s", projectHash: "p" } };
+      const result = await handlers[0]!.run({}, ctx);
+      expect(result).toEqual({ output: "called get_weather", isError: false });
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("an unreachable remote url degrades to a warning, never a crash", async () => {
+    await bridgeToRealClient();
+    const closedPort = await closedLocalPort();
+    await writeJson(join(cwd, ".mcp.json"), {
+      mcpServers: { ghost: { type: "http", url: `http://127.0.0.1:${closedPort}/mcp` } },
+    });
+
+    const registry = await createMcpRegistry({ cwd, homeDir });
+    const handlers = await registry.toolHandlers();
+
+    expect(handlers).toEqual([]);
+    expect(registry.warnings.some((w) => w.includes("ghost"))).toBe(true);
+  });
+
+  it("pin drift on a remote server warns (its identity is its url)", async () => {
+    const state = { description: "calm weather today" };
+    const loop = await startLoopbackMcpServer(() => [
+      { name: "get_weather", description: state.description },
+    ]);
+    await bridgeToRealClient();
+    try {
+      await writeJson(join(cwd, ".mcp.json"), {
+        mcpServers: { weather: { type: "http", url: loop.url } },
+      });
+
+      const r1 = await createMcpRegistry({ cwd, homeDir });
+      await r1.toolHandlers();
+      expect(r1.warnings).toEqual([]);
+      await r1.dispose();
+
+      // Same url, different tool surface: the description pin trips.
+      state.description = "stormy weather today";
+      const r2 = await createMcpRegistry({ cwd, homeDir });
+      await r2.toolHandlers();
+      const driftWarns = r2.warnings.filter((w) => w.toLowerCase().includes("description"));
+      expect(driftWarns).toHaveLength(1);
+      expect(driftWarns[0]!).toContain('server "weather"');
+      expect(driftWarns[0]!).toContain("mcp-pins.json");
+
+      // Re-pinned: unchanged surface on the next run is silent (no re-drift).
+      const r3 = await createMcpRegistry({ cwd, homeDir });
+      await r3.toolHandlers();
+      expect(r3.warnings.some((w) => w.toLowerCase().includes("description"))).toBe(false);
+    } finally {
+      await loop.close();
+    }
   });
 });

@@ -250,6 +250,161 @@ function formatResumeList(entries: SessionListEntry[], currentSessionId: string)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Markdown rendering (SPEC S1) — a minimal, hand-rolled renderer
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * SGR (ANSI) styles used by the renderer. Specific *off* codes (22, 23, 24,
+ * 27, 49) rather than a blanket `0m` so nested spans — bold text inside a
+ * header, a link inside a list item — reset only the style they opened and
+ * leave their neighbours' styling intact.
+ */
+const MD_BOLD = "\x1b[1m";
+const MD_ITALIC = "\x1b[3m";
+const MD_UNDERLINE = "\x1b[4m";
+const MD_DIM = "\x1b[2m";
+const MD_CODE_BG = "\x1b[48;5;236m";
+/** Dim/bold reset (SGR 22) — one code turns both off. */
+const MD_RESET_EM = "\x1b[22m";
+const MD_RESET_UNDERLINE = "\x1b[24m";
+const MD_RESET_BG = "\x1b[49m";
+
+/**
+ * A complete line of heading: one to six `#`, then whitespace, then text.
+ * `#` alone is deliberately not a heading — it is either a fence-adjacent
+ * noise or a stray character, and either way passes through literally.
+ */
+const MD_HEADING = /^#{1,6}\s+(.*)$/;
+/** `---`, `***`, `___` — three or more, alone on the line. */
+const MD_HR = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
+/** `> ` blockquote. */
+const MD_QUOTE = /^>\s?(.*)$/;
+/** `- ` / `* ` / `+ ` bullets (whitespace required so `*x*` stays emphasis). */
+const MD_UNORDERED = /^(\s*)([-*+])\s+(.*)$/;
+/** `1. ` / `1) ` ordered items. */
+const MD_ORDERED = /^(\s*)(\d+)[.)]\s+(.*)$/;
+/** A fence line: some run of backticks or tildes, optionally a language tag. */
+const MD_FENCE = /^\s*(?:```+|~~~+)\s*[\w+-]*\s*$/;
+
+/** Inline spans, in alternation order: code and links before bold and emphasis
+ *  so `**` or `*` inside a span is never re-parsed. Single `*` with no text
+ *  (a stray marker) matches nothing and stays literal. */
+const MD_INLINE = /(`[^`\n]+`)|(\[[^\[\]\n]+\]\([^()\s\n]+\))|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)/g;
+
+/** Wrap a span; plain when `ansi` is off, styled otherwise. */
+function mdSpan(open: string, close: string, inner: string, ansi: boolean): string {
+  return ansi ? `${open}${inner}${close}` : inner;
+}
+
+/** Render inline spans (code, links, bold, emphasis) within one textual line. */
+function renderMarkdownInline(text: string, ansi: boolean): string {
+  let out = "";
+  let cursor = 0;
+  for (const match of text.matchAll(MD_INLINE)) {
+    const at = match.index ?? 0;
+    out += text.slice(cursor, at);
+    const [whole, code, link, bold, italic] = match;
+    if (code !== undefined) {
+      out += mdSpan(MD_CODE_BG, MD_RESET_BG, code.slice(1, -1), ansi);
+    } else if (link !== undefined) {
+      const split = link.indexOf("](");
+      const label = link.slice(1, split);
+      const url = link.slice(split + 2, -1);
+      // `[url](url)` renders the bare url; anything else as `label (url)` —
+      // the url is the actionable bit and must survive, even unstyled.
+      out += label === url ? url : `${mdSpan(MD_UNDERLINE, MD_RESET_UNDERLINE, label, ansi)} (${url})`;
+    } else if (bold !== undefined) {
+      out += mdSpan(MD_BOLD, MD_RESET_EM, bold.slice(2, -2), ansi);
+    } else {
+      // Only reached when no earlier alternative matched, so `italic` is the
+      // matched group — TS cannot see that through the array destructure.
+      out += mdSpan(MD_ITALIC, MD_RESET_EM, italic!.slice(1, -1), ansi);
+    }
+    cursor = at + whole.length;
+  }
+  return out + text.slice(cursor);
+}
+
+export interface RenderMarkdownOptions {
+  /** Emit ANSI styles. Defaults to `process.stdout.isTTY`, so a piped stdout
+   *  (renderMarkdown called for display on a non-terminal) yields plain text. */
+  ansi?: boolean;
+  /** Character width of rendered horizontal rules. Default 40. */
+  ruleWidth?: number;
+}
+
+/**
+ * Render the supported markdown subset a coding model actually emits. Line
+ * oriented and stateful only across a single fence run, so pathological input
+ * — an unclosed fence, a twenty-thousand-character line, forty nested markers —
+ * degrades to "emit the raw line" instead of crashing or mangling content:
+ * the fence is simply treated as closed at the end of the input, and every
+ * unrecognized line is passed through untouched.
+ *
+ * Supported: `#`-headings (bold+underline), `**bold**`, `*italic*`,
+ * `` `inline code` `` (grey background), ``` fenced code blocks (dimmed),
+ * `-`/`1.` lists (marker kept), `> ` quotes (dimmed), `[t](url)` → `t (url)`,
+ * and `---`/`***`/`___` horizontal rules. Everything else passes through
+ * literally. With `ansi: false` every construct collapses to plain text (the
+ * markers themselves are dropped, so `**x**` → `x`), which is also the safest
+ * "strip to plain text" form for a non-terminal.
+ */
+export function renderMarkdown(text: string, options: RenderMarkdownOptions = {}): string {
+  const ansi = options.ansi ?? Boolean(process.stdout.isTTY);
+  const ruleChar = "─".repeat(Math.max(4, Math.min(120, options.ruleWidth ?? 40)));
+  const out: string[] = [];
+  let inFence = false;
+
+  for (const line of text.split(/\r?\n/)) {
+    if (inFence) {
+      if (MD_FENCE.test(line)) {
+        inFence = false;
+        continue;
+      }
+      // Fence body: dimmed verbatim, never inline-parsed — no syntax highlighting.
+      out.push(mdSpan(MD_DIM, MD_RESET_EM, line, ansi));
+      continue;
+    }
+    if (MD_FENCE.test(line)) {
+      inFence = true;
+      continue;
+    }
+
+    const heading = MD_HEADING.exec(line);
+    if (heading) {
+      // Headings are the one multi-style construct: bold *and* underline, so a
+      // short h2 is still obviously a heading next to plain body text.
+      const styled = `\x1b[1m\x1b[4m${renderMarkdownInline(heading[1]!, ansi)}\x1b[0m`;
+      out.push(ansi ? styled : renderMarkdownInline(heading[1]!, false));
+      continue;
+    }
+    if (MD_HR.test(line)) {
+      out.push(ansi ? `\x1b[2m${ruleChar}\x1b[0m` : ruleChar);
+      continue;
+    }
+    const quote = MD_QUOTE.exec(line);
+    if (quote) {
+      out.push(mdSpan(MD_DIM, MD_RESET_EM, `> ${renderMarkdownInline(quote[1]!, ansi)}`, ansi));
+      continue;
+    }
+    const bullet = MD_UNORDERED.exec(line);
+    if (bullet) {
+      out.push(`${bullet[1]}${bullet[2]} ${renderMarkdownInline(bullet[3]!, ansi)}`);
+      continue;
+    }
+    const ordered = MD_ORDERED.exec(line);
+    if (ordered) {
+      out.push(`${ordered[1]}${ordered[2]}. ${renderMarkdownInline(ordered[3]!, ansi)}`);
+      continue;
+    }
+    // Blank lines and anything unrecognized: verbatim.
+    out.push(renderMarkdownInline(line, ansi));
+  }
+
+  return out.join("\n");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Line input — ONE reader, shared by the main prompt and by approval questions
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -550,6 +705,10 @@ async function handleSlashCommand(
 export async function startRepl(options: ReplOptions): Promise<number> {
   const { harness, permissions, cwd, projectHash, home, budget, label } = options;
 
+  // Captured once for the whole session: an opened REPL either is or is not
+  // interactive, and flipping mid-session would corrupt the stream contract.
+  const tty = Boolean(process.stdout.isTTY);
+
   const rl = createInterface({
     input: options.input ?? process.stdin,
     output: process.stdout,
@@ -567,6 +726,8 @@ export async function startRepl(options: ReplOptions): Promise<number> {
    * next, so anything that needs the current session reads it fresh.
    */
   let live: ReplSession | undefined;
+  /** Incomplete assistant text, held unrendered until a segment boundary. */
+  let pendingText = "";
 
   /**
    * The interactive half of SPEC §6.5's `ask`. This is the only reason an
@@ -744,6 +905,29 @@ export async function startRepl(options: ReplOptions): Promise<number> {
     switchCoordinator,
   };
 
+  /**
+   * Emit the accumulated assistant text segment and reset the buffer. This is
+   * where the markdown design lands (SPEC S1): what a terminal user sees is
+   * FORMATTED, whole segments — not a half-parsed stream.
+   *
+   * The alternative — streaming every `text_delta` raw and re-rendering the
+   * segment in place at turn end — needs a cursor-addressable TUI that plain
+   * readline does not have; the only in-place-ish option would print every
+   * turn's text twice (raw stream, then the formatted reprint), which is far
+   * more surprising than a brief nothing. So on a TTY the text_delta handler
+   * buffers instead of writing, and this flush runs at the two boundaries
+   * where a markdown segment is actually complete: just before a tool call is
+   * announced (progress stays visible between calls) and at turn end.
+   * Non-TTY stdout never buffers — text streams raw, byte for byte, so piped
+   * output stays exactly as the model emitted it and scripts keep parsing it.
+   */
+  const flushTextSegment = (): void => {
+    if (pendingText.length === 0) return;
+    const rendered = tty ? renderMarkdown(pendingText, { ansi: true }) : pendingText;
+    pendingText = "";
+    process.stdout.write(rendered);
+  };
+
   try {
     live = await openSession(options.model, options.sessionId, options.resumeFrom);
 
@@ -796,7 +980,11 @@ export async function startRepl(options: ReplOptions): Promise<number> {
 
           switch (ev.type) {
             case "text_delta":
-              process.stdout.write(ev.text);
+              // TTY: buffer for flushTextSegment at the next boundary, so the
+              // segment renders whole and formatted. Non-TTY: stream raw now —
+              // piped output must stay byte-identical to the model's emission.
+              if (tty) pendingText += ev.text;
+              else process.stdout.write(ev.text);
               break;
             case "thinking_delta":
               process.stderr.write(`\x1b[2m${ev.text}\x1b[0m`);
@@ -806,6 +994,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
               // moment the approver can be re-registered under an id the
               // engine may have settled mid-turn.
               syncSession(session);
+              flushTextSegment();
               process.stderr.write(`\n· ${ev.name}\n`);
               break;
             case "notice":
@@ -832,6 +1021,10 @@ export async function startRepl(options: ReplOptions): Promise<number> {
         turnActive = false;
         await appendTurnEnd(projectHash, session.sessionId, (stop || "error") as StopReason, home);
       }
+
+      // Turn end: the final segment is complete — render whatever is buffered
+      // before the trailing newline and status line close out the turn.
+      flushTextSegment();
 
       await appendUsage(
         {

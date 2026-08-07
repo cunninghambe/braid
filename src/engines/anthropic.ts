@@ -472,21 +472,66 @@ function injectedToolCallId(meta: unknown, requestId: unknown): string {
 // Engine
 // ─────────────────────────────────────────────────────────────────────────────
 
-class AnthropicEngine implements Engine {
+/**
+ * Session-keyed destination for arming native in-process sub-agents (SPEC §6.7
+ * "Optimization (not yet built)").
+ *
+ * The composition root's `nativeAgents` hook forwards to this surface (e.g.
+ * `host.registerNativeAgentForSession(parentSessionId, name, def)`), and it is
+ * the same method a broker-facing `session.registerNativeAgent` call lands in.
+ * The lookup is keyed by the session's CURRENT id, which the engine re-keys the
+ * moment `system/init` reconciles it, so a registration after the settle always
+ * finds its session. Anything that does not carry this method is not a
+ * native-route host and is simply never armed.
+ */
+export interface NativeAgentHost {
+  /**
+   * Arm an SDK `agents` definition with the live session whose current id is
+   * `sessionId`. The definition's `tools` are expected to be EXACTLY the
+   * broker's intersected grant — the engine applies and forwards them verbatim
+   * and never widens.
+   */
+  registerNativeAgentForSession(sessionId: string, name: string, def: SdkAgentDefinition): void;
+}
+
+class AnthropicEngine implements Engine, NativeAgentHost {
   readonly id: EngineId = "anthropic";
+
+  /** Live sessions, keyed by their CURRENT session id (re-keyed on `system/init`). */
+  private readonly sessions = new Map<string, AnthropicSession>();
 
   constructor(private readonly deps: AnthropicEngineDeps) {}
 
   async startSession(opts: SessionOpts): Promise<AgentSession> {
-    // No credential check, no process spawn: the CLI starts on the first
-    // send(), so an unauthenticated install surfaces as an `auth` event rather
-    // than a construction failure.
-    return new AnthropicSession(this.deps, opts);
+    // Lazy session tracking: native agents arm against a session by id, and
+    // the id is only stable once the CLI reports it — the broker registers
+    // after that settle (a Delegate call is a mid-turn event), so re-keying
+    // the map the moment `system/init` reconciles the id is what makes the
+    // lookup succeed.
+    const session = new AnthropicSession(this.deps, opts, (nextId, priorId) => {
+      if (priorId === nextId) return;
+      this.sessions.delete(priorId);
+      this.sessions.set(nextId, session);
+    });
+    this.sessions.set(session.ref.sessionId, session);
+    return session;
+  }
+
+  registerNativeAgentForSession(sessionId: string, name: string, def: SdkAgentDefinition): void {
+    const session = this.sessions.get(sessionId);
+    if (session) {
+      session.registerNativeAgent(name, def);
+      return;
+    }
+    // No matching live session (id not settled, or the lookup ran on the wrong
+    // engine): drop the registration rather than mis-arm a sibling session.
+    // Best-effort by design — the broker falls through to its own path only
+    // when a session genuinely exists to arm under its real id.
   }
 }
 
 /** Build the Anthropic engine. Cheap and side-effect free. */
-export function createAnthropicEngine(deps: AnthropicEngineDeps = {}): Engine {
+export function createAnthropicEngine(deps: AnthropicEngineDeps = {}): Engine & NativeAgentHost {
   return new AnthropicEngine(deps);
 }
 
@@ -555,10 +600,24 @@ class AnthropicSession implements AgentSession {
   private readonly alwaysLoadLimit: number;
   /** Injected tools, keyed by the name the model and `canUseTool` see. */
   private readonly injected: ReadonlyMap<string, InjectedTool>;
+  /**
+   * Native in-process sub-agent definitions armed by the broker for THIS
+   * session (SPEC §6.7 optimization). Merged into `Options.agents` on every
+   * query rebuild, where the CLI's own `Task` tool runs them in-process.
+   *
+   * Registered per-request with the broker's exact intersection, so a native
+   * child is never handed a wider grant than the broker would have given it.
+   * The SDK applies the `agents` option at query start — a registration made
+   * mid-query takes effect from the next rebuild (the resume path) — which is
+   * why the broker arms before returning, not as a side effect of a later
+   * turn.
+   */
+  private readonly nativeAgents = new Map<string, SdkAgentDefinition>();
 
   constructor(
     private readonly deps: AnthropicEngineDeps,
     private readonly opts: SessionOpts,
+    private readonly onIdSettled?: (nextId: string, priorId: string) => void,
   ) {
     this.model = opts.model;
     this.sessionRef = opts.resumeFrom ?? {
@@ -576,6 +635,16 @@ class AnthropicSession implements AgentSession {
     );
     this.alwaysLoadLimit = deps.alwaysLoadLimit ?? DEFAULT_ALWAYS_LOAD_LIMIT;
     this.injected = this.selectInjectedTools();
+  }
+
+  /**
+   * Arm a native SDK sub-agent definition on this session. The broker is the
+   * only caller, and it supplies the definition ready-shrunk to its own
+   * intersection; this method stores it verbatim (never intersecting again,
+   * never widening).
+   */
+  registerNativeAgent(name: string, def: SdkAgentDefinition): void {
+    this.nativeAgents.set(name, def);
   }
 
   /**
@@ -859,7 +928,16 @@ class AnthropicSession implements AgentSession {
 
     if (this.deps.strictMcpConfig) options.strictMcpConfig = true;
 
-    if (this.deps.agents) options.agents = this.deps.agents;
+    // Native sub-agents: engine-wide definitions from `deps.agents` (none today)
+    // plus whatever the broker has armed on THIS session, session arm-overs
+    // winning on a name collision. A copy is spread, never the live map, so a
+    // mid-query registration (a native delegation returns before the turn ends)
+    // cannot mutate the object already handed to a running query — the next
+    // rebuild is what sees it, which is exactly the SDK's boundary: `agents` is
+    // part of the query's init config, applied at query start.
+    if (this.deps.agents || this.nativeAgents.size > 0) {
+      options.agents = { ...this.deps.agents, ...Object.fromEntries(this.nativeAgents) };
+    }
     if (this.deps.skills) options.skills = this.deps.skills;
     if (this.deps.maxTurns !== undefined) options.maxTurns = this.deps.maxTurns;
     if (this.deps.stderr) options.stderr = this.deps.stderr;
@@ -1155,10 +1233,14 @@ class AnthropicSession implements AgentSession {
   ): AgentEvent[] {
     switch (message.subtype) {
       case "init": {
-        // The CLI owns the transcript id; adopt it so resume works.
+        // The CLI owns the transcript id; adopt it so resume works. The engine
+        // re-keys its live-session map at the same moment so a broker that arms
+        // a native agent after the settle still finds this session by id.
         if (message.session_id) {
+          const priorId = this.sessionRef.sessionId;
           this.sdkSessionId = message.session_id;
           this.sessionRef.sessionId = message.session_id;
+          this.onIdSettled?.(message.session_id, priorId);
         }
         return [];
       }

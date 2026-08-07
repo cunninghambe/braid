@@ -8,9 +8,20 @@
  *   - .../dist/esm/client/index.d.ts   (Client, ClientOptions)
  *   - .../dist/esm/client/stdio.d.ts   (StdioClientTransport, StdioServerParameters,
  *                                       getDefaultEnvironment)
+ *   - .../dist/esm/client/streamableHttp.d.ts (StreamableHTTPClientTransport,
+ *                                       StreamableHTTPClientTransportOptions)
+ *   - .../dist/esm/client/sse.d.ts     (SSEClientTransport, SSEClientTransportOptions)
  *   - .../dist/esm/types.d.ts          (Tool, ContentBlock, CallToolRequest params shape)
  *   - .../dist/esm/shared/transport.d.ts (Transport)
  *   - .../dist/esm/shared/protocol.d.ts  (RequestOptions.timeout, Protocol#onclose/#onerror)
+ *
+ * Transport selection mirrors the config shape (see config.ts): `command`
+ * entries get a `StdioClientTransport`; `url` entries get a remote transport —
+ * `StreamableHTTPClientTransport` for `http` (the modern protocol, and the
+ * default inferred for a bare `url`) and `SSEClientTransport` for the legacy
+ * `sse` type. Remote headers (with `${ENV_VAR}` already expanded by config.ts)
+ * ride every HTTP request the transport makes; for SSE that includes the
+ * initial EventSource GET, not just the POSTs.
  *
  * Lazy connection: constructing an McpServerClient does nothing observable —
  * no process spawn, no socket. The first call to listTools() or callTool()
@@ -32,6 +43,8 @@ import {
   getDefaultEnvironment,
   type StdioServerParameters,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { ContentBlock, Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { McpServerConfig, ToolResult } from "../types.js";
@@ -207,15 +220,57 @@ export class McpServerClient {
       };
       return { ok: true, transport: new StdioClientTransport(params) };
     }
-    // HTTP/SSE remote transports are spec'd for the same interface (SPEC §6.13)
-    // but explicitly deferred past M2 (SPEC §9, M5) — both real servers on
-    // this machine are stdio. Fail gracefully rather than guess at an
-    // unverified transport construction.
+    if (this.config.transport === "http" || this.config.transport === "sse") {
+      return this.buildRemoteTransport();
+    }
     return {
       ok: false,
-      reason:
-        `mcp server "${this.config.name}" uses transport "${this.config.transport}", ` +
-        `which braid does not yet support (stdio only)`,
+      reason: `mcp server "${this.config.name}" uses unknown transport "${this.config.transport}"`,
+    };
+  }
+
+  private buildRemoteTransport(): { ok: true; transport: Transport } | { ok: false; reason: string } {
+    const url = this.config.url;
+    if (!url) {
+      return {
+        ok: false,
+        reason: `mcp server "${this.config.name}" is missing "url" for ${this.config.transport} transport`,
+      };
+    }
+    // config.ts already restricts remote urls to http/https (and rejects
+    // urls that do not parse), so this construction is infallible in
+    // practice — but keep the guard anyway so a hand-built config can't
+    // crash the harness.
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return { ok: false, reason: `mcp server "${this.config.name}" has an invalid url "${url}"` };
+    }
+    // Headers here are final string-valued maps: config.ts already expanded
+    // any `${ENV_VAR}` tokens (see config.ts resolveRemoteHeaders).
+    const headers = this.config.headers;
+    if (this.config.transport === "sse") {
+      // Legacy SSE: the initial GET is an EventSource stream and every
+      // message is a separate POST. The SDK's SSEClientTransport merges
+      // `requestInit.headers` into ALL requests (the EventSource GET's fetch
+      // and the POSTs — see its `_commonHeaders()`), so secret headers ride
+      // both without needing a separate `eventSourceInit` (which has no
+      // `headers` option in this SDK version anyway).
+      return {
+        ok: true,
+        transport: new SSEClientTransport(parsed, {
+          requestInit: headers ? { headers } : undefined,
+        }),
+      };
+    }
+    // Streamable HTTP — the modern protocol and the default inferred for a
+    // bare `url` in config.ts.
+    return {
+      ok: true,
+      transport: new StreamableHTTPClientTransport(parsed, {
+        requestInit: headers ? { headers } : undefined,
+      }),
     };
   }
 }
