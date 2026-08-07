@@ -16,6 +16,9 @@
  *  - markdown rendering (SPEC S1): the hand-rolled renderer, construct by
  *    construct, plus the TTY/non-TTY split — raw streaming on a pipe,
  *    buffered-then-rendered segments on a terminal.
+ *  - the thinking display: the `✱ thinking` header that opens each contiguous
+ *    run, the flush that keeps on-screen order equal to emission order despite
+ *    assistant text being buffered, and the TTY gate on its dim styling.
  */
 
 import { mkdtempSync, rmSync } from "node:fs";
@@ -25,15 +28,27 @@ import { createInterface } from "node:readline/promises";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { AgentEvent, AgentSession, ApprovalRequest, PermissionEvaluator, ResolvedModel, SessionRef } from "../types.js";
+import type {
+  AgentEvent,
+  AgentSession,
+  ApprovalRequest,
+  PermissionEvaluator,
+  ResolvedModel,
+  SessionRef,
+  TurnUsage,
+} from "../types.js";
 import { approvalScopeFor } from "../tools/index.js";
 import { defaultConfig } from "../config/defaults.js";
 import type { ModelRegistry } from "../models/registry.js";
 import type { EngineRegistry } from "../engines/index.js";
 import { createEvaluator } from "../permissions/evaluator.js";
+import type { SessionBudget } from "../usage/budget.js";
 import { ToolContextStore, type Harness } from "./wire.js";
 import {
   createLineReader,
+  formatStatusLine,
+  formatThinkingHeader,
+  formatThinkingText,
   formatToolCallLine,
   formatToolResultLine,
   renderMarkdown,
@@ -146,6 +161,74 @@ describe("resolveApproval", () => {
     const outcome = await resolveApproval({ request: REQUEST, scope: SCOPE, reader, setCancel: vi.fn() });
 
     expect(outcome).toEqual({ granted: false, reason: "the user declined at the approval prompt" });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Status footer — subscription vs. metered turns (Item A)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("formatStatusLine", () => {
+  const STATUS_MODEL: ResolvedModel = {
+    alias: "fable",
+    engine: "anthropic",
+    id: "claude-fable-5",
+    configuredId: "claude-fable-5",
+    params: {},
+  };
+
+  function usage(overrides: Partial<TurnUsage> = {}): TurnUsage {
+    return { tokensIn: 812, tokensOut: 64, tokensCached: 0, costUsd: 0, ...overrides };
+  }
+
+  function fakeBudget(overrides: Partial<SessionBudget> = {}): SessionBudget {
+    const base: SessionBudget = {
+      limitUsd: 5,
+      dayLimitUsd: 20,
+      spentUsd: () => 0.43,
+      remainingUsd: () => 4.57,
+      spentTodayUsd: () => 2.1,
+      charge: () => true,
+      boundBy: () => undefined,
+      canStartBackgroundChild: () => true,
+      graceExceeded: () => false,
+      sliceFor: () => fakeBudget(),
+    };
+    return { ...base, ...overrides };
+  }
+
+  it("collapses to a single 'subscription' segment on a subscription (Anthropic) turn", () => {
+    // No cost seen, no budget: the old code rendered both the cost segment
+    // and the budget segment as literal "subscription", printing the word
+    // twice. Only one should survive.
+    const line = formatStatusLine(STATUS_MODEL, usage(), false, undefined);
+    expect(line).toBe("[fable · 812 in / 64 out · subscription]");
+    expect(line.match(/subscription/g)).toHaveLength(1);
+  });
+
+  it("keeps both the cost and budget segments on a metered turn — they carry different information", () => {
+    const flash: ResolvedModel = {
+      alias: "flash",
+      engine: "openrouter",
+      id: "deepseek/deepseek-v4-flash",
+      configuredId: "deepseek/deepseek-v4-flash",
+      params: {},
+    };
+    const line = formatStatusLine(
+      flash,
+      usage({ tokensIn: 100, tokensOut: 50, costUsd: 0.0042 }),
+      true,
+      fakeBudget(),
+    );
+    expect(line).toBe("[flash · 100 in / 50 out · $0.0042 · $0.43/$5.00 session · $2.10/$20.00 today]");
+  });
+
+  it("inserts the cached-tokens segment only when tokens were actually cached", () => {
+    const withCache = formatStatusLine(STATUS_MODEL, usage({ tokensCached: 128 }), false, undefined);
+    expect(withCache).toBe("[fable · 812 in / 64 out · 128 cached · subscription]");
+
+    const withoutCache = formatStatusLine(STATUS_MODEL, usage({ tokensCached: 0 }), false, undefined);
+    expect(withoutCache).not.toContain("cached");
   });
 });
 
@@ -621,5 +704,168 @@ describe("markdown turn flow", () => {
     await run(["reply"], false);
 
     expect(wrote).not.toContain("\x1b[1A");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Thinking display — labelled run, ordered against buffered text, TTY-gated ANSI
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("formatThinkingHeader / formatThinkingText", () => {
+  it("labels the run, dim only on a TTY", () => {
+    expect(formatThinkingHeader(false)).toBe("✱ thinking");
+    expect(formatThinkingHeader(true)).toBe("\x1b[2m✱ thinking\x1b[22m");
+  });
+
+  it("passes chunk text through untouched off a TTY and dims it on one", () => {
+    expect(formatThinkingText("weighing options", false)).toBe("weighing options");
+    expect(formatThinkingText("weighing options", true)).toBe("\x1b[2mweighing options\x1b[22m");
+  });
+
+  it("renders an empty chunk as nothing, not a bare escape pair", () => {
+    expect(formatThinkingText("", true)).toBe("");
+    expect(formatThinkingText("", false)).toBe("");
+  });
+});
+
+/** A session whose turn replays exactly the given events. */
+function eventSession(model: ResolvedModel, events: AgentEvent[]): AgentSession {
+  return {
+    ref: { sessionId: `engine-${model.alias}`, projectHash: "proj" },
+    model,
+    send(): AsyncIterable<AgentEvent> {
+      return (async function* () {
+        for (const ev of events) yield ev;
+      })();
+    },
+    async interrupt() {},
+    async dispose() {},
+  };
+}
+
+const ANSI = /\x1b\[[0-9;]*[A-Za-z]/g;
+
+describe("thinking display", () => {
+  const PERMS = createEvaluator({ allow: [], deny: [], ask: [] });
+  let originalTTY: boolean | undefined;
+  let stderr = "";
+  /** stdout and stderr in emission order — the only way to assert that the
+   *  text a user saw came before the thinking header that followed it. */
+  let combined = "";
+  let home: string;
+
+  async function run(events: AgentEvent[], tty: boolean): Promise<void> {
+    (process.stdout as unknown as { isTTY?: boolean }).isTTY = tty;
+    const input = new PassThrough();
+    input.write("go\n");
+    input.end();
+    await startRepl({
+      harness: fakeHarness(PERMS),
+      model: FABLE,
+      system: "You are the coordinator.",
+      permissions: PERMS,
+      cwd: "/repo",
+      sessionId: "S0",
+      projectHash: "proj",
+      home,
+      skills: [],
+      input,
+      startSession: async (m) => eventSession(m, events),
+    });
+  }
+
+  beforeEach(() => {
+    wrote = "";
+    stderr = "";
+    combined = "";
+    home = mkdtempSync(join(tmpdir(), "braid-repl-"));
+    originalTTY = (process.stdout as unknown as { isTTY?: boolean }).isTTY;
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+      wrote += String(chunk);
+      combined += String(chunk);
+      return true;
+    });
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+      stderr += String(chunk);
+      combined += String(chunk);
+      return true;
+    });
+  });
+
+  afterEach(() => {
+    rmSync(home, { recursive: true, force: true });
+    (process.stdout as unknown as { isTTY?: boolean }).isTTY = originalTTY;
+  });
+
+  it("flushes buffered text before thinking, so on-screen order matches emission order", async () => {
+    await run(
+      [
+        { type: "text_delta", text: "text emitted first\n" },
+        { type: "thinking_delta", text: "weighing options" },
+        { type: "thinking_delta", text: " a little more" },
+        { type: "text_delta", text: "text emitted last\n" },
+        { type: "done", stopReason: "end_turn", text: "" },
+      ],
+      true,
+    );
+
+    const first = combined.indexOf("text emitted first");
+    const header = combined.indexOf("✱ thinking");
+    const last = combined.indexOf("text emitted last");
+    expect(first).toBeGreaterThanOrEqual(0);
+    expect(header).toBeGreaterThan(first);
+    expect(last).toBeGreaterThan(header);
+  });
+
+  it("prints the ✱ thinking header exactly once for a contiguous run, dim on a TTY", async () => {
+    await run(
+      [
+        { type: "thinking_delta", text: "one" },
+        { type: "thinking_delta", text: " two" },
+        { type: "thinking_delta", text: " three" },
+        { type: "done", stopReason: "end_turn", text: "" },
+      ],
+      true,
+    );
+
+    expect(stderr.match(/✱ thinking/g)).toHaveLength(1);
+    expect(stderr).toContain("\x1b[2m✱ thinking\x1b[22m\n");
+    // The run reads as one paragraph of dim prose under its own header, and
+    // the run is closed off before the status footer lands.
+    expect(stderr.replace(ANSI, "")).toContain("✱ thinking\none two three\n");
+  });
+
+  it("opens a second header when another event interrupts the run", async () => {
+    await run(
+      [
+        { type: "thinking_delta", text: "before the call" },
+        { type: "tool_call", id: "t1", name: "Bash", input: { command: "echo hi" } },
+        { type: "tool_result", id: "t1", name: "Bash", output: "hi", isError: false },
+        { type: "thinking_delta", text: "after the call" },
+        { type: "done", stopReason: "end_turn", text: "" },
+      ],
+      true,
+    );
+
+    expect(stderr.match(/✱ thinking/g)).toHaveLength(2);
+    // The unterminated first run got its closing newline, so the tool-call
+    // line starts on a clean line rather than trailing the reasoning.
+    const plain = stderr.replace(ANSI, "");
+    expect(plain).toContain("before the call\n");
+    expect(plain).toMatch(/before the call\n+● Bash\(command: echo hi\)/);
+  });
+
+  it("emits no ANSI at all for thinking on a non-TTY stderr", async () => {
+    await run(
+      [
+        { type: "thinking_delta", text: "reasoning quietly" },
+        { type: "thinking_delta", text: " and some more" },
+        { type: "done", stopReason: "end_turn", text: "" },
+      ],
+      false,
+    );
+
+    expect(stderr).toContain("✱ thinking\nreasoning quietly and some more\n");
+    expect(stderr).not.toContain("\x1b[");
   });
 });

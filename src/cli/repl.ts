@@ -176,16 +176,31 @@ function describeStopReason(reason: StopReason): string | undefined {
   }
 }
 
-function formatStatusLine(
+/**
+ * The dimmed status line printed after every turn:
+ * `[fable · 812 in / 64 out · subscription]` or, metered,
+ * `[flash · 100 in / 50 out · $0.0042 · $0.43/$5.00 session · $2.10/$20.00 today]`.
+ *
+ * The cost segment is omitted entirely — not rendered as `subscription` —
+ * when `sawCost` is false. `formatBudgetLine(undefined)` already renders
+ * `subscription` for a budget-less (Anthropic) turn, so an unconditional cost
+ * segment would print `subscription · subscription`, which reads as a bug
+ * (two segments claiming to carry different information but saying the exact
+ * same word). Mirrors the fix already applied to the headless footer in
+ * run.ts. On a metered turn the two segments carry genuinely different
+ * information — what THIS turn cost vs. how much of the cap remains — so
+ * both stay.
+ */
+export function formatStatusLine(
   model: ResolvedModel,
   totals: TurnUsage,
   sawCost: boolean,
   budget: SessionBudget | undefined,
 ): string {
   const cached = totals.tokensCached > 0 ? ` · ${totals.tokensCached} cached` : "";
-  const cost = sawCost ? `$${(totals.costUsd ?? 0).toFixed(4)}` : "subscription";
+  const cost = sawCost ? ` · $${(totals.costUsd ?? 0).toFixed(4)}` : "";
   const budgetLine = formatBudgetLine(budgetSnapshotFromBudget(budget));
-  return `[${model.alias} · ${totals.tokensIn} in / ${totals.tokensOut} out${cached} · ${cost} · ${budgetLine}]`;
+  return `[${model.alias} · ${totals.tokensIn} in / ${totals.tokensOut} out${cached}${cost} · ${budgetLine}]`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -471,6 +486,42 @@ export function formatToolResultLine(output: string, isError: boolean, ansi: boo
   const body = `  ⎿ ${isError ? "error: " : ""}${summary}`;
   if (!ansi) return body;
   return isError ? `${FG_RED}${body}${FG_RESET}` : `${MD_DIM}${body}${MD_RESET_EM}`;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Thinking display — extended-thinking deltas as a labelled, dimmed run
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Marker for the header that opens a run of model thinking. `✱` rather than
+ * the `●` of a tool call: thinking is not an action the harness took, and the
+ * two must not read alike three screens down in scrollback.
+ */
+const THINKING_HEADER_TEXT = "✱ thinking";
+
+/**
+ * The one-line header printed at the start of each contiguous run of
+ * `thinking_delta`s. Without it a run of dimmed prose is indistinguishable
+ * from a dimmed code fence or a dimmed blockquote — all three render as grey
+ * text, and the human has no way to tell "the model is reasoning" from "the
+ * model quoted something". Dim on a TTY only: chrome on a piped stderr must
+ * stay byte-clean, so the label survives as plain text there.
+ */
+export function formatThinkingHeader(ansi: boolean): string {
+  return ansi ? `${MD_DIM}${THINKING_HEADER_TEXT}${MD_RESET_EM}` : THINKING_HEADER_TEXT;
+}
+
+/**
+ * One streamed chunk of thinking. Each chunk is wrapped in its own dim/reset
+ * pair rather than opening dim once for the whole run, so any write that
+ * interleaves — an error, a notice, the process dying mid-run — cannot leave
+ * the terminal stuck in dim. Empty chunks render as nothing at all, so a
+ * provider that emits a zero-length delta does not litter the stream with a
+ * bare escape pair.
+ */
+export function formatThinkingText(text: string, ansi: boolean): string {
+  if (text.length === 0) return "";
+  return ansi ? `${MD_DIM}${text}${MD_RESET_EM}` : text;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -815,6 +866,15 @@ export async function startRepl(options: ReplOptions): Promise<number> {
   let live: ReplSession | undefined;
   /** Incomplete assistant text, held unrendered until a segment boundary. */
   let pendingText = "";
+  /**
+   * Whether a contiguous run of `thinking_delta`s is currently open, and
+   * whether the thinking written so far left the cursor at the start of a
+   * line. Thinking arrives as an unbounded number of deltas that rarely end
+   * on a newline, so the run — not the delta — is the unit that gets a header
+   * and a closing newline; see `endThinkingRun`.
+   */
+  let inThinkingRun = false;
+  let thinkingAtLineStart = true;
 
   /**
    * The interactive half of SPEC §6.5's `ask`. This is the only reason an
@@ -1015,6 +1075,23 @@ export async function startRepl(options: ReplOptions): Promise<number> {
     process.stdout.write(rendered);
   };
 
+  /**
+   * Close an open run of thinking, if there is one.
+   *
+   * Thinking streams as raw deltas with no framing of their own: a run ends
+   * wherever the provider stops sending them, which is almost never on a
+   * newline. So whatever writes next — a tool-call line, a notice, an error,
+   * the flushed assistant segment — would otherwise start halfway along the
+   * last line of dim reasoning. Called before ANY other event's output (and
+   * again at turn end, for a stream that stops mid-run) so the next writer
+   * always begins on a clean line.
+   */
+  const endThinkingRun = (): void => {
+    if (!inThinkingRun) return;
+    inThinkingRun = false;
+    if (!thinkingAtLineStart) process.stderr.write("\n");
+  };
+
   try {
     live = await openSession(options.model, options.sessionId, options.resumeFrom);
 
@@ -1067,6 +1144,10 @@ export async function startRepl(options: ReplOptions): Promise<number> {
         for await (const ev of session.session.send(userInput)) {
           await appendEvent(projectHash, session.sessionId, ev, home);
 
+          // Any event that is not more thinking ends the current thinking run,
+          // and does so BEFORE that event writes anything of its own.
+          if (ev.type !== "thinking_delta") endThinkingRun();
+
           switch (ev.type) {
             case "text_delta":
               // TTY: buffer for flushTextSegment at the next boundary, so the
@@ -1076,7 +1157,19 @@ export async function startRepl(options: ReplOptions): Promise<number> {
               else process.stdout.write(ev.text);
               break;
             case "thinking_delta":
-              process.stderr.write(`\x1b[2m${ev.text}\x1b[0m`);
+              if (!inThinkingRun) {
+                // Assistant text is buffered until a segment boundary on a TTY
+                // while thinking writes immediately, so without this flush
+                // thinking the model emitted AFTER some text would appear
+                // BEFORE that text on screen — on-screen order has to match
+                // emission order. Same reason the `tool_call` case flushes.
+                flushTextSegment();
+                inThinkingRun = true;
+                thinkingAtLineStart = true;
+                process.stderr.write(`${formatThinkingHeader(tty)}\n`);
+              }
+              process.stderr.write(formatThinkingText(ev.text, tty));
+              if (ev.text.length > 0) thinkingAtLineStart = ev.text.endsWith("\n");
               break;
             case "tool_call":
               // Emitted before the tool actually runs, so this is the last
@@ -1117,6 +1210,9 @@ export async function startRepl(options: ReplOptions): Promise<number> {
         }
       } finally {
         turnActive = false;
+        // A turn that ends mid-run — interrupted, or a stream that threw
+        // before its `done` — still owes the closing newline.
+        endThinkingRun();
         await appendTurnEnd(projectHash, session.sessionId, (stop || "error") as StopReason, home);
       }
 
