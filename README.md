@@ -11,10 +11,11 @@ See [SPEC.md](SPEC.md) for the full design.
 Install → authorize → `braid doctor`; most first tasks are minutes away.
 
 ```bash
-npm install && npm run build                  # build from source for now
-claude                                        # run once, log in — Anthropic-engine auth
-export OPENROUTER_API_KEY=sk-...              # get a key at openrouter.ai/keys
-braid doctor                                  # verifies both auth paths, sandbox, permissions
+npm install -g @braid/cli                 # once published; the binary is `braid`
+npm install && npm run build              # or build from source
+claude                                    # run once, log in — Anthropic-engine auth
+export OPENROUTER_API_KEY=sk-...          # get a key at openrouter.ai/keys
+braid doctor                              # verifies both auth paths, sandbox, permissions
 braid -p "grep this repo and summarize its structure"   # a real first task
 ```
 
