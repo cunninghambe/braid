@@ -420,8 +420,100 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
   }
   checks.push({ name: "braid state", status: "ok", detail: stateDetail });
 
+  checks.push(await errorReportingCheck(cwd));
+
   return checks;
 }
+
+/**
+ * Crash reporting: whether it is on, where it points, and whether that
+ * destination is safe to send to.
+ *
+ * The transport warning is the point of this check. An `http://` DSN to
+ * anything but loopback puts exception messages and stack traces on the open
+ * internet in cleartext. They are scrubbed of credentials and home paths
+ * before sending, but scrubbing is not encryption: repo names, module paths,
+ * and error text still describe the operator's machine to anyone on the wire.
+ * Config is loaded defensively so a broken config file downgrades this one
+ * check rather than taking down a command whose job is diagnosing that file.
+ */
+async function errorReportingCheck(cwd: string): Promise<CheckResult> {
+  const name = "error reporting";
+  let dsn: string | undefined;
+  let environment = "cli";
+  let rejected: string | undefined;
+  try {
+    const [{ loadConfig }, { resolveReporting }] = await Promise.all([
+      import("../config/load.js"),
+      import("../telemetry/report.js"),
+    ]);
+    const { config, warnings } = await loadConfig(cwd);
+    // A DSN the loader threw out must not read as "you configured nothing".
+    // That is the difference between "off by choice" and "off by typo", and
+    // only one of them wants the user's attention.
+    rejected = warnings.find((w) => w.startsWith("errorReporting"));
+    const resolved = resolveReporting(config, "0.1.0");
+    dsn = resolved.dsn;
+    environment = resolved.environment;
+  } catch (e) {
+    return {
+      name,
+      status: "warn",
+      detail: `could not resolve (${e instanceof Error ? e.message : String(e)})`,
+      fix: "Fix the config error above; until then braid reports nothing, which is the safe default.",
+    };
+  }
+
+  if (rejected !== undefined) {
+    return {
+      name,
+      status: "warn",
+      detail: `off — a DSN was configured but rejected: ${rejected}`,
+      fix: `A DSN is http(s)://<publicKey>@<host>[:port]. Fix it in braid.config.jsonc or ${DSN_ENV_NAME}, or remove it to turn reporting off deliberately.`,
+    };
+  }
+
+  if (!dsn) {
+    return {
+      name,
+      status: "ok",
+      detail: "off (no DSN configured) — nothing is sent anywhere",
+    };
+  }
+
+  let host = "(unparseable)";
+  let insecure = false;
+  try {
+    const u = new URL(dsn);
+    host = `${u.hostname}${u.port ? `:${u.port}` : ""}`;
+    const loopback = u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1";
+    insecure = u.protocol === "http:" && !loopback;
+  } catch {
+    return {
+      name,
+      status: "warn",
+      detail: `DSN set but unparseable`,
+      fix: `A DSN is http(s)://<publicKey>@<host>[:port]. Check ${DSN_ENV_NAME} or errorReporting.dsn.`,
+    };
+  }
+
+  if (insecure) {
+    return {
+      name,
+      status: "warn",
+      detail: `on -> ${host} (env ${environment}) over PLAINTEXT http`,
+      fix:
+        `Crash reports cross the network unencrypted to ${host}. They carry exception ` +
+        `messages and stack traces (scrubbed of credentials and home paths, but still ` +
+        `describing your machine). Put TLS in front of the uh-oh server and switch the ` +
+        `DSN to https://, or unset ${DSN_ENV_NAME} to turn reporting off.`,
+    };
+  }
+
+  return { name, status: "ok", detail: `on -> ${host} (env ${environment})` };
+}
+
+const DSN_ENV_NAME = "BRAID_UH_OH_DSN";
 
 export function formatDoctor(checks: CheckResult[]): string {
   const icon = { ok: "PASS", warn: "WARN", fail: "FAIL" } as const;

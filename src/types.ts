@@ -460,6 +460,26 @@ export interface BraidConfig {
    */
   injectionScreen?: "off" | "flag";
   /**
+   * Crash reporting to a self-hosted uh-oh instance. **Off unless `dsn` is
+   * set** — there is no default endpoint, so a stock braid reports nowhere.
+   *
+   * Only an exception type, message, stack, and coarse tags are ever sent, and
+   * every free-text field is scrubbed for credentials and home-directory paths
+   * before it leaves the process (`src/telemetry/report.ts`). Prompt text,
+   * model output, file contents, and tool results are never collected.
+   *
+   * `BRAID_UH_OH_DSN` overrides `dsn`; `enabled: false` is a hard off that no
+   * env var can defeat.
+   */
+  errorReporting?: {
+    /** `http(s)://<publicKey>@<host>[:port]`. Absent = reporting off. */
+    dsn?: string;
+    /** Hard off, regardless of any DSN from config or env. Default true. */
+    enabled?: boolean;
+    /** Tags events for filtering in the dashboard. Default `"cli"`. */
+    environment?: string;
+  };
+  /**
    * Context-management tuning for the OpenRouter engine's compaction
    * (README "config-tunable"). All fields optional; each lands in the engine's
    * `ContextOptions`, where anything unset keeps the engine's own default.

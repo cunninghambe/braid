@@ -56,15 +56,56 @@ async function main(): Promise<number> {
   }
 }
 
-main()
-  .then((code) => {
+/**
+ * Wire crash reporting, if and only if a DSN is configured.
+ *
+ * Loading config can itself throw (that is one of the failures worth
+ * reporting), so this is wrapped: a broken config must still produce braid's
+ * normal error, never a crash inside the crash reporter. Errors thrown before
+ * this resolves are reported by the `.catch` below only if it won the race —
+ * which is the honest trade for not paying config-load latency on `--help`.
+ */
+async function initReporting(cwd: string): Promise<void> {
+  try {
+    const [{ loadConfig }, telemetry] = await Promise.all([
+      import("../config/load.js"),
+      import("../telemetry/report.js"),
+    ]);
+    const { config } = await loadConfig(cwd);
+    await telemetry.initErrorReporting(telemetry.resolveReporting(config, VERSION));
+  } catch {
+    // Reporting is never the reason braid fails to start.
+  }
+}
+
+async function cli(): Promise<number> {
+  const command = process.argv[2];
+  // `help` and `version` are pure and must stay instant; they also cannot fail
+  // in a way worth reporting, so they skip config load entirely.
+  if (command !== "--help" && command !== "-h" && command !== "--version" && command !== "-v") {
+    await initReporting(process.cwd());
+  }
+  return main();
+}
+
+cli()
+  .then(async (code) => {
     process.exitCode = code;
+    const { flushErrorReporting } = await import("../telemetry/report.js");
+    await flushErrorReporting();
   })
-  .catch((err: unknown) => {
+  .catch(async (err: unknown) => {
     const message = err instanceof Error ? err.message : String(err);
     process.stderr.write(`braid: ${message}\n`);
     if (process.env["BRAID_DEBUG"] && err instanceof Error && err.stack) {
       process.stderr.write(err.stack + "\n");
     }
     process.exitCode = 1;
+    try {
+      const { reportError, flushErrorReporting } = await import("../telemetry/report.js");
+      await reportError(err, { command: process.argv[2] ?? "run", braid: VERSION });
+      await flushErrorReporting();
+    } catch {
+      // The reporter must not replace braid's own error with one of its own.
+    }
   });

@@ -413,3 +413,54 @@ describe("context config (compaction tuning)", () => {
     expect(warnings).toEqual([]);
   });
 });
+
+describe("errorReporting config", () => {
+  it("is absent by default — a stock braid has no reporting destination", () => {
+    expect(defaultConfig.errorReporting).toBeUndefined();
+  });
+
+  it("accepts a well-formed dsn", async () => {
+    await writeFileEnsuringDir(
+      userConfigPath(),
+      `{ "errorReporting": { "dsn": "https://pub@crash.example.com:8300" } }`,
+    );
+    const { config, warnings } = await loadConfig(projectDir);
+    expect(config.errorReporting?.dsn).toBe("https://pub@crash.example.com:8300");
+    expect(warnings).toEqual([]);
+  });
+
+  it("warns and drops a dsn with no public key — it would ingest as nobody", async () => {
+    await writeFileEnsuringDir(
+      userConfigPath(),
+      `{ "errorReporting": { "dsn": "https://crash.example.com" } }`,
+    );
+    const { config, warnings } = await loadConfig(projectDir);
+    expect(config.errorReporting?.dsn).toBeUndefined();
+    expect(warnings.some((w) => w.startsWith("errorReporting.dsn"))).toBe(true);
+  });
+
+  it("warns and drops a non-url dsn rather than handing it to the client", async () => {
+    await writeFileEnsuringDir(userConfigPath(), `{ "errorReporting": { "dsn": "not-a-dsn" } }`);
+    const { config, warnings } = await loadConfig(projectDir);
+    expect(config.errorReporting?.dsn).toBeUndefined();
+    expect(warnings.some((w) => w.startsWith("errorReporting.dsn"))).toBe(true);
+  });
+
+  it("warns and drops a non-boolean enabled", async () => {
+    await writeFileEnsuringDir(
+      userConfigPath(),
+      `{ "errorReporting": { "dsn": "https://p@h", "enabled": "yes" } }`,
+    );
+    const { config, warnings } = await loadConfig(projectDir);
+    expect(config.errorReporting?.enabled).toBeUndefined();
+    expect(config.errorReporting?.dsn).toBe("https://p@h");
+    expect(warnings.some((w) => w.startsWith("errorReporting.enabled"))).toBe(true);
+  });
+
+  it("drops the whole block when it is not an object", async () => {
+    await writeFileEnsuringDir(userConfigPath(), `{ "errorReporting": "on" }`);
+    const { config, warnings } = await loadConfig(projectDir);
+    expect(config.errorReporting).toBeUndefined();
+    expect(warnings.some((w) => w.startsWith("errorReporting:"))).toBe(true);
+  });
+});

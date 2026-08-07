@@ -244,6 +244,35 @@ function validateConfig(config: BraidConfig, warnings: string[]): void {
     delete (config as Partial<BraidConfig>).injectionScreen;
   }
 
+  // errorReporting. warn-and-drop the whole block on a malformed dsn: the value
+  // becomes a network destination, and a half-understood one is worse than
+  // none. Dropping leaves reporting off, which is the safe direction.
+  const reporting = config.errorReporting;
+  if (reporting !== undefined) {
+    if (typeof reporting !== "object" || reporting === null || Array.isArray(reporting)) {
+      warnings.push(`errorReporting: expected an object, got ${JSON.stringify(reporting)}; ignoring`);
+      delete (config as Partial<BraidConfig>).errorReporting;
+    } else {
+      if (reporting.enabled !== undefined && typeof reporting.enabled !== "boolean") {
+        warnings.push(
+          `errorReporting.enabled: expected a boolean, got ${JSON.stringify(reporting.enabled)}; ignoring`,
+        );
+        delete reporting.enabled;
+      }
+      if (reporting.dsn !== undefined) {
+        const bad =
+          typeof reporting.dsn !== "string" || (reporting.dsn.trim() !== "" && !isDsn(reporting.dsn));
+        if (bad) {
+          warnings.push(
+            `errorReporting.dsn: expected http(s)://<publicKey>@<host>[:port], got ` +
+              `${JSON.stringify(reporting.dsn)}; ignoring (reporting stays off)`,
+          );
+          delete reporting.dsn;
+        }
+      }
+    }
+  }
+
   // Compaction tuning. Unlike the scalar checks above (which preserve the bad
   // value for `doctor` to report), a bad `context` value is forwarded straight
   // into the OpenRouter engine, so this level must warn AND drop the field —
@@ -275,5 +304,16 @@ function validateConfig(config: BraidConfig, warnings: string[]): void {
       warnings.push(`context.compactOnOverflow: expected a boolean, got ${JSON.stringify(context.compactOnOverflow)}; ignoring`);
       delete context.compactOnOverflow;
     }
+  }
+}
+
+/** A DSN carries the ingest key in the userinfo slot; a URL without one points
+ *  at a server that cannot attribute the event, so it is not a usable DSN. */
+function isDsn(value: string): boolean {
+  try {
+    const u = new URL(value);
+    return (u.protocol === "http:" || u.protocol === "https:") && u.username !== "";
+  } catch {
+    return false;
   }
 }
