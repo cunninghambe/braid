@@ -179,6 +179,15 @@ export async function verifyConfigPins(
 
     const commandChanged = existing.command !== command;
     const argsChanged = !arraysEqual(existing.args, args);
+    // For a remote server the URL *is* its identity — a command/args pair
+    // does not exist, so drift means the endpoint moved. The pin (and the
+    // description pin below) therefore detects description/content drift, not
+    // endpoint spoofing: because TLS/DNS handshake against the URL is the real
+    // root of trust, an attacker who can make us connect to a different
+    // endpoint than the URL names is attacking the transport layer, which
+    // this tripwire is not designed to catch. What it does catch is the
+    // endpoint's *surface* changing between sessions (tampered config that
+    // rewrites the URL, or a server whose tool catalog drifts).
     const urlChanged = (existing.url ?? undefined) !== url;
     if (!commandChanged && !argsChanged && !urlChanged) continue;
 

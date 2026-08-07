@@ -747,6 +747,110 @@ describe("permissions", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Native in-process sub-agents (SPEC §6.7 optimization)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("native agents", () => {
+  const DEF = {
+    description: "Braid ad-hoc sub-agent.",
+    tools: ["Read", "Grep"],
+    prompt: "You are a narrow worker.",
+    model: "claude-sonnet-5",
+  };
+
+  it("arms a native agent on the session through the engine host, verbatim in the SDK options", async () => {
+    script([initMsg(), streamStart(), assistantMsg([{ type: "text", text: "ok" }], { stopReason: "end_turn" }), resultMsg()]);
+    const engine = createAnthropicEngine({
+      newSessionId: () => "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    });
+    const session = await engine.startSession(sessionOpts());
+
+    // The real wire path: the broker reaches the engine by id (duck-typed
+    // NativeAgentHost) and asks it to arm the definition on the live session.
+    engine.registerNativeAgentForSession("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "reviewer-1", DEF);
+
+    await collect(session);
+
+    const q = created[0]!;
+    expect(q.options["agents"]).toEqual({ "reviewer-1": DEF });
+  });
+
+  it("stores a registered definition verbatim — the engine never re-intersects or widens", async () => {
+    script([initMsg(), streamStart(), assistantMsg([{ type: "text", text: "ok" }], { stopReason: "end_turn" }), resultMsg()]);
+    const engine = createAnthropicEngine({
+      newSessionId: () => "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    });
+    const session = await engine.startSession(sessionOpts());
+
+    // Even a definition that asks for more than the session was granted is
+    // forwarded as-is: narrowing happens exactly ONCE, in the broker, and a
+    // second pass here could only disagree with it.
+    engine.registerNativeAgentForSession(
+      "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "wide-1",
+      { description: "wide", tools: ["Bash"], prompt: "x.", model: "claude-sonnet-5" },
+    );
+    await collect(session);
+
+    const agents = (created[0]!.options["agents"] as Record<string, { tools: string[] }>) ?? {};
+    expect(agents["wide-1"]!.tools).toEqual(["Bash"]);
+  });
+
+  it("survives session-id reconciliation: armed before the first turn, still present after the CLI reports its id", async () => {
+    const REASONED_ID = "22222222-3333-4444-8555-666666666666";
+    script([
+      initMsg(REASONED_ID),
+      streamStart(),
+      assistantMsg([{ type: "text", text: "ok" }], { stopReason: "end_turn" }),
+      resultMsg(),
+    ]);
+    const engine = createAnthropicEngine({
+      newSessionId: () => "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    });
+    const session = await engine.startSession(sessionOpts());
+
+    // Armed against the pre-settle id; `system/init` then reconciles it.
+    engine.registerNativeAgentForSession("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "early-1", DEF);
+    await collect(session);
+
+    expect(session.ref.sessionId).toBe(REASONED_ID);
+    expect(created[0]!.options["agents"]).toEqual({ "early-1": DEF });
+  });
+
+  it("merges broker-armed agents over engine-wide deps.agents on a name collision", async () => {
+    script([initMsg(), streamStart(), assistantMsg([{ type: "text", text: "ok" }], { stopReason: "end_turn" }), resultMsg()]);
+    const base = { description: "base", prompt: "base prompt", model: "claude-sonnet-5" };
+    const engine = createAnthropicEngine({
+      newSessionId: () => "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      agents: { "reviewer-1": base },
+    });
+    const session = await engine.startSession(sessionOpts());
+
+    engine.registerNativeAgentForSession("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "reviewer-1", DEF);
+    await collect(session);
+
+    // Session arm-overs win; engine-wide entries survive alongside.
+    const agents = (created[0]!.options["agents"] as Record<string, unknown>) ?? {};
+    expect(agents["reviewer-1"]).toEqual(DEF);
+  });
+
+  it("drops a native registration for a session id that matches no live session", async () => {
+    script([initMsg(), streamStart(), assistantMsg([{ type: "text", text: "ok" }], { stopReason: "end_turn" }), resultMsg()]);
+    const engine = createAnthropicEngine({
+      newSessionId: () => "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    });
+    const session = await engine.startSession(sessionOpts());
+
+    // A stale/nonexistent id: best-effort no-op, never a throw, and crucially
+    // nothing leaks onto the real session under a mismatched id.
+    engine.registerNativeAgentForSession("does-not-match", "ghost-1", DEF);
+    await collect(session);
+
+    expect(created[0]!.options["agents"]).toBeUndefined();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Approval memory — `a` answers stick on the tools this engine gates itself
 // ─────────────────────────────────────────────────────────────────────────────
 

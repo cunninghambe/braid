@@ -13,6 +13,9 @@
  *    provider, pinning that a switch ends the current session and opens a
  *    fresh one on the requested model with the previous session carried
  *    forward as its `resumeFrom`.
+ *  - markdown rendering (SPEC S1): the hand-rolled renderer, construct by
+ *    construct, plus the TTY/non-TTY split — raw streaming on a pipe,
+ *    buffered-then-rendered segments on a terminal.
  */
 
 import { mkdtempSync, rmSync } from "node:fs";
@@ -29,7 +32,7 @@ import type { ModelRegistry } from "../models/registry.js";
 import type { EngineRegistry } from "../engines/index.js";
 import { createEvaluator } from "../permissions/evaluator.js";
 import { ToolContextStore, type Harness } from "./wire.js";
-import { createLineReader, resolveApproval, startRepl, type LineReader } from "./repl.js";
+import { createLineReader, renderMarkdown, resolveApproval, startRepl, type LineReader } from "./repl.js";
 
 const REQUEST: ApprovalRequest = {
   toolName: "Bash",
@@ -288,5 +291,242 @@ describe("/model coordinator switching", () => {
     expect(stderr).toContain('braid: unknown model "not-a-model"');
     expect(stderr).toContain("Available models: fable, flash");
     expect(calls).toHaveLength(1);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Markdown rendering — SPEC S1, the hand-rolled renderer
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("renderMarkdown", () => {
+  it("renders #-headings bold+underlined and strips the markers in plain text", () => {
+    const input = "# One\n## Two\n### Three\n###### Six";
+    const boldUnder = (s: string) => `\x1b[1m\x1b[4m${s}\x1b[0m`;
+    expect(renderMarkdown(input, { ansi: true })).toBe(
+      `${boldUnder("One")}\n${boldUnder("Two")}\n${boldUnder("Three")}\n${boldUnder("Six")}`,
+    );
+    expect(renderMarkdown(input, { ansi: false })).toBe("One\nTwo\nThree\nSix");
+  });
+
+  it("passes a hash with no following space through literally", () => {
+    expect(renderMarkdown("#NoSpace", { ansi: true })).toBe("#NoSpace");
+    expect(renderMarkdown("#", { ansi: true })).toBe("#");
+  });
+
+  it("renders **bold** and *italic*, collapsing to plain text without ANSI", () => {
+    const input = "a **bold** and an *italic* tail";
+    expect(renderMarkdown(input, { ansi: true })).toBe(
+      `a \x1b[1mbold\x1b[22m and an \x1b[3mitalic\x1b[22m tail`,
+    );
+    expect(renderMarkdown(input, { ansi: false })).toBe("a bold and an italic tail");
+  });
+
+  it("renders inline `code` with a distinct background", () => {
+    const input = "run `npm test` now";
+    expect(renderMarkdown(input, { ansi: true })).toBe(`run \x1b[48;5;236mnpm test\x1b[49m now`);
+    expect(renderMarkdown(input, { ansi: false })).toBe("run npm test now");
+  });
+
+  it("renders links as `label (url)` and url-only links as the bare url", () => {
+    expect(renderMarkdown("[docs](https://braid.dev)", { ansi: true })).toBe(
+      `\x1b[4mdocs\x1b[24m (https://braid.dev)`,
+    );
+    expect(renderMarkdown("[docs](https://braid.dev)", { ansi: false })).toBe("docs (https://braid.dev)");
+    expect(renderMarkdown("[https://braid.dev](https://braid.dev)", { ansi: false })).toBe(
+      "https://braid.dev",
+    );
+  });
+
+  it("renders fenced code blocks dimmed, verbatim, with no syntax highlighting", () => {
+    const input = "before\n```ts\nconst x = 1;\n**not styled**\n```\nafter";
+    expect(renderMarkdown(input, { ansi: true })).toBe(
+      "before\n" +
+        `\x1b[2mconst x = 1;\x1b[22m\n` +
+        `\x1b[2m**not styled**\x1b[22m\n` +
+        "after",
+    );
+    expect(renderMarkdown(input, { ansi: false })).toBe("before\nconst x = 1;\n**not styled**\nafter");
+  });
+
+  it("an unclosed fence cannot crash the renderer or eat content", () => {
+    const input = "```\nline one\nline two";
+    // Closes implicitly at end of input; both body lines survive.
+    expect(renderMarkdown(input, { ansi: true })).toBe(`\x1b[2mline one\x1b[22m\n\x1b[2mline two\x1b[22m`);
+    expect(renderMarkdown(input, { ansi: false })).toBe("line one\nline two");
+  });
+
+  it("keeps - and 1. list markers, preserving indentation", () => {
+    const input = "- one\n  - nested\n1. first\n2. second";
+    expect(renderMarkdown(input, { ansi: false })).toBe("- one\n  - nested\n1. first\n2. second");
+    // Markers are plain in ANSI mode too — the emphasis is in the content.
+    expect(renderMarkdown(input, { ansi: true })).toBe("- one\n  - nested\n1. first\n2. second");
+  });
+
+  it("dims > blockquotes", () => {
+    expect(renderMarkdown("> a quote", { ansi: true })).toBe(`\x1b[2m> a quote\x1b[22m`);
+    expect(renderMarkdown("> a quote", { ansi: false })).toBe("> a quote");
+  });
+
+  it("renders ---, *** and ___ horizontal rules", () => {
+    const rule = "─".repeat(40);
+    for (const marker of ["---", "***", "___"]) {
+      expect(renderMarkdown(marker, { ansi: true })).toBe(`\x1b[2m${rule}\x1b[0m`);
+      expect(renderMarkdown(marker, { ansi: false })).toBe(rule);
+    }
+  });
+
+  it("passes stray * and * markers through literally", () => {
+    expect(renderMarkdown("a * b", { ansi: true })).toBe("a * b");
+    expect(renderMarkdown("*", { ansi: true })).toBe("*");
+  });
+
+  it("emits ANSI only when stdout is a TTY; plain text otherwise (default detection)", () => {
+    const stdout = process.stdout as unknown as { isTTY?: boolean };
+    const original = stdout.isTTY;
+    try {
+      stdout.isTTY = true;
+      expect(renderMarkdown("# hi")).toContain("\x1b[1m");
+      stdout.isTTY = false;
+      expect(renderMarkdown("# hi")).not.toContain("\x1b[");
+    } finally {
+      stdout.isTTY = original;
+    }
+  });
+
+  it("renders huge input without crashing", () => {
+    const huge = "**x** and `c` and # h\n".repeat(10_000);
+    const out = renderMarkdown(huge, { ansi: true });
+    expect(out.length).toBeGreaterThan(huge.length);
+    expect(out).toContain("\x1b[1mx\x1b[22m");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Markdown turn flow — raw streaming off a TTY, buffered rendering on one
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** A session whose turn streams the given text deltas then a `done`. */
+function streamingSession(model: ResolvedModel, deltas: string[]): AgentSession {
+  return {
+    ref: { sessionId: `engine-${model.alias}`, projectHash: "proj" },
+    model,
+    send(): AsyncIterable<AgentEvent> {
+      return (async function* () {
+        for (const d of deltas) yield { type: "text_delta", text: d };
+        yield { type: "done", stopReason: "end_turn", text: "" };
+      })();
+    },
+    async interrupt() {},
+    async dispose() {},
+  };
+}
+
+describe("markdown turn flow", () => {
+  const PERMS = createEvaluator({ allow: [], deny: [], ask: [] });
+  let originalTTY: boolean | undefined;
+  let stderr = "";
+  let home: string;
+  let calls: SessionCall[];
+
+  /** Run one turn over piped stdin with `isTTY` as the reported stdout TTY. */
+  async function run(deltas: string[], tty: boolean): Promise<void> {
+    (process.stdout as unknown as { isTTY?: boolean }).isTTY = tty;
+    const input = new PassThrough();
+    input.write("go\n");
+    input.end();
+    await startRepl({
+      harness: fakeHarness(PERMS),
+      model: FABLE,
+      system: "You are the coordinator.",
+      permissions: PERMS,
+      cwd: "/repo",
+      sessionId: "S0",
+      projectHash: "proj",
+      home,
+      skills: [],
+      input,
+      startSession: async (m, resumeFrom) => {
+        calls.push({ model: m, resumeFrom });
+        return streamingSession(m, deltas);
+      },
+    });
+  }
+
+  beforeEach(() => {
+    wrote = "";
+    stderr = "";
+    calls = [];
+    home = mkdtempSync(join(tmpdir(), "braid-repl-"));
+    originalTTY = (process.stdout as unknown as { isTTY?: boolean }).isTTY;
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+      stderr += String(chunk);
+      return true;
+    });
+  });
+
+  afterEach(() => {
+    rmSync(home, { recursive: true, force: true });
+    (process.stdout as unknown as { isTTY?: boolean }).isTTY = originalTTY;
+  });
+
+  it("streams raw deltas on a non-TTY stdout — partial text appears, no ANSI", async () => {
+    await run(["# He", "llo **bold**", "```\ncode\n```"], false);
+
+    // The raw partial first delta is visible: nothing was buffered or rendered.
+    expect(wrote).toContain("# He");
+    expect(wrote).toContain("```\ncode\n```");
+    expect(wrote).not.toContain("\x1b[");
+  });
+
+  it("buffers and renders the whole segment at turn end on a TTY", async () => {
+    await run(["# He", "llo\n\n**bold**", "tail"], true);
+
+    // No raw markdown and no partial delta made it to the screen...
+    expect(wrote).not.toContain("# He");
+    expect(wrote).not.toContain("**bold**");
+    // ...only the formatted segment: bold+underline heading, bold span.
+    expect(wrote).toContain("\x1b[1m\x1b[4mHello\x1b[0m");
+    expect(wrote).toContain("\x1b[1mbold\x1b[22m");
+  });
+
+  it("flushes a formatted segment at a tool-call boundary, not just at turn end", async () => {
+    const session = {
+      ref: { sessionId: "engine-fable", projectHash: "proj" },
+      model: FABLE,
+      send(): AsyncIterable<AgentEvent> {
+        return (async function* () {
+          yield { type: "text_delta", text: "# One" };
+          yield { type: "tool_call", id: "t1", name: "Bash", input: { command: "echo hi" } };
+          yield { type: "text_delta", text: "# Two" };
+          yield { type: "done", stopReason: "end_turn", text: "" };
+        })();
+      },
+      async interrupt() {},
+      async dispose() {},
+    };
+    (process.stdout as unknown as { isTTY?: boolean }).isTTY = true;
+    const input = new PassThrough();
+    input.write("go\n");
+    input.end();
+    await startRepl({
+      harness: fakeHarness(PERMS),
+      model: FABLE,
+      system: "You are the coordinator.",
+      permissions: PERMS,
+      cwd: "/repo",
+      sessionId: "S0",
+      projectHash: "proj",
+      home,
+      skills: [],
+      input,
+      startSession: async (m, resumeFrom) => ({ ...session, ref: { ...session.ref }, model: m }),
+    });
+
+    // The pre-tool segment renders as a heading, and the final segment too;
+    // neither was streamed raw.
+    expect(wrote).toContain("\x1b[1m\x1b[4mOne\x1b[0m");
+    expect(wrote).toContain("\x1b[1m\x1b[4mTwo\x1b[0m");
+    expect(wrote).not.toContain("# One");
+    expect(wrote).not.toContain("# Two");
   });
 });

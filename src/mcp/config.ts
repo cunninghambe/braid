@@ -158,6 +158,18 @@ function normalizeEntry(
   const command = typeof entry.command === "string" ? entry.command : undefined;
   const url = typeof entry.url === "string" ? entry.url : undefined;
 
+  // A server is either stdio (we spawn a `command`) or remote (we talk to a
+  // `url`) — never both. Claude Code writes exactly one, so an entry carrying
+  // both is almost certainly a hand-edit mistake; silently preferring one over
+  // the other would mask it, so the whole entry is rejected with a clear error.
+  if (command !== undefined && url !== undefined) {
+    warnings.push(
+      `mcp: ${filePath} server "${name}" has both "command" and "url"; exactly ` +
+        `one is allowed (stdio uses "command", remote uses "url"); skipping`,
+    );
+    return undefined;
+  }
+
   // Accept type: "stdio" | "http" | "sse" verbatim; otherwise default to "stdio"
   // when a command is present and "http" when a url is present, per spec.
   let transport: McpServerConfig["transport"];
@@ -183,11 +195,27 @@ function normalizeEntry(
     return undefined;
   }
 
+  // Remote transports talk HTTP by definition; a url with any other scheme
+  // (ftp:, mailto:, a bare host with no scheme at all, ...) is a config bug we
+  // refuse to guess our way past. Limiting to http/https here also keeps the
+  // client's `new URL(...)` construction infallible at connect time.
+  if ((transport === "http" || transport === "sse") && url !== undefined) {
+    const scheme = urlScheme(url);
+    if (scheme !== "http" && scheme !== "https") {
+      warnings.push(
+        `mcp: ${filePath} server "${name}" has a url with an unsupported scheme ` +
+          `${scheme === undefined ? "(the url does not parse)" : `\`${scheme}\``} ` +
+          `(http/https only); skipping`,
+      );
+      return undefined;
+    }
+  }
+
   const args = Array.isArray(entry.args)
     ? entry.args.filter((a): a is string => typeof a === "string")
     : undefined;
   const env = isStringRecord(entry.env) ? entry.env : undefined;
-  const headers = isStringRecord(entry.headers) ? entry.headers : undefined;
+  const headers = resolveRemoteHeaders(entry.headers, name, filePath, warnings);
 
   const config: McpServerConfigResolved = { name, transport, source };
   if (command !== undefined) config.command = command;
@@ -218,6 +246,63 @@ function normalizeEntry(
 function isStringRecord(value: unknown): value is Record<string, string> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   return Object.values(value as Record<string, unknown>).every((v) => typeof v === "string");
+}
+
+/** The scheme of a url string if it parses, else undefined (malformed url). */
+function urlScheme(url: string): string | undefined {
+  try {
+    return new URL(url).protocol.replace(/:$/, "");
+  } catch {
+    return undefined;
+  }
+}
+
+/** Matches `${VAR_NAME}` tokens inside a header value. */
+const HEADER_ENV_REF = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+
+/**
+ * Expand `${ENV_VAR}` references inside a remote server's header values
+ * against the current process environment, supporting the pattern users
+ * hand-write into Claude Code config as `"Authorization": "Bearer
+ * ${ANTHROPIC_API_KEY}"`. (There is no stdio-env precedent to mirror here —
+ * stdio `env` is passed through verbatim to the spawned process, so the two
+ * are deliberately independent.)
+ *
+ * A header that references an unset/empty variable is dropped with a warning
+ * rather than sent literally as `${VAR}`: a secret header reaching the server
+ * as the literal template string would fail auth confusingly and look like a
+ * typo. The server entry itself is still loaded (degrade to warning, never
+ * crash) — just without that one header.
+ */
+function resolveRemoteHeaders(
+  raw: unknown,
+  name: string,
+  filePath: string,
+  warnings: string[],
+): Record<string, string> | undefined {
+  if (!isStringRecord(raw)) return undefined;
+  const resolved: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const missing = new Set<string>();
+    const expanded = value.replace(HEADER_ENV_REF, (_m, varName: string) => {
+      const envValue = process.env[varName];
+      if (envValue === undefined || envValue === "") {
+        missing.add(varName);
+        return value; // placeholder; the header is dropped below anyway
+      }
+      return envValue;
+    });
+    if (missing.size > 0) {
+      warnings.push(
+        `mcp: ${filePath} server "${name}" header "${key}" references one or more ` +
+          `environment variables that are not set (${[...missing].map((v) => `\${${v}}`).join(", ")}); ` +
+          `dropping that header (the server is still loaded)`,
+      );
+      continue;
+    }
+    resolved[key] = expanded;
+  }
+  return Object.keys(resolved).length > 0 ? resolved : undefined;
 }
 
 function errorMessage(err: unknown): string {

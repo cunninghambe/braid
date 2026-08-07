@@ -709,6 +709,18 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
           // Lest a child's registry entry outlive it: the store is keyed by
           // session id and the broker knows when each child settles.
           forgetDelegate: (id) => harness.contexts.forget(id),
+          // The native Claude→Claude route (SPEC §6.7 optimization): lets the
+          // broker arm an SDK agents definition on the PARENT Anthropic
+          // session, carrying exactly the broker's intersected grant, instead
+          // of starting a fresh child session. Only foreground Anthropic→
+          // Anthropic delegations with no budget slice or expect-schema take
+          // it; everything else uses the broker path unchanged.
+          nativeAgents: (sessionId, name, def) => {
+            const host = harness.engines.get("anthropic") as unknown as {
+              registerNativeAgentForSession?: (id: string, n: string, d: typeof def) => void;
+            };
+            host.registerNativeAgentForSession?.(sessionId, name, def);
+          },
         });
 
       return await startRepl({
@@ -832,6 +844,18 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
       // A child's store entry (broker registration, cached cwd, remembered
       // approvals) must not outlive the child; called the moment it settles.
       forgetDelegate: (id) => harness.contexts.forget(id),
+      // The native Claude→Claude route (SPEC §6.7 optimization): lets the
+      // broker arm an SDK agents definition on the PARENT Anthropic
+      // session, carrying exactly the broker's intersected grant, instead
+      // of starting a fresh child session. Only foreground Anthropic→
+      // Anthropic delegations with no budget slice or expect-schema take
+      // it; everything else uses the broker path unchanged.
+      nativeAgents: (sessionId, name, def) => {
+        const host = harness.engines.get("anthropic") as unknown as {
+          registerNativeAgentForSession?: (id: string, n: string, d: typeof def) => void;
+        };
+        host.registerNativeAgentForSession?.(sessionId, name, def);
+      },
     });
 
     // Attach the broker under the ENGINE's session id, not braid's: tool

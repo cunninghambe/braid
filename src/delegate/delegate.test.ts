@@ -19,6 +19,7 @@ import {
   type BrokeredDelegateRequest,
   type BrokerDeps,
 } from "./index.js";
+import { shouldTakeNativePath, type NativeAgentHook } from "./broker.js";
 import { defaultConfig } from "../config/defaults.js";
 import { createRunTool, ToolContextStore } from "../cli/wire.js";
 import { createEvaluator } from "../permissions/evaluator.js";
@@ -219,6 +220,8 @@ interface DepsOverrides {
   attachDelegate?: (sessionId: string, delegate: DelegateFn) => void;
   /** Records the completed child ids the broker retires from the store. */
   forgetDelegate?: (sessionId: string) => void;
+  /** Records native SDK sub-agent definitions armed for the parent session. */
+  nativeAgents?: NativeAgentHook;
 }
 
 function makeDeps(o: DepsOverrides = {}): BrokerDeps {
@@ -255,6 +258,7 @@ function makeDeps(o: DepsOverrides = {}): BrokerDeps {
   if (o.onUsage) deps.onUsage = o.onUsage;
   if (o.attachDelegate) deps.attachDelegate = o.attachDelegate;
   if (o.forgetDelegate) deps.forgetDelegate = o.forgetDelegate;
+  if (o.nativeAgents) deps.nativeAgents = o.nativeAgents;
   return deps;
 }
 
@@ -1318,6 +1322,172 @@ describe("structured output", () => {
     expect(result.ok).toBe(false);
     expect(result.error?.code).toBe("refusal");
     expect(anthropic.sends).toHaveLength(1);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Native in-process agents (SPEC §6.7 optimization)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("native agents route", () => {
+  it("takes the native path for a Claude→Claude delegation, arming the SDK agent with the identical intersected grant", async () => {
+    const registered: Array<{ sessionId: string; name: string; def: unknown }> = [];
+    const anthropic = new FakeEngine("anthropic");
+    const broker = createBroker(
+      makeDeps({
+        engines: [new FakeEngine("openrouter"), anthropic],
+        agents: [agentDef({ name: "sonnet-worker", model: "inherit", tools: ["Read", "Grep", "Write", "Bash"] })],
+        nativeAgents: (sessionId, name, def) => void registered.push({ sessionId, name, def }),
+      }),
+    );
+
+    const result = await broker.delegate({ agent: "sonnet-worker", prompt: "do it" });
+
+    // Native: no child session was started, and the coordinator got an in-band
+    // note naming the in-process agent rather than a child result.
+    expect(anthropic.starts).toHaveLength(0);
+    expect(result.ok).toBe(true);
+    expect(result.note).toContain("delegated natively");
+    expect(result.note).toContain("sonnet-worker-1");
+
+    // The SDK agent definition carries EXACTLY the broker's intersection: the
+    // agent asked for Bash, which the parent was never granted, so it is silent
+    // (never wider), and the retained names match the broker's own list.
+    expect(registered).toHaveLength(1);
+    const entry = registered[0]!;
+    expect(entry.sessionId).toBe("parent-1");
+    expect(entry.name).toBe("sonnet-worker-1");
+    const def = entry.def as { tools: string[]; model: string; prompt: string; description: string };
+    expect(def.tools).toEqual(["Read", "Grep", "Write"]);
+    expect(def.model).toBe("claude-fable-5");
+    // Same system prompt the broker would assemble for the child: the agent's
+    // file body under the broker's AGENT DEFINITION slot.
+    expect(def.prompt).toContain("You perform mechanical refactors exactly as instructed.");
+    expect(def.prompt).toContain("AGENT DEFINITION");
+  });
+
+  it("keeps cross-engine delegations on the broker path — nothing native is armed", async () => {
+    const registered: Array<{ sessionId: string; name: string; def: unknown }> = [];
+    const openrouter = new FakeEngine("openrouter", { flash: { turns: [[done("did the work")]] } });
+    const anthropic = new FakeEngine("anthropic");
+    const broker = createBroker(
+      makeDeps({
+        engines: [openrouter, anthropic],
+        agents: [agentDef()], // bulk-refactor runs on flash (openrouter)
+        nativeAgents: (sessionId, name, def) => void registered.push({ sessionId, name, def }),
+      }),
+    );
+
+    const result = await broker.delegate({ agent: "bulk-refactor", prompt: "x" });
+
+    expect(registered).toHaveLength(0);
+    expect(openrouter.starts).toHaveLength(1);
+    expect(result.ok).toBe(true);
+    expect(result.result).toBe("did the work");
+    expect(result.note).toBeUndefined();
+  });
+
+  it("keeps background Claude→Claude delegations on the broker path", async () => {
+    const registered: Array<{ sessionId: string; name: string; def: unknown }> = [];
+    const anthropic = new FakeEngine("anthropic", { sonnet: { turns: [[done("bg done")]] } });
+    const broker = createBroker(
+      makeDeps({
+        engines: [new FakeEngine("openrouter"), anthropic],
+        nativeAgents: (sessionId, name, def) => void registered.push({ sessionId, name, def }),
+        newTaskId: () => "task-1",
+      }),
+    );
+
+    const result = await broker.delegate({ model: "sonnet", prompt: "burst", background: true });
+
+    expect(registered).toHaveLength(0);
+    await broker.awaitTask("task-1");
+    expect(anthropic.starts).toHaveLength(1);
+    expect(result.ok).toBe(true);
+  });
+
+  it("keeps the broker path when the parent is not an Anthropic session", async () => {
+    const registered: Array<{ sessionId: string; name: string; def: unknown }> = [];
+    const anthropic = new FakeEngine("anthropic", { sonnet: { turns: [[done("from sonnet")]] } });
+    const broker = createBroker(
+      makeDeps({
+        engines: [new FakeEngine("openrouter"), anthropic],
+        parentModel: KIMI, // openrouter coordinator
+        nativeAgents: (sessionId, name, def) => void registered.push({ sessionId, name, def }),
+      }),
+    );
+
+    const result = await broker.delegate({ model: "sonnet", prompt: "x" });
+
+    expect(registered).toHaveLength(0);
+    expect(anthropic.starts).toHaveLength(1);
+    expect(result.result).toBe("from sonnet");
+  });
+
+  it("does not take the native path when no native-route host is present (default wiring)", async () => {
+    // No nativeAgents dep, and FakeEngine has no NativeAgentHost surface — the
+    // broker must fall back to spawning, exactly today's behaviour.
+    const anthropic = new FakeEngine("anthropic", { fable: { turns: [[done("broker done")]] } });
+    const broker = createBroker(
+      makeDeps({
+        engines: [new FakeEngine("openrouter"), anthropic],
+        agents: [agentDef({ name: "sonnet-worker", model: "inherit", tools: ["Read"] })],
+      }),
+    );
+
+    const result = await broker.delegate({ agent: "sonnet-worker", prompt: "x" });
+
+    expect(result.ok).toBe(true);
+    expect(anthropic.starts).toHaveLength(1);
+    expect(result.result).toBe("broker done");
+  });
+
+  it("gives each native registration a unique name so grants never merge", async () => {
+    const registered: Array<{ name: string; def: unknown }> = [];
+    const anthropic = new FakeEngine("anthropic");
+    const broker = createBroker(
+      makeDeps({
+        engines: [new FakeEngine("openrouter"), anthropic],
+        nativeAgents: (sessionId, name, def) => void registered.push({ name, def }),
+      }),
+    );
+
+    // Two requests with different grants must land on two agents, not merge.
+    await broker.delegate({ model: "sonnet", prompt: "one", tools: ["Read"] });
+    await broker.delegate({ model: "sonnet", prompt: "two", tools: ["Read", "Grep"] });
+
+    expect(registered.map((r) => r.name)).toEqual(["sonnet-1", "sonnet-2"]);
+    expect((registered[0]!.def as { tools: string[] }).tools).toEqual(["Read"]);
+    expect((registered[1]!.def as { tools: string[] }).tools).toEqual(["Read", "Grep"]);
+  });
+
+  it("routes the software-budget slice case to the broker path (the SDK knows nothing about budgets)", () => {
+    // A slice for a C→C child is unreachable on today's broker semantics
+    // (subscription work is flat-rate, so `spawn` never carves one), so the
+    // guard is tested on the pure eligibility predicate: when a slice IS
+    // active the native route is off, exactly as the spec's fallback demands.
+    const eligible = shouldTakeNativePath({
+      parentEngine: "anthropic",
+      childEngine: "anthropic",
+      sliceActive: true,
+    });
+    expect(eligible).toBe(false);
+    // And the same predicate keeps the native route on for the clean case.
+    expect(
+      shouldTakeNativePath({ parentEngine: "anthropic", childEngine: "anthropic" }),
+    ).toBe(true);
+    expect(
+      shouldTakeNativePath({ parentEngine: "anthropic", childEngine: "openrouter" }),
+    ).toBe(false);
+    expect(
+      shouldTakeNativePath({ parentEngine: "openrouter", childEngine: "anthropic" }),
+    ).toBe(false);
+    expect(
+      shouldTakeNativePath({ parentEngine: "anthropic", childEngine: "anthropic", background: true }),
+    ).toBe(false);
+    expect(
+      shouldTakeNativePath({ parentEngine: "anthropic", childEngine: "anthropic", expect: true }),
+    ).toBe(false);
   });
 });
 

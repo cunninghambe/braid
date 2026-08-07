@@ -26,6 +26,10 @@
 
 import { assembleContext, type AssembleInput } from "../context/assemble.js";
 import type { EnvInfo } from "../context/knowledge.js";
+// Type-only, erased at compile time: the broker never loads the SDK bundle. It
+// just wants the shape of the `agents` option so a native sub-agent definition
+// carries exactly the broker's narrowing (SPEC §6.7 optimization).
+import type { AgentDefinition as SdkAgentDefinition } from "@anthropic-ai/claude-agent-sdk";
 import type { EngineRegistry } from "../engines/index.js";
 import type { ModelRegistry } from "../models/registry.js";
 import { writeSessionHeader, type WriteSessionHeaderOpts } from "../session/store.js";
@@ -38,6 +42,7 @@ import type {
   DelegateRequest,
   DelegateResult,
   Engine,
+  EngineId,
   HarnessError,
   JsonSchema,
   PermissionEvaluator,
@@ -72,6 +77,57 @@ export interface BrokeredDelegateRequest extends DelegateRequest {
 
 /** One model's share of a delegation's spend (see `DelegateResult.perModelUsage`). */
 export type ModelUsageEntry = NonNullable<DelegateResult["perModelUsage"]>[number];
+
+/**
+ * Registers a native SDK sub-agent definition with a session (SPEC §6.7
+ * "Optimization (not yet built)").
+ *
+ * The SDK's `Options.agents` is a `Record<name, AgentDefinition>` the parent
+ * Anthropic session passes to the CLI, whose in-process `Task` tool can then
+ * run the named agent without a brand-new child session — the "native"
+ * short-circuit that replaces the broker round-trip for Claude→Claude work.
+ * The definition must carry EXACTLY the broker's intersected tool grant, the
+ * broker-assembled system prompt, and the resolved model id, so a child that
+ * never passes through the broker still cannot be handed more than its parent.
+ */
+export type NativeAgentHook = (sessionId: string, name: string, def: SdkAgentDefinition) => void;
+
+/**
+ * Decide whether a delegation may take the native in-process route instead of
+ * the broker's full child-session round-trip.
+ *
+ * Correctness invariants outrank the optimization: every case the SDK's
+ * `agents` mechanism cannot express (or that the broker owns and the SDK knows
+ * nothing about) forces the broker path, stated one reason per clause. The one
+ * asymmetry worth noting: for a genuine Claude→Claude child the broker never
+ * carves a budget slice anyway (subscription work is flat-rate, §6.9), so the
+ * `sliceActive` guard is belt-and-braces against future changes, not a live
+ * gate on today's semantics.
+ */
+export interface NativeEligibilityInput {
+  /** Engine the delegating session runs on. */
+  parentEngine: EngineId;
+  /** Engine the requested child would run on. */
+  childEngine: EngineId;
+  background?: boolean;
+  expect?: boolean;
+  sliceActive?: boolean;
+}
+
+export function shouldTakeNativePath(input: NativeEligibilityInput): boolean {
+  // Cross-engine (either direction): the in-process agents mechanism only
+  // exists within one Anthropic CLI, so everything else stays on the broker.
+  if (input.parentEngine !== "anthropic" || input.childEngine !== "anthropic") return false;
+  // Background: the broker owns the task-id / redeem surface that background
+  // children hang off; the SDK's `background` flag has no redeemer here.
+  if (input.background === true) return false;
+  // `expect`: the one-corrective-retry schema loop lives in the broker and has
+  // no SDK-side counterpart on an in-process agent.
+  if (input.expect === true) return false;
+  // Budget slicing is broker-owned; the SDK cannot account a sliced child.
+  if (input.sliceActive === true) return false;
+  return true;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -161,6 +217,26 @@ export interface BrokerDeps {
    * is one level deep no matter what `delegation.maxDepth` says.
    */
   attachDelegate?: (sessionId: string, delegate: DelegateFn) => void;
+  /**
+   * Destination for native in-process sub-agent definitions (SPEC §6.7
+   * "Optimization (not yet built)").
+   *
+   * A Claude→Claude foreground delegation with no budget slice (and no
+   * `expect`) takes the native route: the broker registers an SDK agent whose
+   * tools are EXACTLY the broker's intersection, whose prompt is the
+   * broker-assembled system, and whose model is the resolved id, so the SDK
+   * can run the child in-process via its own `Task` tool instead of a fresh
+   * child session. The hook must forward to the PARENT Anthropic session —
+   * say, `session.registerNativeAgent` — keyed by that session's id.
+   *
+   * ABSENT MEANS BROKER-ONLY, and that is the deliberate default. Making the
+   * native route unconditional would silently drop refusal/expect/background
+   * handling (an in-process agent never runs through the broker, so a refusal
+   * would never surface to the re-route guidance, §6.7), which is why the
+   * route is opted into by the composition root exactly like `attachDelegate`:
+   * the mechanism lives here, the wiring lives with whoever owns the sessions.
+   */
+  nativeAgents?: NativeAgentHook;
   /**
    * Retire a completed child's context from the tool-context registry, keyed
    * by that child's session id.
@@ -272,6 +348,8 @@ type Planned = { kind: "spawn"; plan: SpawnPlan } | { kind: "reject"; result: De
 /** State carried across a metered fallback's second attempt. */
 interface SpawnOpts {
   allowFallback: boolean;
+  /** True for a `background: true` child; keeps it off the native route (§6.7). */
+  background?: boolean;
   carriedUsage?: TurnUsage;
   carriedNote?: string;
   /** Spend of the models that already ran, kept unmerged for attribution. */
@@ -288,8 +366,26 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
   const fraction = normalizeFraction(deps.childBudgetFraction);
   const writeHeader = deps.writeChildHeader ?? writeSessionHeader;
 
+  // The native-route destination. Deliberately opt-in: absent the `nativeAgents`
+  // hook the broker path is the only path (see the dep's why-comment) — nothing
+  // is auto-detected, so a session that never opted in cannot silently start
+  // skipping the refusal/expect/background machinery.
+  const nativeHook = deps.nativeAgents;
+  const nativeEligible = parent.model.engine === "anthropic" && nativeHook !== undefined;
+
   let taskSeq = 0;
   const nextTaskId = deps.newTaskId ?? ((): string => `task-${++taskSeq}`);
+
+  // Each native registration gets its own monotonic suffix so two requests can
+  // never collide on one agent name and thereby WIDEN an earlier grant — a
+  // narrower first request followed by a wider second one must stay two
+  // separate, individually-narrowed agents (the narrowing invariant).
+  let nativeSeq = 0;
+  const nextNativeName = (base: string): string => {
+    const safe = base.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40) || "braid-agent";
+    nativeSeq += 1;
+    return `${safe}-${nativeSeq}`;
+  };
 
   // ── resolution ────────────────────────────────────────────────────────────
 
@@ -527,6 +623,55 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
     const toolSet = new Set(p.toolNames);
     const childTools = parent.tools.filter((t) => toolSet.has(t.name));
     const childPermissions = parent.permissions.intersect(p.toolNames);
+
+    // ── native route (SPEC §6.7 optimization) ────────────────────────────────
+    //
+    // A Claude→Claude foreground delegation with no budget slice runs the child
+    // IN-PROCESS on the parent's own CLI instead of a fresh child session: the
+    // broker arms an SDK `agents` definition on the parent session and hands the
+    // coordinator a note to invoke it there. The definition carries EXACTLY the
+    // broker's intersected `p.toolNames` (never wider), the assembled `system`,
+    // and the resolved model id — so the narrowing invariant holds atomically on
+    // this path. Everything that cannot be expressed this way falls through to
+    // the broker path below (each reason named in `shouldTakeNativePath`), and
+    // every pre-spawn guard (pool, depth cap, budget slice, confirmAboveUsd) has
+    // already run above, so the two routes refuse with identical results.
+    if (nativeEligible && shouldTakeNativePath({
+      parentEngine: parent.model.engine,
+      childEngine: p.model.engine,
+      background: opts.background,
+      expect: p.expect !== undefined,
+      sliceActive: slice !== undefined,
+    })) {
+      const name = nextNativeName(p.label);
+      const definition: SdkAgentDefinition = {
+        description: p.agentName
+          ? `Braid agent "${p.agentName}", narrowed to this delegation's grant by the broker.`
+          : `Braid ad-hoc sub-agent on ${p.model.id}, narrowed by the broker.`,
+        tools: [...p.toolNames],
+        prompt: system,
+        model: p.model.id,
+      };
+      nativeHook(parent.ref.sessionId, name, definition);
+      return withPerModel(
+        {
+          ok: true,
+          result: "",
+          model: p.model.alias,
+          usage: opts.carriedUsage ?? zeroUsage(),
+          sessionRef: childRef(undefined, p.spawnedBy),
+          note:
+            `delegated natively: no child session was started; instead the sub-agent ` +
+            `"${name}" is armed in-process on this session's SDK agents (model ${p.model.id}, ` +
+            `tools exactly [${p.toolNames.join(", ")}]) with the broker's assembled system prompt. ` +
+            `A child spawned that way can only ever hold this intersected grant — never wider. ` +
+            `Complete the task by invoking it in-process via the CLI's native Task tool. ` +
+            `(This route is only taken for foreground Anthropic→Anthropic work with no budget slice ` +
+            `or expect-schema; everything else — cross-engine, background, budgets — uses the broker path.)`,
+        },
+        [],
+      );
+    }
 
     let run: ChildRun;
     try {
@@ -998,7 +1143,7 @@ export function createBroker(deps: BrokerDeps): DelegateBroker {
         const promise = (async (): Promise<DelegateResult> => {
           const release = await semaphore.acquire();
           try {
-            const settled = await spawn(p, { allowFallback: true });
+            const settled = await spawn(p, { allowFallback: true, background: true });
             // The settled result is retrieved by task id; carrying the id back
             // keeps it self-identifying for a caller holding several at once.
             settled.taskId = id;
