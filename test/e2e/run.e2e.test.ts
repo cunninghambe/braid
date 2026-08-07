@@ -82,8 +82,10 @@ describe("headless run: tool call -> tool result -> final answer", () => {
     // ── the user-visible answer ──────────────────────────────────────────────
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("ANSWER: HELLO-FROM-E2E");
-    // Tool activity is announced on stderr so stdout stays the answer.
-    expect(result.stderr).toContain("· Read");
+    // Tool activity is announced on stderr so stdout stays the answer — the
+    // call line names its arguments, the result collapses to a preview line.
+    expect(result.stderr).toContain(`● Read(file_path: ${markerPath})`);
+    expect(result.stderr).toContain("⎿ ");
     expect(result.stderr).toContain("end_turn");
 
     // ── what actually went over the wire ─────────────────────────────────────

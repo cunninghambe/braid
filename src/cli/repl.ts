@@ -120,6 +120,7 @@ const HELP_TEXT = `Slash commands:
   /skills          List discovered skills
   /model           Show current model; /model <alias> switches (new session)
   /resume          List recent sessions for this project
+  /last            Expand the full output of the most recent tool result
 
 Ctrl-C during a reply interrupts that turn and returns to the prompt.
 Ctrl-C at an empty prompt, or Ctrl-D, exits.
@@ -158,13 +159,21 @@ function formatSkillsList(skills: SkillMeta[]): string {
   return lines.join("\n") + "\n";
 }
 
-/** Mirrors cmdRun's non-`end_turn` handling: name what happened rather than silently reprompting. */
-function describeStopReason(reason: StopReason): string | undefined {
+/**
+ * Mirrors cmdRun's non-`end_turn` handling: name what happened rather than
+ * silently reprompting. Exhaustive over `StopReason` on purpose — a member
+ * with no case here reads to the human as a turn that simply stopped for no
+ * reason, which is the single most confusing thing this line can do, so every
+ * member the union gains must gain a sentence here too.
+ */
+export function describeStopReason(reason: StopReason): string | undefined {
   switch (reason) {
     case "end_turn":
       return undefined;
     case "max_tokens":
       return "stopped: hit the model's max output tokens for this turn.";
+    case "max_turns":
+      return "stopped: hit the configured turn cap for this session.";
     case "interrupted":
       return "stopped: interrupted.";
     case "budget_exhausted":
@@ -176,16 +185,47 @@ function describeStopReason(reason: StopReason): string | undefined {
   }
 }
 
-function formatStatusLine(
+/**
+ * The dimmed status line printed after every turn. Three shapes:
+ *
+ *   `[fable · 812 in / 64 out · subscription]`
+ *   `[flash · 100 in / 50 out · $0.0042 · $0.43/$5.00 session · $2.10/$20.00 today]`
+ *   `[flash · 100 in / 50 out · $0.0042]`
+ *
+ * The two segments are independent, and each has to be able to be absent:
+ *
+ *  - The **budget segment renders only when a budget snapshot exists.** A REPL
+ *    captures its `SessionBudget` once at startup, from the model it opened
+ *    on, so a session started on an Anthropic model and then moved to a
+ *    metered one with `/model` runs metered turns with no budget object at
+ *    all. Rendering `formatBudgetLine(undefined)` unconditionally printed
+ *    `subscription` for those turns — directly contradicting the dollar figure
+ *    sitting next to it in the same line.
+ *  - The word **`subscription` appears only when no cost was seen AND no
+ *    budget exists**, i.e. only for a turn that really was flat-rate. It is
+ *    then the whole of the money portion of the line, so it prints exactly
+ *    once; the earlier code printed it twice (once as the cost segment, once
+ *    as the budget segment), which reads as a bug — two segments claiming to
+ *    carry different information but saying the same word.
+ *
+ * On a genuinely metered turn with a budget both segments stay: they carry
+ * different information — what THIS turn cost vs. how much of the cap remains.
+ */
+export function formatStatusLine(
   model: ResolvedModel,
   totals: TurnUsage,
   sawCost: boolean,
   budget: SessionBudget | undefined,
 ): string {
   const cached = totals.tokensCached > 0 ? ` · ${totals.tokensCached} cached` : "";
-  const cost = sawCost ? `$${(totals.costUsd ?? 0).toFixed(4)}` : "subscription";
-  const budgetLine = formatBudgetLine(budgetSnapshotFromBudget(budget));
-  return `[${model.alias} · ${totals.tokensIn} in / ${totals.tokensOut} out${cached} · ${cost} · ${budgetLine}]`;
+  const cost = sawCost ? ` · $${(totals.costUsd ?? 0).toFixed(4)}` : "";
+  const snapshot = budgetSnapshotFromBudget(budget);
+  const budgetPart = snapshot
+    ? ` · ${formatBudgetLine(snapshot)}`
+    : sawCost
+      ? ""
+      : ` · ${formatBudgetLine(undefined)}`;
+  return `[${model.alias} · ${totals.tokensIn} in / ${totals.tokensOut} out${cached}${cost}${budgetPart}]`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -268,6 +308,14 @@ const MD_CODE_BG = "\x1b[48;5;236m";
 const MD_RESET_EM = "\x1b[22m";
 const MD_RESET_UNDERLINE = "\x1b[24m";
 const MD_RESET_BG = "\x1b[49m";
+
+/** Foreground colors for the REPL chrome: user input and tool calls are cyan,
+ *  harness notices yellow, errors red — so the three voices in a session (the
+ *  human, the model, braid itself) stop reading identically in scrollback. */
+const FG_CYAN = "\x1b[36m";
+const FG_YELLOW = "\x1b[33m";
+const FG_RED = "\x1b[31m";
+const FG_RESET = "\x1b[39m";
 
 /**
  * A complete line of heading: one to six `#`, then whitespace, then text.
@@ -402,6 +450,395 @@ export function renderMarkdown(text: string, options: RenderMarkdownOptions = {}
   }
 
   return out.join("\n");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tool-call display (SPEC §6.11: "tool-call lines with collapsed results")
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Per-argument budget in a tool-call line. */
+const TOOL_ARG_MAX_CHARS = 80;
+/** Cap on the joined argument list, so a Write with a 4KB body stays one line. */
+const TOOL_ARGS_MAX_CHARS = 200;
+/** Preview budget for the collapsed first line of a tool result. */
+const TOOL_RESULT_MAX_CHARS = 160;
+
+/**
+ * Compact one-line summary of a tool call's arguments — `key: value` pairs,
+ * each truncated per `renderApprovalValue` (which never emits a newline: long
+ * and multi-line strings collapse to a quoted excerpt plus their real size).
+ */
+function formatToolArgs(input: unknown): string {
+  if (input === undefined || input === null) return "";
+  if (typeof input !== "object") return renderApprovalValue(input, TOOL_ARG_MAX_CHARS);
+  const joined = Object.entries(input as Record<string, unknown>)
+    .map(([k, v]) => `${k}: ${renderApprovalValue(v, TOOL_ARG_MAX_CHARS)}`)
+    .join(", ");
+  return joined.length <= TOOL_ARGS_MAX_CHARS ? joined : `${joined.slice(0, TOOL_ARGS_MAX_CHARS)}…`;
+}
+
+/**
+ * The line announcing a tool call: `● Bash(command: echo hi)`. The old display
+ * was `· Bash` — the name alone, which made every call look the same and left
+ * the human guessing what the model was actually doing. The arguments are the
+ * information; the marker and bold name are what make the line scannable as
+ * "the model did something" rather than model prose.
+ */
+export function formatToolCallLine(name: string, input: unknown, ansi: boolean): string {
+  const args = formatToolArgs(input);
+  if (!ansi) return `● ${name}(${args})`;
+  return `${FG_CYAN}●${FG_RESET} ${MD_BOLD}${name}${MD_RESET_EM}(${args})`;
+}
+
+/**
+ * The collapsed result line under a tool call: first non-empty line of output
+ * plus a count of what was folded away, e.g. `  ⎿ src/cli/repl.ts (+41 more
+ * lines)`. Dimmed — it is context, not content; red with an `error:` prefix
+ * when the tool failed, because a failed call the model routes around is
+ * exactly the kind of thing a human wants to notice in scrollback.
+ *
+ * `name` disambiguates a result that does NOT sit directly under its own call
+ * line. Anthropic emits every `tool_call` of one assistant message before any
+ * of their results, so a parallel batch renders as N call lines followed by N
+ * `⎿` lines — and with the indentation implying "this belongs to the line
+ * above", every result but one is attached to the wrong call. Naming the tool
+ * (`  ⎿ Read: first line (+2 more lines)`) is the minimum that makes the
+ * pairing recoverable without a cursor-addressable TUI. Omitted — the serial
+ * case, where the call line IS directly above — the output is byte-identical
+ * to what it has always been, because there the name would be noise repeating
+ * the line above it.
+ */
+export function formatToolResultLine(
+  output: string,
+  isError: boolean,
+  ansi: boolean,
+  name?: string,
+): string {
+  const lines = output.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const first = lines[0]?.trim() ?? "";
+  const preview = first.length > TOOL_RESULT_MAX_CHARS ? `${first.slice(0, TOOL_RESULT_MAX_CHARS)}…` : first;
+  const rest = lines.length - 1;
+  const summary =
+    preview.length === 0
+      ? "(no output)"
+      : rest > 0
+        ? `${preview} (+${rest} more line${rest === 1 ? "" : "s"})`
+        : preview;
+  const label = name !== undefined && name.length > 0 ? `${name}: ` : "";
+  const body = `  ⎿ ${label}${isError ? "error: " : ""}${summary}`;
+  if (!ansi) return body;
+  return isError ? `${FG_RED}${body}${FG_RESET}` : `${MD_DIM}${body}${MD_RESET_EM}`;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Thinking display — extended-thinking deltas as a labelled, dimmed run
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Marker for the header that opens a run of model thinking. `✱` rather than
+ * the `●` of a tool call: thinking is not an action the harness took, and the
+ * two must not read alike three screens down in scrollback.
+ */
+const THINKING_HEADER_TEXT = "✱ thinking";
+
+/**
+ * The one-line header printed at the start of each contiguous run of
+ * `thinking_delta`s. Without it a run of dimmed prose is indistinguishable
+ * from a dimmed code fence or a dimmed blockquote — all three render as grey
+ * text, and the human has no way to tell "the model is reasoning" from "the
+ * model quoted something". Dim on a TTY only: chrome on a piped stderr must
+ * stay byte-clean, so the label survives as plain text there.
+ */
+export function formatThinkingHeader(ansi: boolean): string {
+  return ansi ? `${MD_DIM}${THINKING_HEADER_TEXT}${MD_RESET_EM}` : THINKING_HEADER_TEXT;
+}
+
+/**
+ * One streamed chunk of thinking. Each chunk is wrapped in its own dim/reset
+ * pair rather than opening dim once for the whole run, so any write that
+ * interleaves — an error, a notice, the process dying mid-run — cannot leave
+ * the terminal stuck in dim. Empty chunks render as nothing at all, so a
+ * provider that emits a zero-length delta does not litter the stream with a
+ * bare escape pair.
+ */
+export function formatThinkingText(text: string, ansi: boolean): string {
+  if (text.length === 0) return "";
+  return ansi ? `${MD_DIM}${text}${MD_RESET_EM}` : text;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Heartbeat — proof of life during the silent stretches of a turn
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Marker for the heartbeat frame. A third glyph, distinct from the `●` of a
+ * tool call and the `✱` of a thinking header: those two are records of
+ * something that happened and stay in scrollback, while the heartbeat is a
+ * transient that erases itself and must never be mistaken for either.
+ */
+const HEARTBEAT_MARKER = "✻";
+
+/** Redraw cadence. Roughly a second — fast enough to read as a live clock,
+ *  slow enough that a turn is not a stream of terminal writes. */
+const HEARTBEAT_INTERVAL_MS = 1000;
+
+/**
+ * Carriage return + "erase entire line" (CSI 2K): puts the cursor back at
+ * column 0 and blanks the row. Both halves matter — `\r` alone would leave the
+ * tail of a longer previous frame (`✻ 1m 05s` overwritten by `✻ 9s`) sitting
+ * on screen as garbage. This is the ONLY sequence the heartbeat emits besides
+ * the frame itself, and it is what makes "redraw in place" and "get out of the
+ * way of a real write" the same operation.
+ */
+const HEARTBEAT_ERASE = "\r\x1b[2K";
+
+/**
+ * The heartbeat's text for an elapsed duration: `✻ 0s`, `✻ 12s`, and from a
+ * minute on `✻ 1m 05s`.
+ *
+ * Seconds are zero-padded in the minutes form and not before it, so the field
+ * stops changing width once it is long enough to matter — a frame that
+ * shuffled between `✻ 1m 5s` and `✻ 1m 12s` would jitter under a fixed-width
+ * cursor. Minutes are not rolled up into hours: a turn measured in hours is a
+ * pathology the human should see stated plainly as `✻ 184m 12s`, not softened.
+ * Non-finite and negative inputs clamp to zero rather than rendering `NaN` —
+ * a clock that has gone wrong must not be what breaks the display.
+ */
+export function formatHeartbeatFrame(elapsedMs: number): string {
+  const safeMs = Number.isFinite(elapsedMs) ? elapsedMs : 0;
+  const total = Math.max(0, Math.floor(safeMs / 1000));
+  if (total < 60) return `${HEARTBEAT_MARKER} ${total}s`;
+  return `${HEARTBEAT_MARKER} ${Math.floor(total / 60)}m ${String(total % 60).padStart(2, "0")}s`;
+}
+
+/**
+ * What a timer handle has to offer the heartbeat. Node's `setInterval` returns
+ * a `Timeout`, which satisfies this structurally; a test double supplies the
+ * same shape without a real timer. `unref` is optional because a double has no
+ * event loop to detach from.
+ */
+export interface HeartbeatHandle {
+  unref?: () => void;
+}
+
+/**
+ * Whether the heartbeat may run at all, given what each standard stream is
+ * attached to.
+ *
+ * BOTH streams have to be terminals, even though every byte the heartbeat
+ * writes goes to stderr. `\r` and CSI 2K are cursor control, not text:
+ *
+ *  - stderr piped (`braid 2> log`) is the obvious half — the frames themselves
+ *    would land in the file as `\r\x1b[2K✻ 1s` noise. This is the case the
+ *    original `stdout.isTTY`-only gate got wrong: it armed the heartbeat off
+ *    the wrong stream entirely and filled the log.
+ *  - stdout piped is the subtler half. The heartbeat's whole contract is that
+ *    it owns the last line of the terminal and gets out of the way of the next
+ *    real write; when assistant text is going somewhere else, the frames are
+ *    erasing and redrawing over lines the heartbeat does not actually
+ *    coordinate with, so "the frame owns its line" stops being true.
+ *
+ * Kept as a pure function so the composed gate is testable without a terminal
+ * and cannot drift from the reasoning above.
+ */
+export function heartbeatEnabled(stdoutIsTty: boolean, stderrIsTty: boolean): boolean {
+  return stdoutIsTty && stderrIsTty;
+}
+
+export interface HeartbeatOptions {
+  /** The single gate on the whole feature — see `createHeartbeat`. */
+  tty: boolean;
+  /** Sink for frames and erases. Defaults to stderr (chrome, not content). */
+  write?: (chunk: string) => void;
+  /** Clock. Injectable so unit tests can assert exact frame text. */
+  now?: () => number;
+  intervalMs?: number;
+  setIntervalImpl?: (fn: () => void, ms: number) => HeartbeatHandle;
+  clearIntervalImpl?: (handle: HeartbeatHandle) => void;
+  /**
+   * Veto, consulted at every redraw: false means "the terminal's last line is
+   * not mine right now". A frame is not drawn, and any frame already on screen
+   * is erased, so the caller's line is left alone until it says otherwise.
+   *
+   * Needed because two things own the last line without the heartbeat ever
+   * being told, and a redraw destroys both — the erase blanks the row, and
+   * whatever was on it is simply gone:
+   *
+   *  - **A writer that stopped mid-line.** Thinking deltas stream raw and
+   *    almost never end on a newline, so between two deltas the cursor is
+   *    sitting in the middle of a line of reasoning that a redraw would wipe.
+   *  - **Type-ahead.** readline echoes keystrokes as the user types them even
+   *    when no prompt is outstanding, so a human who starts typing their next
+   *    message mid-turn has visible text on that row — and readline's buffer
+   *    still holds it, so Enter submits input they can no longer see.
+   *
+   * Absent, every redraw draws: a heartbeat with no competing writers has
+   * nothing to defer to.
+   */
+  shouldDraw?: () => boolean;
+}
+
+/**
+ * The turn-lifetime heartbeat. `start` at the top of a turn, `stop` at the
+ * bottom, `pause`/`resume` around anything that reads from the terminal, and
+ * `clear` before literally every other write.
+ */
+export interface Heartbeat {
+  /** Begin a turn: reset the elapsed clock and arm the redraw interval. */
+  start(): void;
+  /** Erase the frame currently on screen, if any. Idempotent and cheap. */
+  clear(): void;
+  /** Stop redrawing and erase, keeping the turn's elapsed clock running. */
+  pause(): void;
+  /** Undo a `pause` — no-op unless a turn is still active. */
+  resume(): void;
+  /** End the turn: disarm the interval and erase. */
+  stop(): void;
+}
+
+/**
+ * A one-line "this turn is still alive" indicator for a terminal.
+ *
+ * Exists because the REPL is silent for long stretches by design: assistant
+ * text is buffered until a segment boundary (see `flushTextSegment`) and a
+ * tool call produces nothing at all until it returns, so a working turn and a
+ * hung one look identical. The frame is the difference.
+ *
+ * Three constraints shape the whole design:
+ *
+ *  - **TTY only.** `\r` and CSI 2K are cursor control, not text; on a pipe
+ *    they are corruption of a stream something else is parsing. Off a TTY
+ *    `start` returns without arming anything, so not one frame, carriage
+ *    return, or erase sequence can ever be emitted — the gate is here rather
+ *    than at each write site so there is exactly one place to get it right.
+ *  - **The frame owns its line, and only until someone else needs it.** Every
+ *    real write during a turn calls `clear()` first (through `startRepl`'s
+ *    `writeOut`/`writeErr` wrappers), so output never lands appended to a
+ *    stale `✻ 12s`. Single-threaded JS makes this sufficient: the interval
+ *    callback cannot fire between a `clear()` and the write that follows it.
+ *    It is NOT sufficient for a line the heartbeat never wrote and no wrapper
+ *    ever saw — a writer parked mid-line, or the user's own type-ahead echo —
+ *    which is what `shouldDraw` exists to defend.
+ *  - **The process must still be able to exit.** The interval is `unref`'d on
+ *    arm and cleared on stop/pause, so a heartbeat can never be the reason
+ *    Node stays alive or a test hangs.
+ *
+ * No frame is drawn at `start` — the first one lands a full interval in. A
+ * turn that finishes in 200ms therefore prints nothing at all, which is the
+ * point: the heartbeat is for silence long enough to be worrying, not for
+ * every turn.
+ */
+export function createHeartbeat(options: HeartbeatOptions): Heartbeat {
+  const write = options.write ?? ((chunk: string) => void process.stderr.write(chunk));
+  const now = options.now ?? (() => Date.now());
+  const intervalMs = options.intervalMs ?? HEARTBEAT_INTERVAL_MS;
+  const setIntervalImpl =
+    options.setIntervalImpl ??
+    ((fn: () => void, ms: number): HeartbeatHandle => setInterval(fn, ms) as unknown as HeartbeatHandle);
+  const clearIntervalImpl =
+    options.clearIntervalImpl ??
+    ((handle: HeartbeatHandle): void => clearInterval(handle as unknown as NodeJS.Timeout));
+
+  /** The armed interval, or undefined when paused/stopped. */
+  let handle: HeartbeatHandle | undefined;
+  /** True between `start` and `stop`, across any number of pauses. */
+  let active = false;
+  /** True only while a frame is actually on screen — what makes `clear`
+   *  idempotent and keeps it from emitting an erase into a clean line. */
+  let drawn = false;
+  let startedAt = 0;
+
+  const draw = (): void => {
+    // Vetoed: yield the line rather than skip silently. A frame already on
+    // screen when the veto goes true (the user starts typing mid-turn) must
+    // come off, or it sits there stale until the turn ends.
+    if (options.shouldDraw && !options.shouldDraw()) {
+      erase();
+      return;
+    }
+    write(`${HEARTBEAT_ERASE}${MD_DIM}${formatHeartbeatFrame(now() - startedAt)}${MD_RESET_EM}`);
+    drawn = true;
+  };
+
+  const erase = (): void => {
+    if (!drawn) return;
+    drawn = false;
+    write(HEARTBEAT_ERASE);
+  };
+
+  const arm = (): void => {
+    if (handle) return;
+    handle = setIntervalImpl(draw, intervalMs);
+    // Belt and braces: a cleared interval already lets the process exit, but
+    // an unref'd one cannot hold it open even if a clear is ever missed.
+    handle.unref?.();
+  };
+
+  const disarm = (): void => {
+    if (!handle) return;
+    clearIntervalImpl(handle);
+    handle = undefined;
+  };
+
+  return {
+    start(): void {
+      if (!options.tty) return;
+      startedAt = now();
+      active = true;
+      arm();
+    },
+    clear: erase,
+    pause(): void {
+      if (!active) return;
+      disarm();
+      erase();
+    },
+    resume(): void {
+      if (!active) return;
+      arm();
+    },
+    stop(): void {
+      active = false;
+      disarm();
+      erase();
+    },
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Last tool result (`/last`) — full, untruncated expansion of the collapsed line
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * State `/last` expands: the most recent `tool_result` event of the session.
+ * Tracked session-wide, not per-turn — the `⎿` line the human wants to see in
+ * full rarely gets revisited in the same turn it printed on, and "the last
+ * one, whenever it happened" is the useful notion, not "the last one this
+ * turn". A `/model` switch does not clear it either: switching engines starts
+ * a fresh engine session, but the human's "what did that tool actually
+ * print" question spans the switch, and nothing about picking a new model
+ * invalidates a still-true answer.
+ */
+export interface LastToolResult {
+  name: string;
+  output: string;
+  isError: boolean;
+}
+
+/**
+ * The header `/last` prints above the raw output, e.g. `⎿ Bash result — 42
+ * lines, error` or `⎿ Bash result — 3 lines`. Reuses the `⎿` marker of the
+ * collapsed line so the two visibly correspond, but names the SIZE rather
+ * than a preview — the preview is exactly what `/last` exists to get past.
+ * Dim on a TTY, like the collapsed line; the body that follows is never
+ * dimmed, truncated, or markdown-rendered, because it must be exactly what
+ * the tool returned.
+ */
+export function formatLastResultHeader(result: LastToolResult, ansi: boolean): string {
+  const lines = result.output.split(/\r?\n/).length;
+  const size = `${lines} line${lines === 1 ? "" : "s"}${result.isError ? ", error" : ""}`;
+  const header = `⎿ ${result.name} result — ${size}`;
+  return ansi ? `${MD_DIM}${header}${MD_RESET_EM}` : header;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -639,6 +1076,10 @@ interface SlashRuntime {
   live: () => ReplSession;
   /** `/model <alias>`: end the current session and start a new one on it. */
   switchCoordinator: (selector: string) => Promise<boolean>;
+  /** Captured once for the whole REPL — see `startRepl`'s `tty` for why. */
+  tty: boolean;
+  /** `/last`: the most recent `tool_result` of the session, if any has run yet. */
+  lastToolResult: () => LastToolResult | undefined;
 }
 
 async function handleSlashCommand(
@@ -692,6 +1133,18 @@ async function handleSlashCommand(
       return "continue";
     }
 
+    case "/last": {
+      const result = runtime.lastToolResult();
+      if (!result) {
+        process.stdout.write("braid: no tool result recorded yet in this session.\n");
+        return "continue";
+      }
+      // Header then the FULL raw body — untruncated, un-markdown-rendered,
+      // exactly what the collapsed `⎿` line folded away.
+      process.stdout.write(`${formatLastResultHeader(result, runtime.tty)}\n${result.output}\n`);
+      return "continue";
+    }
+
     default:
       process.stderr.write(`braid: unknown command "${cmd}". Type /help for a list of commands.\n`);
       return "continue";
@@ -709,12 +1162,71 @@ export async function startRepl(options: ReplOptions): Promise<number> {
   // interactive, and flipping mid-session would corrupt the stream contract.
   const tty = Boolean(process.stdout.isTTY);
 
+  // Bold cyan on a terminal so the input line is visually the human's, not one
+  // more line of model output. readline computes display width with VT codes
+  // stripped (Node ≥ 12), so the styled prompt does not break line editing.
   const rl = createInterface({
     input: options.input ?? process.stdin,
     output: process.stdout,
-    prompt: "> ",
+    prompt: tty ? `${MD_BOLD}${FG_CYAN}>${FG_RESET}${MD_RESET_EM} ` : "> ",
   });
   const reader = createLineReader(rl);
+
+  /**
+   * Proof of life for the silent stretches of a turn (see `createHeartbeat`).
+   * Inert in every method when not enabled, so nothing below needs to
+   * re-check before touching it. The writer is a closure rather than a
+   * captured `process.stderr.write` so it resolves at call time — the same
+   * reason every other write in this file goes through `process.stderr`
+   * directly.
+   *
+   * Its gate is `heartbeatEnabled`, not the `tty` flag the rest of the chrome
+   * uses: the heartbeat writes cursor control to stderr while coordinating
+   * with content on stdout, so either stream being a pipe disqualifies it,
+   * where the styling decisions below only ever concern stdout.
+   */
+  const heartbeat = createHeartbeat({
+    tty: heartbeatEnabled(tty, Boolean(process.stderr.isTTY)),
+    write: (chunk) => void process.stderr.write(chunk),
+    // Declared before `inThinkingRun` is; only ever called from the redraw
+    // interval, which cannot fire before the turn loop below has run.
+    shouldDraw: () => rl.line.length === 0 && !inThinkingRun,
+  });
+
+  /**
+   * The single choke point that keeps the heartbeat's invariant true: erase
+   * the frame, then write. EVERY write in this function goes through one of
+   * these two — segment flushes, tool lines, thinking, notices, errors,
+   * interrupt messages, the status footer — because the invariant is not
+   * "most writes clear first" but "all of them do", and a wrapper is the only
+   * form of that which survives someone adding a new `case` to the event
+   * switch. Off a TTY (or with no frame on screen) `clear()` writes nothing,
+   * so piped output is byte-identical to what it was before the heartbeat
+   * existed.
+   */
+  const writeOut = (chunk: string): void => {
+    heartbeat.clear();
+    process.stdout.write(chunk);
+  };
+  const writeErr = (chunk: string): void => {
+    heartbeat.clear();
+    process.stderr.write(chunk);
+  };
+
+  /**
+   * Re-style the line the user just submitted. readline has already echoed it
+   * unstyled — indistinguishable in scrollback from the model's reply — so on
+   * a TTY the cursor steps back over the echoed row(s) and reprints the line
+   * dim cyan behind its `> ` marker. Row count accounts for wrapping at the
+   * current terminal width; off a TTY this is a no-op (nothing was echoed to
+   * a screen, and cursor movement in a pipe would corrupt the stream).
+   */
+  const restyleUserLine = (rawLine: string): void => {
+    if (!tty) return;
+    const columns = process.stdout.columns ?? 80;
+    const rows = Math.max(1, Math.ceil((rawLine.length + 2) / columns));
+    writeOut(`\x1b[${rows}A\x1b[0J${MD_DIM}${FG_CYAN}> ${rawLine}\x1b[0m\n`);
+  };
 
   let turnActive = false;
   let exiting = false;
@@ -728,6 +1240,31 @@ export async function startRepl(options: ReplOptions): Promise<number> {
   let live: ReplSession | undefined;
   /** Incomplete assistant text, held unrendered until a segment boundary. */
   let pendingText = "";
+  /**
+   * Whether a contiguous run of `thinking_delta`s is currently open, and
+   * whether the thinking written so far left the cursor at the start of a
+   * line. Thinking arrives as an unbounded number of deltas that rarely end
+   * on a newline, so the run — not the delta — is the unit that gets a header
+   * and a closing newline; see `endThinkingRun`.
+   */
+  let inThinkingRun = false;
+  let thinkingAtLineStart = true;
+  /**
+   * The id of the tool call whose `●` line is currently the last one printed
+   * and has not yet had a result rendered under it — i.e. the one a bare `⎿`
+   * line would be read as belonging to. `undefined` once a result has claimed
+   * it. Parallel calls arrive as a batch of `tool_call`s followed by a batch
+   * of `tool_result`s, so this is what tells a result whether it can rely on
+   * position or has to name its tool; see `formatToolResultLine`.
+   */
+  let announcedToolCallId: string | undefined;
+  /**
+   * The most recent `tool_result` of the session, for `/last`. Survives
+   * across turns and across a `/model` switch — see `LastToolResult`'s doc
+   * comment for why neither event clears it. `undefined` until the first
+   * tool call of the session resolves.
+   */
+  let lastToolResult: LastToolResult | undefined;
 
   /**
    * The interactive half of SPEC §6.5's `ask`. This is the only reason an
@@ -736,16 +1273,30 @@ export async function startRepl(options: ReplOptions): Promise<number> {
    * Runs *during* a turn — the engine is blocked inside a tool call waiting on
    * this promise. Delegates to `resolveApproval`, which reads through the same
    * single `reader` the prompt uses and never reads from a non-TTY stdin.
+   *
+   * The heartbeat is paused for the whole question rather than merely cleared
+   * before it. `clear()` is enough for a write, which completes before the
+   * next frame can be scheduled; a question is different — it lasts as long as
+   * the human takes to answer, and a redraw landing mid-answer would erase the
+   * y/n/a they were halfway through typing on the shared readline. Resumed in
+   * a `finally` so a cancelled or throwing prompt cannot leave the rest of the
+   * turn without its indicator.
    */
-  const requestApproval: ApprovalFn = (request) =>
-    resolveApproval({
-      request,
-      scope: approvalScopeFor(request.toolName, request.input, request.decision),
-      reader,
-      setCancel: (fn) => {
-        cancelApproval = fn;
-      },
-    });
+  const requestApproval: ApprovalFn = async (request) => {
+    heartbeat.pause();
+    try {
+      return await resolveApproval({
+        request,
+        scope: approvalScopeFor(request.toolName, request.input, request.decision),
+        reader,
+        setCancel: (fn) => {
+          cancelApproval = fn;
+        },
+      });
+    } finally {
+      heartbeat.resume();
+    }
+  };
 
   /**
    * Register the approver — and the broker, if there is one — under the
@@ -849,7 +1400,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
   const switchCoordinator = async (selector: string): Promise<boolean> => {
     const current = live;
     if (!current) {
-      process.stderr.write("braid: no session to switch.\n");
+      writeErr("braid: no session to switch.\n");
       return false;
     }
     let nextModel: ResolvedModel;
@@ -857,7 +1408,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
       nextModel = harness.models.resolve(selector);
     } catch {
       const aliases = harness.models.list().map((m) => m.alias).sort().join(", ");
-      process.stderr.write(`braid: unknown model "${selector}". Available models: ${aliases}\n`);
+      writeErr(`braid: unknown model "${selector}". Available models: ${aliases}\n`);
       return false;
     }
 
@@ -871,9 +1422,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
 
     // One line, the way `resume` announces itself: name the new session and
     // the model that now drives it.
-    process.stdout.write(
-      `\nbraid — new session ${nextId} on ${nextModel.alias}, continued from ${previousId}\n\n`,
-    );
+    writeOut(`\nbraid — new session ${nextId} on ${nextModel.alias}, continued from ${previousId}\n\n`);
     return true;
   };
 
@@ -884,18 +1433,18 @@ export async function startRepl(options: ReplOptions): Promise<number> {
       // interrupt has nothing to interrupt.
       const cancel = cancelApproval;
       cancelApproval = undefined;
-      process.stdout.write("\n^C — approval cancelled; interrupting…\n");
+      writeOut("\n^C — approval cancelled; interrupting…\n");
       cancel();
       void live?.session.interrupt();
       return;
     }
     if (turnActive) {
-      process.stdout.write("\n^C — interrupting…\n");
+      writeOut("\n^C — interrupting…\n");
       void live?.session.interrupt();
       return;
     }
     exiting = true;
-    process.stdout.write("\n");
+    writeOut("\n");
     rl.close();
   };
   rl.on("SIGINT", onSigint);
@@ -903,6 +1452,8 @@ export async function startRepl(options: ReplOptions): Promise<number> {
   const slashRuntime: SlashRuntime = {
     live: () => live as ReplSession,
     switchCoordinator,
+    tty,
+    lastToolResult: () => lastToolResult,
   };
 
   /**
@@ -925,13 +1476,30 @@ export async function startRepl(options: ReplOptions): Promise<number> {
     if (pendingText.length === 0) return;
     const rendered = tty ? renderMarkdown(pendingText, { ansi: true }) : pendingText;
     pendingText = "";
-    process.stdout.write(rendered);
+    writeOut(rendered);
+  };
+
+  /**
+   * Close an open run of thinking, if there is one.
+   *
+   * Thinking streams as raw deltas with no framing of their own: a run ends
+   * wherever the provider stops sending them, which is almost never on a
+   * newline. So whatever writes next — a tool-call line, a notice, an error,
+   * the flushed assistant segment — would otherwise start halfway along the
+   * last line of dim reasoning. Called before ANY other event's output (and
+   * again at turn end, for a stream that stops mid-run) so the next writer
+   * always begins on a clean line.
+   */
+  const endThinkingRun = (): void => {
+    if (!inThinkingRun) return;
+    inThinkingRun = false;
+    if (!thinkingAtLineStart) writeErr("\n");
   };
 
   try {
     live = await openSession(options.model, options.sessionId, options.resumeFrom);
 
-    process.stdout.write(
+    writeOut(
       `braid — ${formatModelLine(live.model)}\n` +
         `cwd: ${cwd}\n` +
         `session: ${live.sessionId}${live.resumeFrom ? " (resumed)" : ""}\n` +
@@ -949,6 +1517,8 @@ export async function startRepl(options: ReplOptions): Promise<number> {
         continue;
       }
 
+      restyleUserLine(rawLine);
+
       if (line.startsWith("/")) {
         const result = await handleSlashCommand(line, options, slashRuntime);
         if (result === "exit") {
@@ -964,8 +1534,12 @@ export async function startRepl(options: ReplOptions): Promise<number> {
       // that actually serves it.
       const session = live!;
       turnActive = true;
+      // Armed for the whole turn, before the first byte of it is written: the
+      // silence this covers can start immediately (a turn whose first event is
+      // a slow tool call), not just after some output has appeared.
+      heartbeat.start();
       syncSession(session);
-      process.stdout.write("\n");
+      writeOut("\n");
 
       const userInput = { type: "text" as const, text: line };
       await appendTurnStart(projectHash, session.sessionId, userInput, home);
@@ -978,16 +1552,43 @@ export async function startRepl(options: ReplOptions): Promise<number> {
         for await (const ev of session.session.send(userInput)) {
           await appendEvent(projectHash, session.sessionId, ev, home);
 
+          // Any event that is not more thinking ends the current thinking run,
+          // and does so BEFORE that event writes anything of its own. `usage`
+          // is excluded alongside `thinking_delta` because it writes nothing
+          // at all: providers interleave token accounting into a run of
+          // reasoning, and ending the run there would close it off and open a
+          // second `✱ thinking` header over what is, on screen, one unbroken
+          // paragraph. The rule is "anything that WRITES ends the run", and
+          // `usage` is the one event type that never does.
+          if (ev.type !== "thinking_delta" && ev.type !== "usage") endThinkingRun();
+
           switch (ev.type) {
             case "text_delta":
               // TTY: buffer for flushTextSegment at the next boundary, so the
               // segment renders whole and formatted. Non-TTY: stream raw now —
               // piped output must stay byte-identical to the model's emission.
               if (tty) pendingText += ev.text;
-              else process.stdout.write(ev.text);
+              else writeOut(ev.text);
               break;
             case "thinking_delta":
-              process.stderr.write(`\x1b[2m${ev.text}\x1b[0m`);
+              if (!inThinkingRun) {
+                // Assistant text is buffered until a segment boundary on a TTY
+                // while thinking writes immediately, so without this flush
+                // thinking the model emitted AFTER some text would appear
+                // BEFORE that text on screen — on-screen order has to match
+                // emission order. Same reason the `tool_call` case flushes.
+                flushTextSegment();
+                inThinkingRun = true;
+                thinkingAtLineStart = true;
+                // Leading newline for the same reason the `tool_call` line
+                // carries one: `renderMarkdown` emits no trailing newline, so
+                // the segment just flushed above left the cursor at the end of
+                // its last line and an unprefixed header would fuse onto it —
+                // `Here is my plan.✱ thinking`.
+                writeErr(`\n${formatThinkingHeader(tty)}\n`);
+              }
+              writeErr(formatThinkingText(ev.text, tty));
+              if (ev.text.length > 0) thinkingAtLineStart = ev.text.endsWith("\n");
               break;
             case "tool_call":
               // Emitted before the tool actually runs, so this is the last
@@ -995,10 +1596,27 @@ export async function startRepl(options: ReplOptions): Promise<number> {
               // engine may have settled mid-turn.
               syncSession(session);
               flushTextSegment();
-              process.stderr.write(`\n· ${ev.name}\n`);
+              announcedToolCallId = ev.id;
+              writeErr(`\n${formatToolCallLine(ev.name, ev.input, tty)}\n`);
               break;
+            case "tool_result": {
+              // Buffered assistant text emitted before this result has to
+              // reach the screen first, or the chrome renders ABOVE the prose
+              // it came after. Same reason `tool_call` flushes.
+              flushTextSegment();
+              lastToolResult = { name: ev.name, output: ev.output, isError: ev.isError };
+              // Named unless this result answers the call line directly above
+              // it — see `formatToolResultLine`. The id is consumed either
+              // way: one call line can only be "the line above" for one
+              // result, so a parallel batch names every line after the first.
+              const unclaimed = announcedToolCallId;
+              announcedToolCallId = undefined;
+              writeErr(`${formatToolResultLine(ev.output, ev.isError, tty, ev.id === unclaimed ? undefined : ev.name)}\n`);
+              break;
+            }
             case "notice":
-              process.stderr.write(`braid: ${ev.message}\n`);
+              flushTextSegment();
+              writeErr(tty ? `${FG_YELLOW}braid: ${ev.message}${FG_RESET}\n` : `braid: ${ev.message}\n`);
               break;
             case "usage":
               totals.tokensIn += ev.usage.tokensIn;
@@ -1010,7 +1628,12 @@ export async function startRepl(options: ReplOptions): Promise<number> {
               }
               break;
             case "error":
-              process.stderr.write(`\nbraid: ${ev.error.code}: ${ev.error.message}\n`);
+              flushTextSegment();
+              writeErr(
+                tty
+                  ? `\n${FG_RED}braid: ${ev.error.code}: ${ev.error.message}${FG_RESET}\n`
+                  : `\nbraid: ${ev.error.code}: ${ev.error.message}\n`,
+              );
               break;
             case "done":
               stop = ev.stopReason;
@@ -1019,12 +1642,25 @@ export async function startRepl(options: ReplOptions): Promise<number> {
         }
       } finally {
         turnActive = false;
+        // The turn is over however it ended — normally, interrupted, or by a
+        // throw — so the indicator goes first, before anything below writes
+        // the trailing newline and the footer. Ordered ahead of
+        // `endThinkingRun` only because there is no reason to leave a live
+        // interval armed across the writes that close the turn out.
+        heartbeat.stop();
+        // A turn that ends mid-run — interrupted, or a stream that threw
+        // before its `done` — still owes the closing newline.
+        endThinkingRun();
+        // Turn end: the final segment is complete — render whatever is
+        // buffered before the trailing newline and status line close out the
+        // turn. Inside the `finally`, not after the try, because a `send()`
+        // that throws mid-turn propagates straight past any statement that
+        // follows the block: the human would lose every byte of assistant
+        // text the model had already produced, which is exactly the text that
+        // explains what the failed turn was doing.
+        flushTextSegment();
         await appendTurnEnd(projectHash, session.sessionId, (stop || "error") as StopReason, home);
       }
-
-      // Turn end: the final segment is complete — render whatever is buffered
-      // before the trailing newline and status line close out the turn.
-      flushTextSegment();
 
       await appendUsage(
         {
@@ -1041,17 +1677,24 @@ export async function startRepl(options: ReplOptions): Promise<number> {
         home,
       );
 
-      process.stdout.write("\n");
+      writeOut("\n");
       if (stop) {
         const why = describeStopReason(stop);
-        if (why) process.stderr.write(`${why}\n`);
+        if (why) writeErr(tty ? `${FG_YELLOW}${why}${FG_RESET}\n` : `${why}\n`);
       }
-      process.stderr.write(`${formatStatusLine(session.model, totals, sawCost, budget)}\n`);
+      // Dimmed: the footer is bookkeeping, and bookkeeping should recede next
+      // to the reply it follows.
+      const status = formatStatusLine(session.model, totals, sawCost, budget);
+      writeErr(tty ? `${MD_DIM}${status}${MD_RESET_EM}\n` : `${status}\n`);
 
       if (exiting) break;
       rl.prompt();
     }
   } finally {
+    // Covers the paths the per-turn `finally` cannot: a throw from
+    // `openSession` before any turn ran, or any future early exit. Stopping an
+    // already-stopped heartbeat writes nothing.
+    heartbeat.stop();
     rl.off("SIGINT", onSigint);
     rl.close();
     await live?.session.dispose();
