@@ -1108,6 +1108,17 @@ describe("enableOpenRouterResume: the resume engine's runTool applies the taint 
 
       let fetchCount = 0;
       const fetchStub = vi.fn(async (_url: string, _init: RequestInit) => {
+        // The injection screener (default-on) issues its own non-streaming
+        // chat completion after any external tool result; answer those with a
+        // CLEAN verdict and keep the SSE conversation calls count-keyed.
+        const bodyText = typeof _init?.body === "string" ? _init.body : "";
+        const isScreenCall = bodyText.includes('"stream":false');
+        if (isScreenCall) {
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: "CLEAN" } }] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
         fetchCount++;
         switch (fetchCount) {
           case 1:

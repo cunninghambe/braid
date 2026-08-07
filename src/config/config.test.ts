@@ -167,6 +167,39 @@ describe("taintGating config", () => {
   });
 });
 
+describe("injectionScreen config", () => {
+  it("defaults to flag (on)", () => {
+    expect(defaultConfig.injectionScreen).toBe("flag");
+    expect(defaultConfig.injectionScreen).not.toBeUndefined();
+  });
+
+  it("lets a user layer turn screening off", async () => {
+    await writeFileEnsuringDir(userConfigPath(), `{ "injectionScreen": "off" }`);
+    const { config } = await loadConfig(projectDir);
+    expect(config.injectionScreen).toBe("off");
+  });
+
+  it("lets a project layer re-enable it, project wins", async () => {
+    await writeFileEnsuringDir(userConfigPath(), `{ "injectionScreen": "off" }`);
+    await writeFileEnsuringDir(projectConfigPath(projectDir), `{ "injectionScreen": "flag" }`);
+    const { config } = await loadConfig(projectDir);
+    expect(config.injectionScreen).toBe("flag");
+  });
+
+  it("warns about an unsupported value and ignores it (default-on state restored)", async () => {
+    await writeFileEnsuringDir(userConfigPath(), `{ "injectionScreen": "always" }`);
+    const { config, warnings } = await loadConfig(projectDir);
+    // The bad value is dropped rather than handed to wire.ts, where anything
+    // that is not "off" would silently enable screening.
+    expect(config.injectionScreen).toBeUndefined();
+    expect(warnings).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('injectionScreen: expected "off" or "flag"'),
+      ]),
+    );
+  });
+});
+
 describe("mergeBraidConfig", () => {
   it("deep-merges nested plain objects", () => {
     const merged = mergeBraidConfig(defaultConfig, {

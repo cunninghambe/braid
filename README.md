@@ -6,6 +6,18 @@ The problem it solves: Claude Code, and OpenCode driving Kimi K3 / DeepSeek V4 F
 
 See [SPEC.md](SPEC.md) for the full design.
 
+## Quickstart
+
+Install → authorize → `braid doctor`; most first tasks are minutes away.
+
+```bash
+npm install && npm run build                  # build from source for now
+claude                                        # run once, log in — Anthropic-engine auth
+export OPENROUTER_API_KEY=sk-...              # get a key at openrouter.ai/keys
+braid doctor                                  # verifies both auth paths, sandbox, permissions
+braid -p "grep this repo and summarize its structure"   # a real first task
+```
+
 ## The one architectural constraint
 
 A Max subscription can only be used through the sanctioned Claude Code / Agent SDK path — never raw API calls with extracted OAuth tokens. So braid is **two engines behind a shared runtime**, not one loop calling two APIs:
@@ -54,10 +66,12 @@ braid -c | braid resume <id>   # continue / resume a session
 braid models [--refresh] [--cards]
 braid skills [list|show <name>]
 braid usage [--session|--today|--month] [--by agent]
+braid audit [--today] [--verdict deny] [--tool Bash] [--limit N]
+braid inspect <id> [--last N] [--json]
 braid doctor                   # verify environment, auth, and config
 ```
 
-Start with `braid doctor` — it checks Node, both auth paths, the bundled ripgrep, discovered skills, shared permission settings, and MCP servers, and explains anything missing.
+Start with `braid doctor` — it checks Node, both auth paths, the bundled ripgrep, discovered skills, shared permission settings, and MCP servers, and prints a copy-pasteable `fix:` line for anything missing. `braid audit` shows the permission-decision log; `braid inspect <id>` replays one session as a timeline: turns, tool calls with their verdict/rule/source, delegation edges, and cost totals.
 
 ## Permissions
 
@@ -68,6 +82,8 @@ Braid reads `permissions.allow` / `deny` / `ask` straight out of your existing C
 - `--dangerously-allow-all` skips the evaluator entirely for this run — named to be uncomfortable to type. Even with it set, a persisted `deny` still wins over the flag (denies are decisions, not friction to drop), and a delegated sub-agent's tool grant still only narrows, never widens.
 
 **Untrusted content is mechanically gated, on by default.** Once a session consumes externally-originated content — a `WebFetch`/`WebSearch` result, or any `mcp__…` tool result — `Bash`, `Write`, and `Edit` stop being silently allowed until a human is back in the loop: an `allow` verdict for one of those tools is downgraded to `ask` (labeled `braid:taint-gate`), which prompts in the REPL and, where no approver exists, denies with the standard no-approver message. A fresh approval clears the gate; a remembered one does not. This is the first *mechanical* consequence of the data-not-instructions marking — it does not claim to detect injection, only that injected instructions can no longer run destructive tools noiselessly. Reads and other read-only tools are never gated, and `deny` still denies first. Turn it off with `"taintGating": false` in `~/.braid/config.jsonc` or `braid.config.jsonc`.
+
+**Untrusted content is also screened — detection, on by default when an OpenRouter key is present.** Every successful `WebFetch`/`WebSearch`/`mcp__…` result is classified by the cheapest registered model (`flash`): if it appears to contain instructions directed at an AI assistant, the result is prefixed with a loud `[braid: this content appears to contain injected instructions…]` marker and an audit record (`braid:injection-screen`) is written. Screening never blocks — an uncertain verdict passes content through — so the taint gate remains the wall and the screen is the alarm. Recall/precision are measured by the `injection-screen` eval (`BRAID_LIVE_EVALS=1 npm run test:eval`), not asserted. It is a heuristic, not a guarantee; disable with `"injectionScreen": "off"`. Coverage boundary: screening hooks the shared tool executor, so native tools the `claude` CLI executes itself on the Anthropic engine are not screened.
 
 The shell tool is named `Bash`, not `Shell` — deliberately, so `Bash(...)` rules already in your settings match it. It runs PowerShell on Windows and bash elsewhere; the name is about rule-matching, not which interpreter runs. Naming alone isn't sufficient, though: braid's matcher also has to actually understand the `Bash(prefix:*)` shape (`Bash(gh repo:*)`, `Bash(ssh:*)`, `Bash(curl:*)`) that most real allow rules use — both fixes landed together (see SPEC §6.4).
 

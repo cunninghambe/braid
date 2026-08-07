@@ -229,6 +229,21 @@ function validateConfig(config: BraidConfig, warnings: string[]): void {
     warnings.push(`taintGating: expected a boolean, got ${JSON.stringify(config.taintGating)}`);
   }
 
+  // A typo'd injectionScreen should surface at load rather than silently
+  // flipping the screen state. warn-and-ignore: any value other than "off"
+  // enables screening, so a bad value would otherwise be interpreted as the
+  // default-on "flag" state — drop it so wire.ts sees the clean default.
+  if (
+    config.injectionScreen !== undefined &&
+    config.injectionScreen !== "off" &&
+    config.injectionScreen !== "flag"
+  ) {
+    warnings.push(
+      `injectionScreen: expected "off" or "flag", got ${JSON.stringify(config.injectionScreen)}; ignoring`,
+    );
+    delete (config as Partial<BraidConfig>).injectionScreen;
+  }
+
   // Compaction tuning. Unlike the scalar checks above (which preserve the bad
   // value for `doctor` to report), a bad `context` value is forwarded straight
   // into the OpenRouter engine, so this level must warn AND drop the field —

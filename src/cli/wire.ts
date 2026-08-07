@@ -23,7 +23,8 @@ import type {
   ToolResult,
 } from "../types.js";
 import { delegateTool } from "../delegate/index.js";
-import { ApprovalMemory, builtinTools, createToolExecutor } from "../tools/index.js";
+import { ApprovalMemory, builtinTools, createToolExecutor, type InjectionScreen } from "../tools/index.js";
+import { createInjectionScreener } from "./screen.js";
 import { createEngineRegistry, type EngineRegistry, type RunToolFn } from "../engines/index.js";
 import { createRegistry, type ModelRegistry } from "../models/registry.js";
 import { loadConfig } from "../config/load.js";
@@ -191,7 +192,12 @@ export class ToolContextStore {
 export function createRunTool(
   getHandlers: () => ToolHandler[],
   store: ToolContextStore,
-  opts: { homeDir?: string; taintGating?: boolean } = {},
+  opts: {
+    homeDir?: string;
+    taintGating?: boolean;
+    /** Injection screening for external tool results; spread into the executor. */
+    injectionScreen?: InjectionScreen;
+  } = {},
 ): RunToolFn {
   // Per-process, per-session taint flags. The store already keys everything
   // else by session id; live here (not in the store) because a flag is state
@@ -282,6 +288,7 @@ export async function buildHarness(opts: BuildHarnessOptions): Promise<Harness> 
   const runTool = createRunTool(() => tools, store, {
     homeDir: opts.homeDir,
     taintGating: config.taintGating ?? true,
+    injectionScreen: buildInjectionScreen(config, models, warnings),
   });
 
   const engines = createEngineRegistry({
@@ -332,6 +339,58 @@ export async function buildHarness(opts: BuildHarnessOptions): Promise<Harness> 
       await mcp?.dispose();
     },
   };
+}
+
+/**
+ * Build the injection screener threaded through `createRunTool` into the tool
+ * executor, or undefined when screening is off or unusable.
+ *
+ * Two silent opt-outs, both by design: `config.injectionScreen === "off"`
+ * (explicit), and a missing OpenRouter key at build time (no key, no screen —
+ * this is a heuristic paid for in tokens). Screening is detection-only, so a
+ * disabled/unwired screen costs the session nothing and blocks nothing.
+ */
+function buildInjectionScreen(
+  config: BraidConfig,
+  models: ModelRegistry,
+  warnings: string[],
+): InjectionScreen | undefined {
+  if (config.injectionScreen === "off") return undefined;
+  const apiKey = process.env[config.openrouter.apiKeyEnv];
+  if (!apiKey || apiKey.length === 0) return undefined;
+  const model = screenModel(models, config);
+  if (!model) {
+    warnings.push("injection screen: no openrouter model available; screening disabled");
+    return undefined;
+  }
+  const screen = createInjectionScreener({ apiKey, model: model.id });
+  return { enabled: true, screen };
+}
+
+/**
+ * The cheapest model to classify with: the registry's `flash` alias when the
+ * user still has it (it is the default worker — cheapest, no cyber-refusal
+ * layer), else the first openrouter-engine model that resolves, else none.
+ * Resolution can throw for an alias whose catalog lookup failed hard, so each
+ * candidate is guarded and the first success wins.
+ */
+function screenModel(models: ModelRegistry, config: BraidConfig): ResolvedModel | undefined {
+  if (config.models["flash"]) {
+    try {
+      return models.resolve("flash");
+    } catch {
+      // deliberate fall-through to the openrouter scan below
+    }
+  }
+  for (const alias of Object.keys(config.models)) {
+    if (config.models[alias]?.engine !== "openrouter") continue;
+    try {
+      return models.resolve(alias);
+    } catch {
+      // keep scanning
+    }
+  }
+  return undefined;
 }
 
 /**

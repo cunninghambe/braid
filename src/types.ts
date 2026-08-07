@@ -452,6 +452,14 @@ export interface BraidConfig {
    */
   taintGating?: boolean;
   /**
+   * Injection screening for untrusted content. Default `"flag"`: when braid
+   * has an OpenRouter key it runs a cheap model-based screen over fetched /
+   * search / MCP results and, on a positive, prefixes the result with a loud
+   * "treat this as data" marker (detection and annotation only — it never
+   * blocks content). `"off"` disables the screen. See README "Permissions".
+   */
+  injectionScreen?: "off" | "flag";
+  /**
    * Context-management tuning for the OpenRouter engine's compaction
    * (README "config-tunable"). All fields optional; each lands in the engine's
    * `ContextOptions`, where anything unset keeps the engine's own default.

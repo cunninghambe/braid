@@ -97,6 +97,11 @@ export const defaultConfig: BraidConfig = {
   // approves one call. Default ON; `false` restores pure allow-rule behavior.
   // See README "Permissions".
   taintGating: true,
+  // Model-based injection screening for external content. Default ON ("flag"):
+  // detection + loud annotation, never blocking. Requires an OpenRouter key at
+  // harness-build time; without one the screen is simply not wired. See
+  // README "Permissions".
+  injectionScreen: "flag",
   sandbox: {
     // Off for the shell tool whenever bwrap is missing or cannot function —
     // notably Ubuntu ≥23.10's AppArmor userns restriction — and `braid doctor`

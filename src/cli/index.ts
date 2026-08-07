@@ -42,6 +42,11 @@ async function main(): Promise<number> {
       return 0;
     }
 
+    case "inspect": {
+      const { runInspect } = await import("./inspect.js");
+      return runInspect(args);
+    }
+
     default: {
       // The run pipeline (config -> registry -> context -> tools -> engine) is
       // imported lazily so that `doctor` stays usable when it is broken.

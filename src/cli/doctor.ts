@@ -20,6 +20,13 @@ export interface CheckResult {
   name: string;
   status: "ok" | "warn" | "fail";
   detail: string;
+  /**
+   * Copy-pasteable remediation for a non-ok check, printed as `  fix: …`
+   * indented directly beneath the check line. Every WARN/FAIL check carries
+   * one; `ok` checks never do, so the fix line is the answer to "what do I
+   * do about this?" rather than decoration.
+   */
+  fix?: string;
 }
 
 /**
@@ -138,10 +145,14 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
 
   // Runtime
   const [major] = process.versions.node.split(".");
+  const nodeOk = Number(major) >= 20;
   checks.push({
     name: "node",
-    status: Number(major) >= 20 ? "ok" : "fail",
-    detail: `v${process.versions.node}${Number(major) >= 20 ? "" : " (requires >= 20)"}`,
+    status: nodeOk ? "ok" : "fail",
+    detail: `v${process.versions.node}${nodeOk ? "" : " (requires >= 20)"}`,
+    ...(nodeOk
+      ? {}
+      : { fix: "install Node >= 20 — https://nodejs.org — then re-run braid doctor" }),
   });
 
   // OpenRouter auth — needed by the OpenRouter engine only.
@@ -165,6 +176,9 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
           `restart the terminal, or run: $env:OPENROUTER_API_KEY = ` +
           `[Environment]::GetEnvironmentVariable('OPENROUTER_API_KEY','User')`
         : "not set — OpenRouter models (flash, kimi) cannot run. Anthropic models are unaffected.",
+      fix: persisted
+        ? "restart the terminal so this process picks up the persisted value, or run the $env:OPENROUTER_API_KEY line above"
+        : "export OPENROUTER_API_KEY=… (get a key at openrouter.ai/keys), then re-run braid doctor",
     });
   }
 
@@ -176,29 +190,35 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
     detail: claudeBin
       ? `${claudeBin} (subscription auth stays inside this client)`
       : "not found — Anthropic-engine models (fable, opus, sonnet) unavailable",
+    ...(claudeBin ? {} : { fix: "run `claude` once to log in" }),
   });
 
   // Ripgrep: bundled, but confirm the binary actually resolves.
   let rgDetail = "not resolved";
   let rgStatus: CheckResult["status"] = "warn";
+  let rgFix: string | undefined = "npm install restores the bundled ripgrep; otherwise install it on PATH (e.g. sudo apt install ripgrep)";
   try {
     const mod = (await import("@vscode/ripgrep")) as { rgPath?: string };
     if (mod.rgPath && (await exists(mod.rgPath))) {
       rgDetail = `bundled: ${mod.rgPath}`;
       rgStatus = "ok";
+      rgFix = undefined;
     } else if (mod.rgPath) {
       rgDetail = `declared but missing on disk: ${mod.rgPath}`;
       rgStatus = "fail";
+      rgFix = "npm install (or npm rebuild @vscode/ripgrep) to restore the bundled binary";
     }
   } catch (e) {
     rgDetail = `@vscode/ripgrep not loadable: ${(e as Error).message}`;
     rgStatus = "fail";
+    rgFix = "npm install to restore the @vscode/ripgrep package";
   }
   const systemRg = await which("rg");
   checks.push({
     name: "ripgrep",
     status: rgStatus,
     detail: rgDetail + (systemRg ? ` (system rg also at ${systemRg})` : " (no system rg on PATH)"),
+    ...(rgFix ? { fix: rgFix } : {}),
   });
 
   // Shared knowledge sources — these are consumed in place, not copied.
@@ -210,6 +230,9 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
     name: "skills",
     status: userSkillCount + projectSkillCount > 0 ? "ok" : "warn",
     detail: `${userSkillCount} user, ${projectSkillCount} project (plugin skills counted at load)`,
+    ...(userSkillCount + projectSkillCount > 0
+      ? {}
+      : { fix: "add a skill dir with a SKILL.md — e.g. ~/.claude/skills/<name>/SKILL.md" }),
   });
 
   const settings = join(home, ".claude", "settings.json");
@@ -235,13 +258,16 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
       /* reported below as a parse warning by the evaluator itself */
     }
   }
+  const hasSettings = (await exists(settings)) || (await exists(localSettings));
   checks.push({
     name: "permissions",
-    status: (await exists(settings)) || (await exists(localSettings)) ? "ok" : "warn",
-    detail:
-      (await exists(settings)) || (await exists(localSettings))
-        ? `${ruleCount} rule(s) from ~/.claude/settings*.json (shared with Claude Code)`
-        : "no ~/.claude/settings.json — every tool call defaults to 'ask'",
+    status: hasSettings ? "ok" : "warn",
+    detail: hasSettings
+      ? `${ruleCount} rule(s) from ~/.claude/settings*.json (shared with Claude Code)`
+      : "no ~/.claude/settings.json — every tool call defaults to 'ask'",
+    ...(hasSettings
+      ? {}
+      : { fix: "create ~/.claude/settings.json with a permissions block, or pass --allow \"Tool(rule)\" for this run" }),
   });
 
   // Honesty over convenience: braid enforces allow/deny/ask only. Rather than
@@ -255,6 +281,8 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
         `settings set permissions.defaultMode="${defaultMode}", which braid does not honor. ` +
         `Unmatched tool calls fall back to 'ask' (denied in headless runs). ` +
         `Use --allow <rule> or --dangerously-allow-all for this run.`,
+      fix:
+        "remove permissions.defaultMode from your settings file, or pass --allow <rule> / --dangerously-allow-all for this run",
     });
   }
 
@@ -271,6 +299,7 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
         `rule "${rule}" is inert for path continuations — command prefix boundaries ` +
         `are whitespace-only, so it only ever matches when the path is followed by ` +
         `a space. Use the glob spelling instead: "${suggestion}"`,
+      fix: `rewrite the rule as the glob spelling — ${suggestion}`,
     });
   }
 
@@ -292,6 +321,7 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
         detail:
           "bwrap not found — the shell tool runs unsandboxed (OS sandbox is off). " +
           "Install bubblewrap: sudo apt install bubblewrap",
+        fix: "sudo apt install bubblewrap",
       });
     } else if (!bwrapWorks) {
       checks.push({
@@ -304,6 +334,8 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
           `unprivileged userns (e.g. sysctl -w kernel.apparmor_restrict_unprivileged_userns=0), or ` +
           `an AppArmor userns profile, would enable it — a pointer, not a blanket instruction: ` +
           `weigh the broader unprivileged-namespace risk before changing it system-wide.`,
+        fix:
+          "permit unprivileged userns — e.g. sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 — or add an AppArmor userns profile (weigh the risk first; see the detail)",
       });
     } else {
       checks.push({
@@ -328,19 +360,33 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
   const claudeJson = join(home, ".claude.json");
   let mcpDetail = "no ~/.claude.json";
   let mcpStatus: CheckResult["status"] = "warn";
+  let mcpFix: string | undefined =
+    "optional — register a server with `claude mcp add <name> -- <command>` (or edit ~/.claude.json mcpServers)";
   if (await exists(claudeJson)) {
     try {
       const raw = await readFile(claudeJson, "utf8");
       const parsed = JSON.parse(raw) as { mcpServers?: Record<string, unknown> };
       const names = Object.keys(parsed.mcpServers ?? {});
-      mcpDetail = names.length ? `${names.length} server(s): ${names.join(", ")}` : "none configured";
-      mcpStatus = names.length ? "ok" : "warn";
+      if (names.length) {
+        mcpDetail = `${names.length} server(s): ${names.join(", ")}`;
+        mcpStatus = "ok";
+        mcpFix = undefined;
+      } else {
+        mcpDetail = "none configured";
+        mcpStatus = "warn";
+      }
     } catch (e) {
       mcpDetail = `unparseable: ${(e as Error).message}`;
       mcpStatus = "fail";
+      mcpFix = "repair the JSON in ~/.claude.json (a parse error here is a hard failure)";
     }
   }
-  checks.push({ name: "mcp servers", status: mcpStatus, detail: mcpDetail });
+  checks.push({
+    name: "mcp servers",
+    status: mcpStatus,
+    detail: mcpDetail,
+    ...(mcpFix ? { fix: mcpFix } : {}),
+  });
 
   const authCache = join(home, ".claude", "mcp-needs-auth-cache.json");
   if (await exists(authCache)) {
@@ -352,6 +398,7 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
           name: "mcp auth",
           status: "warn",
           detail: `${pending} server(s) need interactive authorization — authorize them in Claude Code; braid cannot run an OAuth flow`,
+          fix: "run `claude` and complete each server's authorization — braid reuses it on later runs",
         });
       }
     } catch {
@@ -379,7 +426,16 @@ export async function runDoctor(cwd: string): Promise<CheckResult[]> {
 export function formatDoctor(checks: CheckResult[]): string {
   const icon = { ok: "PASS", warn: "WARN", fail: "FAIL" } as const;
   const width = Math.max(...checks.map((c) => c.name.length));
-  const lines = checks.map((c) => `  ${icon[c.status]}  ${c.name.padEnd(width)}  ${c.detail}`);
+  const lines: string[] = [];
+  for (const c of checks) {
+    lines.push(`  ${icon[c.status]}  ${c.name.padEnd(width)}  ${c.detail}`);
+    // Remediation is the point of doctor: it must be readable and indented
+    // directly under its check, not buried at the end where a long FAIL row
+    // would separate the two.
+    if (c.status !== "ok" && c.fix) {
+      lines.push(`  fix: ${c.fix}`);
+    }
+  }
   const failed = checks.filter((c) => c.status === "fail").length;
   const warned = checks.filter((c) => c.status === "warn").length;
   const summary =
