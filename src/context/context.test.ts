@@ -469,7 +469,7 @@ function fixtureModels(): ResolvedModel[] {
       params: {},
       role: "coordinator",
       excludedDomains: ["security"],
-      card: "GENERAL-DOMAIN COORDINATOR — deepest reasoning tier. Subscription (flat). Cannot do security work.",
+      card: "Deepest reasoning tier. Subscription (flat). Cannot do security work.",
     },
     {
       alias: "kimi",
@@ -477,11 +477,10 @@ function fixtureModels(): ResolvedModel[] {
       id: "moonshotai/kimi-k3",
       configuredId: "moonshotai/kimi-k3",
       params: { reasoning: { effort: "medium" } },
-      role: "coordinator",
       domains: ["security"],
       contextLength: 1_000_000,
       pricing: { promptUsd: 0.000003, completionUsd: 0.000015 },
-      card: "SECURITY-DOMAIN COORDINATOR. No cyber classifier layer. Metered ($3/$15 per M).",
+      card: "Strong general model, and the one that can take security work. No cyber classifier layer. Metered ($3/$15 per M).",
     },
     {
       alias: "flash",

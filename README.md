@@ -28,16 +28,13 @@ A Max subscription can only be used through the sanctioned Claude Code / Agent S
 
 Everything that makes it feel like one harness — tools, skills, CLAUDE.md/memory, permissions, MCP servers, the `Delegate` tool — sits above both engines and is read **in place** from your existing `~/.claude` and project `.claude` directories. Claude Code keeps working unchanged alongside it. Both engines reach `Delegate`, the `Skill` tool, and your configured MCP servers today, over a single braid-owned connection per server and a single permission evaluator — so the same `mcp__server__tool` names behave identically whichever model is driving.
 
-## Two coordinators, split by domain
+## The one thing Claude won't do
 
-Every Claude model ships cybersecurity classifiers that decline most security work (`stop_reason: "refusal"` — an HTTP 200 with empty content, not an error), and benign defensive work trips them as a false positive. That is a hard capability boundary no prompt crosses, so braid runs two peer coordinators:
+Every Claude model ships cybersecurity classifiers that decline most security work (`stop_reason: "refusal"` — an HTTP 200 with empty content, not an error), and benign defensive work trips them as a false positive. No prompt crosses that; it's a capability boundary, not a preference.
 
-| Domain | Coordinator | Worker |
-|---|---|---|
-| General engineering | `fable` | `flash`, `sonnet`, `opus` |
-| Security | `kimi` | `flash` |
+So `braid --security` runs the session on `kimi` and its workers on `flash`, neither of which has that classifier layer — a security workstream is classifier-free at every depth. That's the whole of it. It isn't a second coordinator with its own territory, and it isn't a claim that Kimi is a security specialist: Kimi is a strong general model that happens to have nothing blocking it, and it's freely selectable for ordinary work like any other model in the registry. The asymmetry runs one way — Claude refuses security; Kimi doesn't — and nothing else about the models is partitioned.
 
-Neither Kimi K3 nor DeepSeek V4 Flash carries that classifier layer, so a security workstream is **end-to-end classifier-free by construction** — no Anthropic model appears at any depth. This changes which models run, never what the harness permits: the permission engine and your own authorization scope apply identically to every session.
+This changes which model runs, never what the harness permits. The permission engine, tool grants, and your own authorization scope apply identically to every session.
 
 ## Requirements
 
@@ -205,7 +202,7 @@ A Fable review returned DO NOT APPROVE with four conditions, then APPROVE once t
 
 **The model that approved this codebase is the one model architecturally unable to security-review it.**
 
-That is not a jab; it is this project's own thesis applied to itself. braid exists partly because every Claude model carries cybersecurity classifiers that decline security work — which is exactly why `kimi` is the security coordinator and why a security workstream here is [classifier-free by construction](#two-coordinators-split-by-domain). Fable reviewed this code for **correctness**: does it do what it says, are the invariants sound, do the tests prove them. What it did not do — and what its own classifiers make an unreliable thing to ask it for — is an **adversarial security review**: *here are forty ways to defeat this matcher; which ones work?*
+That is not a jab; it is this project's own premise applied to itself. Claude models decline security work, which is exactly why `braid --security` [runs on kimi instead](#the-one-thing-claude-wont-do). Fable reviewed this code for **correctness**: does it do what it says, are the invariants sound, do the tests prove them. What it did not do — and what its own classifiers make an unreliable thing to ask it for — is an **adversarial security review**: *here are forty ways to defeat this matcher; which ones work?*
 
 That distinction is not academic. All eight fail-open bypasses were found by someone thinking like an attacker about a specific mechanism, not by someone auditing code quality. A correctness review of `evaluator.ts` will keep returning "this looks right," because it does look right — that is precisely what made the bugs survive a green suite for so long.
 

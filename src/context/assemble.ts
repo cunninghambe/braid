@@ -118,23 +118,25 @@ function buildPreamble(): string {
       "empty or partial content, not an error, so retrying the identical " +
       "delegation on the identical Anthropic model just burns another round " +
       "trip for nothing.\n" +
-      "- `kimi` (Kimi K3) is the security-domain coordinator " +
-      "(defaults.securityCoordinator) — it owns security architecture, threat " +
-      "modelling, and audit/pentest planning, then delegates the mechanical " +
-      "parts (reading code, running scanners, tracing exploit paths, applying " +
-      "hardening patches, writing security tests) to `flash` " +
-      "(defaults.securitySubagent). Neither model carries a cyber classifier, so " +
-      "a security workstream started on `kimi` runs end-to-end classifier-free. " +
-      "`kimi` is a coordinator and designer, not a worker: it stays out of the " +
-      "default worker pool (role: \"coordinator\") but any coordinator can select " +
-      "it explicitly. `flash` is the one dual-domain model — default general " +
-      "worker and security worker both, no special-casing required.\n" +
-      "- If you are an Anthropic model and the task in front of you is security " +
-      "work, delegate it to `kimi` rather than attempting it yourself. If you " +
-      "are Kimi and the task is general engineering outside the security " +
-      "domain, delegate it back to `fable`/`opus`/`sonnet`. Cross-domain " +
-      "sessions (build a feature and threat-model it) are normal — hand off " +
-      "only the piece that isn't yours.\n" +
+      "- So security work runs on `kimi` (defaults.securityCoordinator), which " +
+      "plans it, and `flash` (defaults.securitySubagent), which executes the " +
+      "mechanical parts — reading code, running scanners, tracing exploit " +
+      "paths, applying hardening patches, writing security tests. Neither " +
+      "carries a cyber classifier, so a security workstream started on `kimi` " +
+      "runs classifier-free at every depth.\n" +
+      "- That is one asymmetry, not a split of territory. `kimi` is not a " +
+      "security specialist and holds no domain of its own: it is a strong " +
+      "general model (Terminal-Bench 2.1 88.3, 1M context) that happens to " +
+      "have nothing blocking it, and it is an ordinary member of the worker " +
+      "pool — delegate general engineering to it whenever it is the right " +
+      "model, exactly as you would any other. `flash` is likewise both the " +
+      "default general worker and the security worker, with no special-casing.\n" +
+      "- The one routing rule that follows: if you are an Anthropic model and " +
+      "the task in front of you is security work, delegate it to `kimi` rather " +
+      "than attempting it yourself and eating a refusal. Nothing runs in the " +
+      "other direction — if you are Kimi, general engineering is yours to do " +
+      "or to delegate on the merits, and there is no need to hand it back. " +
+      "Cross-domain sessions (build a feature and threat-model it) are normal.\n" +
       "- A refused child's tool result names the refusal category and suggests " +
       "the correct re-route (typically to `kimi`/`flash`); read it and re-plan " +
       "rather than retrying the same delegation. A refusal usually means the " +

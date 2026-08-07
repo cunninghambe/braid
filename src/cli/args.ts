@@ -83,7 +83,7 @@ Commands:
 Options:
   -p, --print <prompt>           Headless mode
   -m, --model <alias>            Coordinator model
-      --security                 Use the security-domain coordinator/worker
+      --security                 Run on models without cyber classifiers
       --agent <name>             Run as a named agent
       --output-format <fmt>      text (default) | json
       --json                     Emit JSON instead of text (same as --output-format json)

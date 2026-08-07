@@ -18,10 +18,17 @@ export const defaultConfig: BraidConfig = {
     fable: {
       engine: "anthropic",
       id: "claude-fable-5",
+      // Advisory only — `role` is rendered into the model roster a coordinator
+      // reads ("- Role: coordinator") and is enforced nowhere; the sole hard
+      // gate on delegation is `delegation.pool`, which includes fable. It is a
+      // nudge about cost, not territory: fable is the scarcest rate-limited
+      // resource here, so fanning it out as a worker spends the one budget that
+      // cannot be topped up. Pick it as a worker when it is genuinely the right
+      // model. No other model carries even this soft signal.
       role: "coordinator",
       excludedDomains: ["security"],
       card:
-        "GENERAL-DOMAIN COORDINATOR — deepest reasoning tier: SWE-bench Verified ~95%, strongest model for long-horizon, ambiguous, and architectural work. Subscription (flat) but the scarcest rate-limited resource — spend on architecture, gnarly debugging, coordination, final judgment. CANNOT do security work: cyber safety classifiers refuse it (documented as not intended for the cyber domain), and refusals bill nothing but cost a round trip. Hand every security task to kimi.",
+        "Deepest reasoning tier: SWE-bench Verified ~95%, strongest model for long-horizon, ambiguous, and architectural work. Subscription (flat) but the scarcest rate-limited resource — spend it on architecture, gnarly debugging, coordination, final judgment. One hard limit: it will refuse security work. Cyber safety classifiers decline it (documented as not intended for the cyber domain), and a refusal bills nothing but costs a round trip — so send security tasks to kimi rather than discovering the refusal.",
     },
     opus: {
       engine: "anthropic",
@@ -48,10 +55,9 @@ export const defaultConfig: BraidConfig = {
       id: "moonshotai/kimi-k3",
       track: "pinned",
       params: { reasoning: { effort: "medium" } },
-      role: "coordinator", // peer to fable, not a worker — see §6.7 domain routing
       domains: ["security"],
       card:
-        'SECURITY-DOMAIN COORDINATOR — the peer of fable for all security work, and the only coordinator that can run it. Every Claude model carries cybersecurity safety classifiers that refuse most security content (stop_reason: "refusal"), including false positives on legitimate defensive work; K3 has no such layer. Frontier-adjacent agentic profile suits the coordinator role: Terminal-Bench 2.1 88.3 and top long-run endurance scores (vendor), 1M context. Metered ($3/$15 per M). Own security architecture, threat modelling, audit and pentest planning, and coordination of security workstreams — delegate the mechanical parts to flash. Do NOT use as a general-purpose worker.',
+        'Strong general model, and the one that can take security work. Terminal-Bench 2.1 88.3 and top long-run endurance scores (vendor), SWE-bench Verified 65-77% depending on harness, 1M context. Metered at ~$3/$15 per M, so it is not the cheap option — flash is. Use it for what it is good at: long-running agentic work, big-context analysis, a second opinion from outside the Claude family. It also has no cybersecurity classifier layer, which matters because every Claude model does: they refuse most security content (stop_reason: "refusal"), including false positives on legitimate defensive work. So security tasks come here — threat modelling, audit and pentest planning, adversarial review — not because kimi is a security specialist, but because it is the capable model with nothing blocking it.',
     },
     flash: {
       engine: "openrouter",
@@ -62,14 +68,17 @@ export const defaultConfig: BraidConfig = {
       params: { temperature: 0 },
       domains: ["general", "security"],
       card:
-        "DEFAULT WORKER, AND THE SECURITY WORKER. Sonnet-class coding at commodity price: SWE-bench Verified 73.7% (vendor; ~79% on aggregators), LiveCodeBench 91.6. 1M context, $0.09/$0.18 per M, 5x cache-read discount. Real implementation, tests, refactors, and parallel fan-out, far above haiku on code. Like kimi it carries no cyber classifier layer, so it is the only worker that can execute security tasks — scanner runs, exploit-path tracing, hardening patches, security test suites — under either coordinator. Cheap enough to fan out widely.",
+        "The default worker. Sonnet-class coding at commodity price: SWE-bench Verified 73.7% (vendor; ~79% on aggregators), LiveCodeBench 91.6. 1M context, $0.09/$0.18 per M, 5x cache-read discount. Real implementation, tests, refactors, and parallel fan-out — far above haiku on code, and cheap enough to fan out widely. Also carries no cyber classifier layer, so it can run the mechanical parts of security work too (scanner runs, exploit-path tracing, hardening patches, security test suites) where a Claude worker would refuse.",
     },
   },
   defaults: {
-    coordinator: "fable", // general domain
-    securityCoordinator: "kimi", // security domain — no Anthropic model can serve it (§6.7)
+    coordinator: "fable",
+    // Not a second coordinator with its own territory — the model that runs a
+    // session when the work is security, because Claude models refuse it.
+    // kimi is otherwise an ordinary selectable model like any other.
+    securityCoordinator: "kimi",
     subagent: "flash",
-    securitySubagent: "flash", // same worker; the only one without cyber classifiers
+    securitySubagent: "flash", // no cyber classifiers, so it can execute the work
     background: "flash",
     meteredFallback: { flash: "sonnet" }, // budget-exhausted rerouting, §6.9
     // capability-matched: flash ~ sonnet-class coding, so this is a budget switch,
