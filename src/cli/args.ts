@@ -6,7 +6,7 @@
  */
 
 export interface ParsedArgs {
-  command: "run" | "models" | "skills" | "agents" | "usage" | "doctor" | "audit" | "help" | "version";
+  command: "run" | "models" | "skills" | "agents" | "usage" | "doctor" | "audit" | "inspect" | "help" | "version";
   /** Headless prompt (-p/--print). When absent in `run`, the REPL is requested. */
   prompt?: string;
   /** Coordinator model selector (-m/--model). */
@@ -49,6 +49,10 @@ export interface ParsedArgs {
   auditTool?: string;
   /** audit --limit: show at most this many, the most recent. */
   auditLimit?: number;
+  /** inspect <id>: the session to view. */
+  inspectId?: string;
+  /** inspect --last N: only the last N turns. */
+  inspectLast?: number;
   cwd: string;
   /** Extra positional args, unparsed. */
   rest: string[];
@@ -71,6 +75,9 @@ Commands:
   usage [--session|--today|--month] [--by agent]
   audit [--today] [--verdict allow|ask|deny] [--tool <name>] [--limit N]
                                   Show the security audit log
+  inspect <id> [--last N] [--json]
+                                  Show a session timeline: turns, tool calls,
+                                  audit verdicts, delegations, and cost
   doctor                         Verify environment, auth, and config
 
 Options:
@@ -79,6 +86,7 @@ Options:
       --security                 Use the security-domain coordinator/worker
       --agent <name>             Run as a named agent
       --output-format <fmt>      text (default) | json
+      --json                     Emit JSON instead of text (same as --output-format json)
       --allow <rule>             Grant a permission rule for this run only,
                                  e.g. --allow "Bash(git *)" --allow Glob
                                  (repeatable; deny rules in settings still win)
@@ -135,6 +143,9 @@ export function parseArgs(argv: string[], cwd: string): ParsedArgs {
       case "--output-format":
         out.outputFormat = argv[++i] === "json" ? "json" : "text";
         continue;
+      case "--json":
+        out.outputFormat = "json";
+        continue;
       case "-c":
       case "--continue":
         out.continueSession = true;
@@ -176,6 +187,11 @@ export function parseArgs(argv: string[], cwd: string): ParsedArgs {
         if (Number.isFinite(raw) && raw > 0) out.auditLimit = Math.floor(raw);
         continue;
       }
+      case "--last": {
+        const raw = Number(argv[++i]);
+        if (Number.isFinite(raw) && raw > 0) out.inspectLast = Math.floor(raw);
+        continue;
+      }
       case "-h":
       case "--help":
         out.command = "help";
@@ -194,9 +210,10 @@ export function parseArgs(argv: string[], cwd: string): ParsedArgs {
   }
 
   const head = positional[0];
-  if (head === "models" || head === "skills" || head === "agents" || head === "usage" || head === "doctor" || head === "audit") {
+  if (head === "models" || head === "skills" || head === "agents" || head === "usage" || head === "doctor" || head === "audit" || head === "inspect") {
     out.command = head;
     out.target = positional[2] ?? positional[1];
+    if (head === "inspect") out.inspectId = positional[1];
   } else if (head === "resume") {
     out.command = "run";
     const id = positional[1];

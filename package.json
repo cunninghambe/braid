@@ -4,6 +4,9 @@
   "private": true,
   "description": "One coding harness for Claude (subscription) and OpenRouter models, with shared skills, knowledge, tools, and delegation.",
   "type": "module",
+  "files": [
+    "dist"
+  ],
   "bin": {
     "braid": "./dist/cli/index.js"
   },
