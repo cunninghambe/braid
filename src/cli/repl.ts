@@ -269,6 +269,14 @@ const MD_RESET_EM = "\x1b[22m";
 const MD_RESET_UNDERLINE = "\x1b[24m";
 const MD_RESET_BG = "\x1b[49m";
 
+/** Foreground colors for the REPL chrome: user input and tool calls are cyan,
+ *  harness notices yellow, errors red — so the three voices in a session (the
+ *  human, the model, braid itself) stop reading identically in scrollback. */
+const FG_CYAN = "\x1b[36m";
+const FG_YELLOW = "\x1b[33m";
+const FG_RED = "\x1b[31m";
+const FG_RESET = "\x1b[39m";
+
 /**
  * A complete line of heading: one to six `#`, then whitespace, then text.
  * `#` alone is deliberately not a heading — it is either a fence-adjacent
@@ -402,6 +410,67 @@ export function renderMarkdown(text: string, options: RenderMarkdownOptions = {}
   }
 
   return out.join("\n");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tool-call display (SPEC §6.11: "tool-call lines with collapsed results")
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Per-argument budget in a tool-call line. */
+const TOOL_ARG_MAX_CHARS = 80;
+/** Cap on the joined argument list, so a Write with a 4KB body stays one line. */
+const TOOL_ARGS_MAX_CHARS = 200;
+/** Preview budget for the collapsed first line of a tool result. */
+const TOOL_RESULT_MAX_CHARS = 160;
+
+/**
+ * Compact one-line summary of a tool call's arguments — `key: value` pairs,
+ * each truncated per `renderApprovalValue` (which never emits a newline: long
+ * and multi-line strings collapse to a quoted excerpt plus their real size).
+ */
+function formatToolArgs(input: unknown): string {
+  if (input === undefined || input === null) return "";
+  if (typeof input !== "object") return renderApprovalValue(input, TOOL_ARG_MAX_CHARS);
+  const joined = Object.entries(input as Record<string, unknown>)
+    .map(([k, v]) => `${k}: ${renderApprovalValue(v, TOOL_ARG_MAX_CHARS)}`)
+    .join(", ");
+  return joined.length <= TOOL_ARGS_MAX_CHARS ? joined : `${joined.slice(0, TOOL_ARGS_MAX_CHARS)}…`;
+}
+
+/**
+ * The line announcing a tool call: `● Bash(command: echo hi)`. The old display
+ * was `· Bash` — the name alone, which made every call look the same and left
+ * the human guessing what the model was actually doing. The arguments are the
+ * information; the marker and bold name are what make the line scannable as
+ * "the model did something" rather than model prose.
+ */
+export function formatToolCallLine(name: string, input: unknown, ansi: boolean): string {
+  const args = formatToolArgs(input);
+  if (!ansi) return `● ${name}(${args})`;
+  return `${FG_CYAN}●${FG_RESET} ${MD_BOLD}${name}${MD_RESET_EM}(${args})`;
+}
+
+/**
+ * The collapsed result line under a tool call: first non-empty line of output
+ * plus a count of what was folded away, e.g. `  ⎿ src/cli/repl.ts (+41 more
+ * lines)`. Dimmed — it is context, not content; red with an `error:` prefix
+ * when the tool failed, because a failed call the model routes around is
+ * exactly the kind of thing a human wants to notice in scrollback.
+ */
+export function formatToolResultLine(output: string, isError: boolean, ansi: boolean): string {
+  const lines = output.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const first = lines[0]?.trim() ?? "";
+  const preview = first.length > TOOL_RESULT_MAX_CHARS ? `${first.slice(0, TOOL_RESULT_MAX_CHARS)}…` : first;
+  const rest = lines.length - 1;
+  const summary =
+    preview.length === 0
+      ? "(no output)"
+      : rest > 0
+        ? `${preview} (+${rest} more line${rest === 1 ? "" : "s"})`
+        : preview;
+  const body = `  ⎿ ${isError ? "error: " : ""}${summary}`;
+  if (!ansi) return body;
+  return isError ? `${FG_RED}${body}${FG_RESET}` : `${MD_DIM}${body}${MD_RESET_EM}`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -709,12 +778,30 @@ export async function startRepl(options: ReplOptions): Promise<number> {
   // interactive, and flipping mid-session would corrupt the stream contract.
   const tty = Boolean(process.stdout.isTTY);
 
+  // Bold cyan on a terminal so the input line is visually the human's, not one
+  // more line of model output. readline computes display width with VT codes
+  // stripped (Node ≥ 12), so the styled prompt does not break line editing.
   const rl = createInterface({
     input: options.input ?? process.stdin,
     output: process.stdout,
-    prompt: "> ",
+    prompt: tty ? `${MD_BOLD}${FG_CYAN}>${FG_RESET}${MD_RESET_EM} ` : "> ",
   });
   const reader = createLineReader(rl);
+
+  /**
+   * Re-style the line the user just submitted. readline has already echoed it
+   * unstyled — indistinguishable in scrollback from the model's reply — so on
+   * a TTY the cursor steps back over the echoed row(s) and reprints the line
+   * dim cyan behind its `> ` marker. Row count accounts for wrapping at the
+   * current terminal width; off a TTY this is a no-op (nothing was echoed to
+   * a screen, and cursor movement in a pipe would corrupt the stream).
+   */
+  const restyleUserLine = (rawLine: string): void => {
+    if (!tty) return;
+    const columns = process.stdout.columns ?? 80;
+    const rows = Math.max(1, Math.ceil((rawLine.length + 2) / columns));
+    process.stdout.write(`\x1b[${rows}A\x1b[0J${MD_DIM}${FG_CYAN}> ${rawLine}\x1b[0m\n`);
+  };
 
   let turnActive = false;
   let exiting = false;
@@ -949,6 +1036,8 @@ export async function startRepl(options: ReplOptions): Promise<number> {
         continue;
       }
 
+      restyleUserLine(rawLine);
+
       if (line.startsWith("/")) {
         const result = await handleSlashCommand(line, options, slashRuntime);
         if (result === "exit") {
@@ -995,10 +1084,15 @@ export async function startRepl(options: ReplOptions): Promise<number> {
               // engine may have settled mid-turn.
               syncSession(session);
               flushTextSegment();
-              process.stderr.write(`\n· ${ev.name}\n`);
+              process.stderr.write(`\n${formatToolCallLine(ev.name, ev.input, tty)}\n`);
+              break;
+            case "tool_result":
+              process.stderr.write(`${formatToolResultLine(ev.output, ev.isError, tty)}\n`);
               break;
             case "notice":
-              process.stderr.write(`braid: ${ev.message}\n`);
+              process.stderr.write(
+                tty ? `${FG_YELLOW}braid: ${ev.message}${FG_RESET}\n` : `braid: ${ev.message}\n`,
+              );
               break;
             case "usage":
               totals.tokensIn += ev.usage.tokensIn;
@@ -1010,7 +1104,11 @@ export async function startRepl(options: ReplOptions): Promise<number> {
               }
               break;
             case "error":
-              process.stderr.write(`\nbraid: ${ev.error.code}: ${ev.error.message}\n`);
+              process.stderr.write(
+                tty
+                  ? `\n${FG_RED}braid: ${ev.error.code}: ${ev.error.message}${FG_RESET}\n`
+                  : `\nbraid: ${ev.error.code}: ${ev.error.message}\n`,
+              );
               break;
             case "done":
               stop = ev.stopReason;
@@ -1044,9 +1142,12 @@ export async function startRepl(options: ReplOptions): Promise<number> {
       process.stdout.write("\n");
       if (stop) {
         const why = describeStopReason(stop);
-        if (why) process.stderr.write(`${why}\n`);
+        if (why) process.stderr.write(tty ? `${FG_YELLOW}${why}${FG_RESET}\n` : `${why}\n`);
       }
-      process.stderr.write(`${formatStatusLine(session.model, totals, sawCost, budget)}\n`);
+      // Dimmed: the footer is bookkeeping, and bookkeeping should recede next
+      // to the reply it follows.
+      const status = formatStatusLine(session.model, totals, sawCost, budget);
+      process.stderr.write(tty ? `${MD_DIM}${status}${MD_RESET_EM}\n` : `${status}\n`);
 
       if (exiting) break;
       rl.prompt();

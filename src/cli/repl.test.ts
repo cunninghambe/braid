@@ -32,7 +32,15 @@ import type { ModelRegistry } from "../models/registry.js";
 import type { EngineRegistry } from "../engines/index.js";
 import { createEvaluator } from "../permissions/evaluator.js";
 import { ToolContextStore, type Harness } from "./wire.js";
-import { createLineReader, renderMarkdown, resolveApproval, startRepl, type LineReader } from "./repl.js";
+import {
+  createLineReader,
+  formatToolCallLine,
+  formatToolResultLine,
+  renderMarkdown,
+  resolveApproval,
+  startRepl,
+  type LineReader,
+} from "./repl.js";
 
 const REQUEST: ApprovalRequest = {
   toolName: "Bash",
@@ -402,6 +410,72 @@ describe("renderMarkdown", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Tool-call lines and collapsed results (SPEC §6.11)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("formatToolCallLine", () => {
+  it("names the tool and summarizes its arguments on one line", () => {
+    expect(formatToolCallLine("Bash", { command: "echo hi" }, false)).toBe("● Bash(command: echo hi)");
+    expect(formatToolCallLine("Read", { file_path: "/a.ts", limit: 5 }, false)).toBe(
+      "● Read(file_path: /a.ts, limit: 5)",
+    );
+  });
+
+  it("styles the marker and name with ANSI on a TTY", () => {
+    const line = formatToolCallLine("Bash", { command: "echo hi" }, true);
+    expect(line).toContain("\x1b[36m●\x1b[39m");
+    expect(line).toContain("\x1b[1mBash\x1b[22m");
+    expect(line).toContain("command: echo hi");
+  });
+
+  it("truncates a huge argument to an excerpt plus its real size", () => {
+    const line = formatToolCallLine("Write", { file_path: "/f.txt", content: "x".repeat(5000) }, false);
+    expect(line.length).toBeLessThan(400);
+    expect(line).toContain("5000 chars");
+  });
+
+  it("renders empty and non-object inputs without crashing", () => {
+    expect(formatToolCallLine("Skill", {}, false)).toBe("● Skill()");
+    expect(formatToolCallLine("Skill", null, false)).toBe("● Skill()");
+    expect(formatToolCallLine("Skill", "run", false)).toBe("● Skill(run)");
+  });
+});
+
+describe("formatToolResultLine", () => {
+  it("collapses multi-line output to its first line plus a count", () => {
+    expect(formatToolResultLine("one\ntwo\nthree", false, false)).toBe("  ⎿ one (+2 more lines)");
+    expect(formatToolResultLine("one\ntwo", false, false)).toBe("  ⎿ one (+1 more line)");
+    expect(formatToolResultLine("only", false, false)).toBe("  ⎿ only");
+  });
+
+  it("skips leading blank lines when picking the preview", () => {
+    expect(formatToolResultLine("\n\nreal output\n", false, false)).toBe("  ⎿ real output");
+  });
+
+  it("renders empty output honestly", () => {
+    expect(formatToolResultLine("", false, false)).toBe("  ⎿ (no output)");
+    expect(formatToolResultLine("  \n ", false, false)).toBe("  ⎿ (no output)");
+  });
+
+  it("truncates a very long first line", () => {
+    const line = formatToolResultLine("y".repeat(500), false, false);
+    expect(line.length).toBeLessThan(200);
+    expect(line).toContain("…");
+  });
+
+  it("marks an error result, red on a TTY", () => {
+    expect(formatToolResultLine("boom", true, false)).toBe("  ⎿ error: boom");
+    const ansi = formatToolResultLine("boom", true, true);
+    expect(ansi).toContain("\x1b[31m");
+    expect(ansi).toContain("error: boom");
+  });
+
+  it("dims a success result on a TTY", () => {
+    expect(formatToolResultLine("ok", false, true)).toBe("\x1b[2m  ⎿ ok\x1b[22m");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Markdown turn flow — raw streaming off a TTY, buffered rendering on one
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -497,6 +571,7 @@ describe("markdown turn flow", () => {
         return (async function* () {
           yield { type: "text_delta", text: "# One" };
           yield { type: "tool_call", id: "t1", name: "Bash", input: { command: "echo hi" } };
+          yield { type: "tool_result", id: "t1", name: "Bash", output: "hi\nthere", isError: false };
           yield { type: "text_delta", text: "# Two" };
           yield { type: "done", stopReason: "end_turn", text: "" };
         })();
@@ -528,5 +603,23 @@ describe("markdown turn flow", () => {
     expect(wrote).toContain("\x1b[1m\x1b[4mTwo\x1b[0m");
     expect(wrote).not.toContain("# One");
     expect(wrote).not.toContain("# Two");
+
+    // The tool call names itself WITH its arguments, and the result collapses
+    // to its first line plus a fold count — not the bare `· Bash` of old.
+    expect(stderr).toContain("\x1b[1mBash\x1b[22m(command: echo hi)");
+    expect(stderr).toContain("⎿ hi (+1 more line)");
+  });
+
+  it("re-styles the submitted input line on a TTY so user turns read distinctly", async () => {
+    await run(["reply"], true);
+
+    // Cursor stepped back over the echoed row and reprinted it dim cyan.
+    expect(wrote).toContain("\x1b[1A\x1b[0J\x1b[2m\x1b[36m> go\x1b[0m\n");
+  });
+
+  it("leaves piped input untouched — no cursor movement off a TTY", async () => {
+    await run(["reply"], false);
+
+    expect(wrote).not.toContain("\x1b[1A");
   });
 });

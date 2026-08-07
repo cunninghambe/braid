@@ -11,7 +11,13 @@ import { randomUUID } from "node:crypto";
 import type { ParsedArgs } from "./args.js";
 import { buildHarness, selectCoordinator, type Harness } from "./wire.js";
 import { createOpenRouterEngine } from "../engines/index.js";
-import { startRepl, formatBudgetLine, budgetSnapshotFromBudget } from "./repl.js";
+import {
+  startRepl,
+  formatBudgetLine,
+  budgetSnapshotFromBudget,
+  formatToolCallLine,
+  formatToolResultLine,
+} from "./repl.js";
 import { loadPermissions, createEvaluator } from "../permissions/evaluator.js";
 import type { PermissionEvaluator } from "../types.js";
 import { discoverSkills } from "../context/skills.js";
@@ -917,7 +923,17 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
             if (args.outputFormat === "text") process.stdout.write(ev.text);
             break;
           case "tool_call":
-            if (args.outputFormat === "text") process.stderr.write(`\n· ${ev.name}\n`);
+            // Same rendering the REPL uses — name plus a one-line argument
+            // summary, with a collapsed result line below. ANSI only when
+            // stderr is a terminal; a piped stderr gets the plain form.
+            if (args.outputFormat === "text") {
+              process.stderr.write(`\n${formatToolCallLine(ev.name, ev.input, Boolean(process.stderr.isTTY))}\n`);
+            }
+            break;
+          case "tool_result":
+            if (args.outputFormat === "text") {
+              process.stderr.write(`${formatToolResultLine(ev.output, ev.isError, Boolean(process.stderr.isTTY))}\n`);
+            }
             break;
           case "notice":
             process.stderr.write(`braid: ${ev.message}\n`);
