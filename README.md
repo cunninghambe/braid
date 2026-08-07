@@ -128,6 +128,8 @@ or in `~/.braid/config.jsonc`:
 "errorReporting": { "dsn": "https://<publicKey>@<host>", "environment": "cli" }
 ```
 
+The client is a git dependency (`git+https://github.com/cunninghambe/uh-oh.git#js-dist`). `package.json` names a *branch*, so `npm install` can move it; `package-lock.json` pins a commit, so `npm ci` is reproducible — CI uses `npm ci`. Verified that a keyless runner installs it: npm falls back to HTTPS when SSH is unavailable, so the lockfile's `git+ssh://` form is not a CI blocker. Note the `js-dist` branch is v0.5.0 while the uh-oh source is v0.6.0; braid uses only the core API (`init`/`captureException`/`beforeSend`/`flush`), all present in v0.5.
+
 `BRAID_UH_OH_DSN` overrides the config value; `"enabled": false` is a hard off that no env var can defeat. A malformed DSN is rejected at load with a warning and reporting stays off — `doctor` distinguishes *off by choice* from *off by typo*, because silently reporting nothing after you configured something is the worst of the three outcomes.
 
 **What leaves the machine, exhaustively:** the exception type, its message, a stack trace, and a few coarse tags (braid version, command, error code). **What never does:** prompt text, model output, file contents, tool results, transcripts, or your permission rules. None of it is collected, so none of it can be sent. Console breadcrumbs are deliberately not enabled — braid's stdout carries prompt and tool output, and recording it would ship precisely what this feature is built to keep local.
