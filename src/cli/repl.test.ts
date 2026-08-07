@@ -51,7 +51,9 @@ import { ToolContextStore, type Harness } from "./wire.js";
 import {
   createHeartbeat,
   createLineReader,
+  describeStopReason,
   formatHeartbeatFrame,
+  heartbeatEnabled,
   formatLastResultHeader,
   formatStatusLine,
   formatThinkingHeader,
@@ -213,21 +215,37 @@ describe("formatStatusLine", () => {
     expect(line.match(/subscription/g)).toHaveLength(1);
   });
 
+  const FLASH_MODEL: ResolvedModel = {
+    alias: "flash",
+    engine: "openrouter",
+    id: "deepseek/deepseek-v4-flash",
+    configuredId: "deepseek/deepseek-v4-flash",
+    params: {},
+  };
+
   it("keeps both the cost and budget segments on a metered turn — they carry different information", () => {
-    const flash: ResolvedModel = {
-      alias: "flash",
-      engine: "openrouter",
-      id: "deepseek/deepseek-v4-flash",
-      configuredId: "deepseek/deepseek-v4-flash",
-      params: {},
-    };
     const line = formatStatusLine(
-      flash,
+      FLASH_MODEL,
       usage({ tokensIn: 100, tokensOut: 50, costUsd: 0.0042 }),
       true,
       fakeBudget(),
     );
     expect(line).toBe("[flash · 100 in / 50 out · $0.0042 · $0.43/$5.00 session · $2.10/$20.00 today]");
+  });
+
+  it("prints the cost alone on a metered turn that has no budget — never the word 'subscription'", () => {
+    // Reachable in one keystroke: a REPL captures its SessionBudget once, at
+    // startup, so opening on an Anthropic model and then `/model flash` runs
+    // metered turns with no budget object. Claiming `subscription` next to a
+    // dollar figure contradicts the dollar figure.
+    const line = formatStatusLine(
+      FLASH_MODEL,
+      usage({ tokensIn: 100, tokensOut: 50, costUsd: 0.0042 }),
+      true,
+      undefined,
+    );
+    expect(line).toBe("[flash · 100 in / 50 out · $0.0042]");
+    expect(line).not.toContain("subscription");
   });
 
   it("inserts the cached-tokens segment only when tokens were actually cached", () => {
@@ -563,6 +581,40 @@ describe("formatToolResultLine", () => {
   it("dims a success result on a TTY", () => {
     expect(formatToolResultLine("ok", false, true)).toBe("\x1b[2m  ⎿ ok\x1b[22m");
   });
+
+  it("names the tool when the result does not sit under its own call line", () => {
+    expect(formatToolResultLine("alpha\nbeta", false, false, "Read")).toBe("  ⎿ Read: alpha (+1 more line)");
+    expect(formatToolResultLine("boom", true, false, "Bash")).toBe("  ⎿ Bash: error: boom");
+    expect(formatToolResultLine("", false, false, "Read")).toBe("  ⎿ Read: (no output)");
+  });
+
+  it("styles the named form exactly like the unnamed one", () => {
+    expect(formatToolResultLine("ok", false, true, "Read")).toBe("\x1b[2m  ⎿ Read: ok\x1b[22m");
+    expect(formatToolResultLine("boom", true, true, "Read")).toContain("\x1b[31m");
+  });
+
+  it("an absent name is byte-identical to the form that has always been printed", () => {
+    // The serial case keeps today's output exactly: the call line is directly
+    // above, so naming the tool would only repeat it.
+    expect(formatToolResultLine("one\ntwo", false, false, undefined)).toBe(
+      formatToolResultLine("one\ntwo", false, false),
+    );
+  });
+});
+
+describe("describeStopReason", () => {
+  it("says nothing for a turn that simply ended", () => {
+    expect(describeStopReason("end_turn")).toBeUndefined();
+  });
+
+  it("names every other stop reason, including the turn cap", () => {
+    // `max_turns` had no case at all, so a turn the Anthropic CLI capped
+    // reprompted in silence — the one outcome a human cannot diagnose.
+    expect(describeStopReason("max_turns")).toBe("stopped: hit the configured turn cap for this session.");
+    for (const reason of ["max_tokens", "max_turns", "interrupted", "budget_exhausted", "refusal", "error"] as const) {
+      expect(describeStopReason(reason)).toMatch(/^stopped: /);
+    }
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -805,23 +857,47 @@ describe("thinking display", () => {
   });
 
   it("flushes buffered text before thinking, so on-screen order matches emission order", async () => {
+    // No trailing newline on the text, which is the real shape: `renderMarkdown`
+    // emits none either, so the flushed segment leaves the cursor mid-line and
+    // the header has to supply its own leading newline or fuse onto the prose
+    // (`Here is my plan.✱ thinking`).
     await run(
       [
-        { type: "text_delta", text: "text emitted first\n" },
+        { type: "text_delta", text: "Here is my plan." },
         { type: "thinking_delta", text: "weighing options" },
         { type: "thinking_delta", text: " a little more" },
-        { type: "text_delta", text: "text emitted last\n" },
+        { type: "text_delta", text: "text emitted last" },
         { type: "done", stopReason: "end_turn", text: "" },
       ],
       true,
     );
 
-    const first = combined.indexOf("text emitted first");
+    const first = combined.indexOf("Here is my plan.");
     const header = combined.indexOf("✱ thinking");
     const last = combined.indexOf("text emitted last");
     expect(first).toBeGreaterThanOrEqual(0);
     expect(header).toBeGreaterThan(first);
     expect(last).toBeGreaterThan(header);
+    // ...and the header starts its own line rather than trailing the text.
+    expect(combined.replace(ANSI, "")).toContain("Here is my plan.\n✱ thinking\n");
+  });
+
+  it("keeps one header across a usage event, which writes nothing at all", async () => {
+    // Providers interleave token accounting into a run of reasoning. `usage`
+    // renders nothing, so ending the run on it split one unbroken paragraph
+    // under two headers.
+    await run(
+      [
+        { type: "thinking_delta", text: "first half" },
+        { type: "usage", usage: { tokensIn: 10, tokensOut: 2, tokensCached: 0 } },
+        { type: "thinking_delta", text: " second half" },
+        { type: "done", stopReason: "end_turn", text: "" },
+      ],
+      true,
+    );
+
+    expect(stderr.match(/✱ thinking/g)).toHaveLength(1);
+    expect(stderr.replace(ANSI, "")).toContain("✱ thinking\nfirst half second half\n");
   });
 
   it("prints the ✱ thinking header exactly once for a contiguous run, dim on a TTY", async () => {
@@ -878,6 +954,213 @@ describe("thinking display", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Chrome ordering — every writer flushes the buffered text segment first
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** A session that streams the given deltas and then throws mid-turn. */
+function throwingSession(model: ResolvedModel, deltas: string[], error: Error): AgentSession {
+  return {
+    ref: { sessionId: `engine-${model.alias}`, projectHash: "proj" },
+    model,
+    send(): AsyncIterable<AgentEvent> {
+      return (async function* () {
+        for (const d of deltas) yield { type: "text_delta", text: d };
+        throw error;
+      })();
+    },
+    async interrupt() {},
+    async dispose() {},
+  };
+}
+
+describe("chrome ordering against buffered assistant text", () => {
+  const PERMS = createEvaluator({ allow: [], deny: [], ask: [] });
+  let combined = "";
+  let stderr = "";
+  let originalTTY: boolean | undefined;
+  let home: string;
+
+  async function runSession(session: AgentSession, tty: boolean): Promise<void> {
+    (process.stdout as unknown as { isTTY?: boolean }).isTTY = tty;
+    const input = new PassThrough();
+    input.write("go\n");
+    input.end();
+    await startRepl({
+      harness: fakeHarness(PERMS),
+      model: FABLE,
+      system: "You are the coordinator.",
+      permissions: PERMS,
+      cwd: "/repo",
+      sessionId: "S0",
+      projectHash: "proj",
+      home,
+      skills: [],
+      input,
+      startSession: async () => session,
+    });
+  }
+
+  const run = (events: AgentEvent[], tty: boolean): Promise<void> =>
+    runSession(eventSession(FABLE, events), tty);
+
+  beforeEach(() => {
+    combined = "";
+    stderr = "";
+    home = mkdtempSync(join(tmpdir(), "braid-repl-"));
+    originalTTY = (process.stdout as unknown as { isTTY?: boolean }).isTTY;
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+      combined += String(chunk);
+      return true;
+    });
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+      stderr += String(chunk);
+      combined += String(chunk);
+      return true;
+    });
+  });
+
+  afterEach(() => {
+    rmSync(home, { recursive: true, force: true });
+    (process.stdout as unknown as { isTTY?: boolean }).isTTY = originalTTY;
+  });
+
+  it("renders text emitted before a notice above that notice", async () => {
+    await run(
+      [
+        { type: "text_delta", text: "the model said this first" },
+        { type: "notice", level: "warn", message: "context is getting long" },
+        { type: "done", stopReason: "end_turn", text: "" },
+      ],
+      true,
+    );
+
+    // On a TTY the text is buffered until a boundary; a notice that did not
+    // flush first printed its chrome ABOVE the prose it followed.
+    const text = combined.indexOf("the model said this first");
+    const notice = combined.indexOf("context is getting long");
+    expect(text).toBeGreaterThanOrEqual(0);
+    expect(notice).toBeGreaterThan(text);
+  });
+
+  it("renders text emitted before an error above that error", async () => {
+    await run(
+      [
+        { type: "text_delta", text: "half an answer" },
+        { type: "error", error: { code: "internal", message: "boom", retryable: false } },
+        { type: "done", stopReason: "error", text: "" },
+      ],
+      true,
+    );
+
+    expect(combined.indexOf("half an answer")).toBeGreaterThanOrEqual(0);
+    expect(combined.indexOf("boom")).toBeGreaterThan(combined.indexOf("half an answer"));
+  });
+
+  it("renders text emitted between a tool call and its result above the ⎿ line", async () => {
+    await run(
+      [
+        { type: "tool_call", id: "t1", name: "Bash", input: { command: "echo hi" } },
+        { type: "text_delta", text: "narrating the call" },
+        { type: "tool_result", id: "t1", name: "Bash", output: "hi", isError: false },
+        { type: "done", stopReason: "end_turn", text: "" },
+      ],
+      true,
+    );
+
+    expect(combined.indexOf("narrating the call")).toBeGreaterThanOrEqual(0);
+    expect(combined.indexOf("⎿")).toBeGreaterThan(combined.indexOf("narrating the call"));
+  });
+
+  it("still renders the buffered segment when the stream throws mid-turn", async () => {
+    // The exception propagates past everything after the loop, so a flush
+    // placed there dropped every byte the model had already produced — the
+    // text that explains what the failed turn was doing.
+    await expect(
+      runSession(throwingSession(FABLE, ["a partial answer before the crash"], new Error("stream exploded")), true),
+    ).rejects.toThrow("stream exploded");
+
+    expect(combined).toContain("a partial answer before the crash");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Parallel tool calls — a result that cannot rely on the line above it
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("parallel tool-call results", () => {
+  const PERMS = createEvaluator({ allow: [], deny: [], ask: [] });
+  let stderr = "";
+  let originalTTY: boolean | undefined;
+  let home: string;
+
+  async function run(events: AgentEvent[]): Promise<void> {
+    // Off a TTY: the pairing is what is under test, not the styling.
+    (process.stdout as unknown as { isTTY?: boolean }).isTTY = false;
+    const input = new PassThrough();
+    input.write("go\n");
+    input.end();
+    await startRepl({
+      harness: fakeHarness(PERMS),
+      model: FABLE,
+      system: "You are the coordinator.",
+      permissions: PERMS,
+      cwd: "/repo",
+      sessionId: "S0",
+      projectHash: "proj",
+      home,
+      skills: [],
+      input,
+      startSession: async (m) => eventSession(m, events),
+    });
+  }
+
+  beforeEach(() => {
+    stderr = "";
+    home = mkdtempSync(join(tmpdir(), "braid-repl-"));
+    originalTTY = (process.stdout as unknown as { isTTY?: boolean }).isTTY;
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+      stderr += String(chunk);
+      return true;
+    });
+  });
+
+  afterEach(() => {
+    rmSync(home, { recursive: true, force: true });
+    (process.stdout as unknown as { isTTY?: boolean }).isTTY = originalTTY;
+  });
+
+  it("names each result's tool when a batch of calls is announced before any of them return", async () => {
+    await run([
+      { type: "tool_call", id: "t1", name: "Read", input: { file_path: "/a.ts" } },
+      { type: "tool_call", id: "t2", name: "Bash", input: { command: "echo hi" } },
+      { type: "tool_result", id: "t1", name: "Read", output: "alpha\nbeta", isError: false },
+      { type: "tool_result", id: "t2", name: "Bash", output: "hi", isError: false },
+      { type: "done", stopReason: "end_turn", text: "" },
+    ]);
+
+    // Neither ⎿ line sits under its own ● line, so both say which tool they
+    // are — otherwise Read's output reads as Bash's.
+    expect(stderr).toContain("  ⎿ Read: alpha (+1 more line)");
+    expect(stderr).toContain("  ⎿ Bash: hi");
+  });
+
+  it("leaves the serial case unnamed — the call line is directly above it", async () => {
+    await run([
+      { type: "tool_call", id: "t1", name: "Read", input: { file_path: "/a.ts" } },
+      { type: "tool_result", id: "t1", name: "Read", output: "alpha\nbeta", isError: false },
+      { type: "tool_call", id: "t2", name: "Bash", input: { command: "echo hi" } },
+      { type: "tool_result", id: "t2", name: "Bash", output: "hi", isError: false },
+      { type: "done", stopReason: "end_turn", text: "" },
+    ]);
+
+    expect(stderr).toContain("  ⎿ alpha (+1 more line)");
+    expect(stderr).toContain("  ⎿ hi");
+    expect(stderr).not.toContain("⎿ Read:");
+    expect(stderr).not.toContain("⎿ Bash:");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Heartbeat — the turn's proof of life (Item C)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -911,7 +1194,7 @@ describe("formatHeartbeatFrame", () => {
  * real interval is ever armed, so the on-TTY behaviour is asserted exactly and
  * a forgotten `clearInterval` cannot hang the suite.
  */
-function heartbeatHarness(tty: boolean) {
+function heartbeatHarness(tty: boolean, shouldDraw?: () => boolean) {
   const chunks: string[] = [];
   let ms = 0;
   let tick: (() => void) | undefined;
@@ -921,6 +1204,7 @@ function heartbeatHarness(tty: boolean) {
 
   const heartbeat = createHeartbeat({
     tty,
+    ...(shouldDraw ? { shouldDraw } : {}),
     write: (chunk) => {
       chunks.push(chunk);
     },
@@ -1066,19 +1350,113 @@ describe("createHeartbeat", () => {
     expect(h.armed).toBe(false);
     expect(h.chunks).toHaveLength(2);
   });
+
+  it("draws nothing while shouldDraw vetoes, and takes an existing frame off the line", () => {
+    // The two things a redraw would destroy: a writer parked mid-line (a
+    // thinking run between deltas) and readline's echo of type-ahead the user
+    // is entering during the turn. Neither goes through the write wrappers, so
+    // `clear()` never sees them — the veto is how the heartbeat is told.
+    let mayDraw = true;
+    const h = heartbeatHarness(true, () => mayDraw);
+
+    h.heartbeat.start();
+    h.tickSecond();
+    expect(h.chunks).toEqual([`${ERASE}\x1b[2m✻ 1s\x1b[22m`]);
+
+    // The user starts typing: the frame already on screen comes off (once),
+    // and no further frame lands on the line they are editing.
+    mayDraw = false;
+    h.tickSecond();
+    expect(h.chunks[1]).toBe(ERASE);
+    h.tickSecond();
+    h.tickSecond();
+    expect(h.chunks).toHaveLength(2);
+    expect(h.out).not.toContain("✻ 2s");
+
+    // They submit; the line is the heartbeat's again and redrawing resumes on
+    // the turn's own clock.
+    mayDraw = true;
+    h.tickSecond();
+    expect(h.chunks[2]).toBe(`${ERASE}\x1b[2m✻ 5s\x1b[22m`);
+  });
 });
+
+describe("heartbeatEnabled", () => {
+  it("requires BOTH streams to be terminals", () => {
+    expect(heartbeatEnabled(true, true)).toBe(true);
+    // The bug this pins: frames go to stderr, so `braid 2> log` filled the log
+    // with `\r` and CSI 2K while the old gate looked only at stdout.
+    expect(heartbeatEnabled(true, false)).toBe(false);
+    expect(heartbeatEnabled(false, true)).toBe(false);
+    expect(heartbeatEnabled(false, false)).toBe(false);
+  });
+});
+
+/**
+ * A session that lets whole heartbeat intervals elapse while its turn is in
+ * flight. Only `setInterval`/`clearInterval` are faked by the tests that use
+ * it, so the transcript writes each event awaits still behave normally — and
+ * the redraw the heartbeat schedules fires deterministically, mid-turn, with
+ * no real second of wall clock spent.
+ */
+function tickingSession(model: ResolvedModel, events: AgentEvent[]): AgentSession {
+  return {
+    ref: { sessionId: `engine-${model.alias}`, projectHash: "proj" },
+    model,
+    send(): AsyncIterable<AgentEvent> {
+      return (async function* () {
+        for (const ev of events) {
+          vi.advanceTimersByTime(3000);
+          yield ev;
+        }
+      })();
+    },
+    async interrupt() {},
+    async dispose() {},
+  };
+}
 
 describe("heartbeat turn flow", () => {
   const PERMS = createEvaluator({ allow: [], deny: [], ask: [] });
   let originalTTY: boolean | undefined;
+  let originalErrTTY: boolean | undefined;
   /** stdout and stderr together: the heartbeat must be absent from BOTH. */
   let combined = "";
   let home: string;
+
+  /** One turn on the given stream setup, with the redraw interval driven by
+   *  fake timers so a frame either lands or provably cannot. */
+  async function runTicking(stdoutTty: boolean, stderrTty: boolean): Promise<void> {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    (process.stdout as unknown as { isTTY?: boolean }).isTTY = stdoutTty;
+    (process.stderr as unknown as { isTTY?: boolean }).isTTY = stderrTty;
+    const input = new PassThrough();
+    input.write("go\n");
+    input.end();
+    await startRepl({
+      harness: fakeHarness(PERMS),
+      model: FABLE,
+      system: "You are the coordinator.",
+      permissions: PERMS,
+      cwd: "/repo",
+      sessionId: "S0",
+      projectHash: "proj",
+      home,
+      skills: [],
+      input,
+      startSession: async (m) =>
+        tickingSession(m, [
+          { type: "text_delta", text: "some reply text" },
+          { type: "done", stopReason: "end_turn", text: "" },
+        ]),
+    });
+  }
 
   beforeEach(() => {
     combined = "";
     home = mkdtempSync(join(tmpdir(), "braid-repl-"));
     originalTTY = (process.stdout as unknown as { isTTY?: boolean }).isTTY;
+    originalErrTTY = (process.stderr as unknown as { isTTY?: boolean }).isTTY;
     vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
       combined += String(chunk);
       return true;
@@ -1090,8 +1468,34 @@ describe("heartbeat turn flow", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     rmSync(home, { recursive: true, force: true });
     (process.stdout as unknown as { isTTY?: boolean }).isTTY = originalTTY;
+    (process.stderr as unknown as { isTTY?: boolean }).isTTY = originalErrTTY;
+  });
+
+  it("draws frames when both streams are terminals", async () => {
+    // The control for the test below: with the same harness and the same
+    // elapsed intervals a heartbeat that is allowed to run really does draw,
+    // so "no frame" there is a property of the gate, not of the fixture.
+    await runTicking(true, true);
+
+    expect(combined).toContain("✻");
+    expect(combined).toContain("\r\x1b[2K");
+  });
+
+  it("draws nothing when stderr is piped, however interactive stdout is", async () => {
+    // `braid 2> log` on a terminal: every frame goes to stderr, so gating the
+    // heartbeat on stdout alone filled the log with `\r` and CSI 2K.
+    await runTicking(true, false);
+
+    expect(combined).toContain("some reply text");
+    expect(combined).not.toContain("✻");
+    // `\r` on its own is readline's own echo of the submitted line on a
+    // terminal stdout; the erase — and CSI 2K in any form — is the heartbeat's
+    // alone, and neither half of it may be emitted.
+    expect(combined).not.toContain("\r\x1b[2K");
+    expect(combined).not.toContain("\x1b[2K");
   });
 
   it("never emits a frame, a carriage return, or an erase sequence off a TTY", async () => {

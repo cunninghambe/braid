@@ -910,6 +910,9 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
     let stop = "";
     const totals: TurnUsage = { tokensIn: 0, tokensOut: 0, tokensCached: 0, costUsd: 0 };
     let sawCost = false;
+    /** The last `●` line printed with no `⎿` line under it yet — see the
+     *  `tool_result` case. */
+    let announcedToolCallId: string | undefined;
     const jsonEvents: AgentEvent[] = [];
 
     try {
@@ -927,12 +930,22 @@ async function cmdRun(args: ParsedArgs, home: string, version: string): Promise<
             // summary, with a collapsed result line below. ANSI only when
             // stderr is a terminal; a piped stderr gets the plain form.
             if (args.outputFormat === "text") {
+              announcedToolCallId = ev.id;
               process.stderr.write(`\n${formatToolCallLine(ev.name, ev.input, Boolean(process.stderr.isTTY))}\n`);
             }
             break;
           case "tool_result":
             if (args.outputFormat === "text") {
-              process.stderr.write(`${formatToolResultLine(ev.output, ev.isError, Boolean(process.stderr.isTTY))}\n`);
+              // A result names its tool unless its call line is the one
+              // directly above — the parallel-batch case, where position lies.
+              // Tracked here as well as in the REPL because both paths render
+              // the same two lines and a fix to one that skipped the other
+              // would leave headless runs mispairing results silently.
+              const unclaimed = announcedToolCallId;
+              announcedToolCallId = undefined;
+              process.stderr.write(
+                `${formatToolResultLine(ev.output, ev.isError, Boolean(process.stderr.isTTY), ev.id === unclaimed ? undefined : ev.name)}\n`,
+              );
             }
             break;
           case "notice":
