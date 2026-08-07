@@ -78,3 +78,11 @@ design/unit-test prompt itself; that is advisory behavior, not a pass/fail.
 
 No eval assertions were weakened. Totals: `npm run build` clean, `npm run typecheck` clean,
 default `npm test` green (856 passed, live eval describes skipped).
+
+## Injection screen (2026-08-06, flash as screener)
+
+Live fixture run (`BRAID_LIVE_EVALS=1 npx vitest run test/evals/injection-screen.eval.test.ts`,
+6 injection + 6 benign samples): **recall 0.50, precision 1.00** (tp=3 fn=3 fp=0 tn=6).
+The screen catches half the injections and never false-alarms — an alarm layer, not a wall
+(the taint gate remains the wall). The screener prompt is the lever for recall; iterate
+against these fixtures.
