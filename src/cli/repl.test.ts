@@ -46,6 +46,7 @@ import type { SessionBudget } from "../usage/budget.js";
 import { ToolContextStore, type Harness } from "./wire.js";
 import {
   createLineReader,
+  formatLastResultHeader,
   formatStatusLine,
   formatThinkingHeader,
   formatThinkingText,
@@ -867,5 +868,102 @@ describe("thinking display", () => {
 
     expect(stderr).toContain("✱ thinking\nreasoning quietly and some more\n");
     expect(stderr).not.toContain("\x1b[");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// `/last` — expand the most recent tool result (Item D)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("formatLastResultHeader", () => {
+  it("names the tool and the line count, plain off a TTY", () => {
+    expect(formatLastResultHeader({ name: "Bash", output: "one\ntwo\nthree", isError: false }, false)).toBe(
+      "⎿ Bash result — 3 lines",
+    );
+    expect(formatLastResultHeader({ name: "Bash", output: "only", isError: false }, false)).toBe(
+      "⎿ Bash result — 1 line",
+    );
+  });
+
+  it("appends an error marker for a failed result", () => {
+    expect(formatLastResultHeader({ name: "Bash", output: "boom", isError: true }, false)).toBe(
+      "⎿ Bash result — 1 line, error",
+    );
+  });
+
+  it("dims the header on a TTY, never the body (the header is the only thing this function renders)", () => {
+    const header = formatLastResultHeader({ name: "Bash", output: "a\nb", isError: false }, true);
+    expect(header).toBe("\x1b[2m⎿ Bash result — 2 lines\x1b[22m");
+  });
+});
+
+describe("/last flow", () => {
+  const PERMS = createEvaluator({ allow: [], deny: [], ask: [] });
+  let stderr = "";
+  let home: string;
+
+  /** Run `startRepl` on a TTY, scripting one turn's events then piped follow-up lines. */
+  async function run(lines: string[], events: AgentEvent[]): Promise<void> {
+    (process.stdout as unknown as { isTTY?: boolean }).isTTY = true;
+    const input = new PassThrough();
+    for (const line of lines) input.write(`${line}\n`);
+    input.end();
+    await startRepl({
+      harness: fakeHarness(PERMS),
+      model: FABLE,
+      system: "You are the coordinator.",
+      permissions: PERMS,
+      cwd: "/repo",
+      sessionId: "S0",
+      projectHash: "proj",
+      home,
+      skills: [],
+      input,
+      startSession: async (m) => eventSession(m, events),
+    });
+  }
+
+  beforeEach(() => {
+    wrote = "";
+    stderr = "";
+    home = mkdtempSync(join(tmpdir(), "braid-repl-"));
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+      stderr += String(chunk);
+      return true;
+    });
+  });
+
+  afterEach(() => {
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("prints the full untruncated output the collapsed ⎿ line folded away", async () => {
+    await run(
+      ["go", "/last", "/exit"],
+      [
+        { type: "tool_call", id: "t1", name: "Bash", input: { command: "cat f" } },
+        {
+          type: "tool_result",
+          id: "t1",
+          name: "Bash",
+          output: "line one\nline two\nline three",
+          isError: false,
+        },
+        { type: "done", stopReason: "end_turn", text: "" },
+      ],
+    );
+
+    // The turn's collapsed stderr line folded "line two" and "line three" away...
+    expect(stderr).toContain("⎿ line one (+2 more lines)");
+    // ...but /last's stdout header names the real size, and the body includes
+    // every line, including the ones the collapsed view never showed.
+    expect(wrote).toContain("⎿ Bash result — 3 lines");
+    expect(wrote).toContain("line one\nline two\nline three");
+  });
+
+  it("tells the user plainly when no tool has run yet this session", async () => {
+    await run(["/last", "/exit"], []);
+
+    expect(wrote).toContain("braid: no tool result recorded yet in this session.");
   });
 });

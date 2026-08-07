@@ -120,6 +120,7 @@ const HELP_TEXT = `Slash commands:
   /skills          List discovered skills
   /model           Show current model; /model <alias> switches (new session)
   /resume          List recent sessions for this project
+  /last            Expand the full output of the most recent tool result
 
 Ctrl-C during a reply interrupts that turn and returns to the prompt.
 Ctrl-C at an empty prompt, or Ctrl-D, exits.
@@ -525,6 +526,226 @@ export function formatThinkingText(text: string, ansi: boolean): string {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Heartbeat — proof of life during the silent stretches of a turn
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Marker for the heartbeat frame. A third glyph, distinct from the `●` of a
+ * tool call and the `✱` of a thinking header: those two are records of
+ * something that happened and stay in scrollback, while the heartbeat is a
+ * transient that erases itself and must never be mistaken for either.
+ */
+const HEARTBEAT_MARKER = "✻";
+
+/** Redraw cadence. Roughly a second — fast enough to read as a live clock,
+ *  slow enough that a turn is not a stream of terminal writes. */
+const HEARTBEAT_INTERVAL_MS = 1000;
+
+/**
+ * Carriage return + "erase entire line" (CSI 2K): puts the cursor back at
+ * column 0 and blanks the row. Both halves matter — `\r` alone would leave the
+ * tail of a longer previous frame (`✻ 1m 05s` overwritten by `✻ 9s`) sitting
+ * on screen as garbage. This is the ONLY sequence the heartbeat emits besides
+ * the frame itself, and it is what makes "redraw in place" and "get out of the
+ * way of a real write" the same operation.
+ */
+const HEARTBEAT_ERASE = "\r\x1b[2K";
+
+/**
+ * The heartbeat's text for an elapsed duration: `✻ 0s`, `✻ 12s`, and from a
+ * minute on `✻ 1m 05s`.
+ *
+ * Seconds are zero-padded in the minutes form and not before it, so the field
+ * stops changing width once it is long enough to matter — a frame that
+ * shuffled between `✻ 1m 5s` and `✻ 1m 12s` would jitter under a fixed-width
+ * cursor. Minutes are not rolled up into hours: a turn measured in hours is a
+ * pathology the human should see stated plainly as `✻ 184m 12s`, not softened.
+ * Non-finite and negative inputs clamp to zero rather than rendering `NaN` —
+ * a clock that has gone wrong must not be what breaks the display.
+ */
+export function formatHeartbeatFrame(elapsedMs: number): string {
+  const safeMs = Number.isFinite(elapsedMs) ? elapsedMs : 0;
+  const total = Math.max(0, Math.floor(safeMs / 1000));
+  if (total < 60) return `${HEARTBEAT_MARKER} ${total}s`;
+  return `${HEARTBEAT_MARKER} ${Math.floor(total / 60)}m ${String(total % 60).padStart(2, "0")}s`;
+}
+
+/**
+ * What a timer handle has to offer the heartbeat. Node's `setInterval` returns
+ * a `Timeout`, which satisfies this structurally; a test double supplies the
+ * same shape without a real timer. `unref` is optional because a double has no
+ * event loop to detach from.
+ */
+export interface HeartbeatHandle {
+  unref?: () => void;
+}
+
+export interface HeartbeatOptions {
+  /** The single gate on the whole feature — see `createHeartbeat`. */
+  tty: boolean;
+  /** Sink for frames and erases. Defaults to stderr (chrome, not content). */
+  write?: (chunk: string) => void;
+  /** Clock. Injectable so unit tests can assert exact frame text. */
+  now?: () => number;
+  intervalMs?: number;
+  setIntervalImpl?: (fn: () => void, ms: number) => HeartbeatHandle;
+  clearIntervalImpl?: (handle: HeartbeatHandle) => void;
+}
+
+/**
+ * The turn-lifetime heartbeat. `start` at the top of a turn, `stop` at the
+ * bottom, `pause`/`resume` around anything that reads from the terminal, and
+ * `clear` before literally every other write.
+ */
+export interface Heartbeat {
+  /** Begin a turn: reset the elapsed clock and arm the redraw interval. */
+  start(): void;
+  /** Erase the frame currently on screen, if any. Idempotent and cheap. */
+  clear(): void;
+  /** Stop redrawing and erase, keeping the turn's elapsed clock running. */
+  pause(): void;
+  /** Undo a `pause` — no-op unless a turn is still active. */
+  resume(): void;
+  /** End the turn: disarm the interval and erase. */
+  stop(): void;
+}
+
+/**
+ * A one-line "this turn is still alive" indicator for a terminal.
+ *
+ * Exists because the REPL is silent for long stretches by design: assistant
+ * text is buffered until a segment boundary (see `flushTextSegment`) and a
+ * tool call produces nothing at all until it returns, so a working turn and a
+ * hung one look identical. The frame is the difference.
+ *
+ * Three constraints shape the whole design:
+ *
+ *  - **TTY only.** `\r` and CSI 2K are cursor control, not text; on a pipe
+ *    they are corruption of a stream something else is parsing. Off a TTY
+ *    `start` returns without arming anything, so not one frame, carriage
+ *    return, or erase sequence can ever be emitted — the gate is here rather
+ *    than at each write site so there is exactly one place to get it right.
+ *  - **The frame owns its line, and only until someone else needs it.** Every
+ *    real write during a turn calls `clear()` first (through `startRepl`'s
+ *    `writeOut`/`writeErr` wrappers), so output never lands appended to a
+ *    stale `✻ 12s`. Single-threaded JS makes this sufficient: the interval
+ *    callback cannot fire between a `clear()` and the write that follows it.
+ *  - **The process must still be able to exit.** The interval is `unref`'d on
+ *    arm and cleared on stop/pause, so a heartbeat can never be the reason
+ *    Node stays alive or a test hangs.
+ *
+ * No frame is drawn at `start` — the first one lands a full interval in. A
+ * turn that finishes in 200ms therefore prints nothing at all, which is the
+ * point: the heartbeat is for silence long enough to be worrying, not for
+ * every turn.
+ */
+export function createHeartbeat(options: HeartbeatOptions): Heartbeat {
+  const write = options.write ?? ((chunk: string) => void process.stderr.write(chunk));
+  const now = options.now ?? (() => Date.now());
+  const intervalMs = options.intervalMs ?? HEARTBEAT_INTERVAL_MS;
+  const setIntervalImpl =
+    options.setIntervalImpl ??
+    ((fn: () => void, ms: number): HeartbeatHandle => setInterval(fn, ms) as unknown as HeartbeatHandle);
+  const clearIntervalImpl =
+    options.clearIntervalImpl ??
+    ((handle: HeartbeatHandle): void => clearInterval(handle as unknown as NodeJS.Timeout));
+
+  /** The armed interval, or undefined when paused/stopped. */
+  let handle: HeartbeatHandle | undefined;
+  /** True between `start` and `stop`, across any number of pauses. */
+  let active = false;
+  /** True only while a frame is actually on screen — what makes `clear`
+   *  idempotent and keeps it from emitting an erase into a clean line. */
+  let drawn = false;
+  let startedAt = 0;
+
+  const draw = (): void => {
+    write(`${HEARTBEAT_ERASE}${MD_DIM}${formatHeartbeatFrame(now() - startedAt)}${MD_RESET_EM}`);
+    drawn = true;
+  };
+
+  const erase = (): void => {
+    if (!drawn) return;
+    drawn = false;
+    write(HEARTBEAT_ERASE);
+  };
+
+  const arm = (): void => {
+    if (handle) return;
+    handle = setIntervalImpl(draw, intervalMs);
+    // Belt and braces: a cleared interval already lets the process exit, but
+    // an unref'd one cannot hold it open even if a clear is ever missed.
+    handle.unref?.();
+  };
+
+  const disarm = (): void => {
+    if (!handle) return;
+    clearIntervalImpl(handle);
+    handle = undefined;
+  };
+
+  return {
+    start(): void {
+      if (!options.tty) return;
+      startedAt = now();
+      active = true;
+      arm();
+    },
+    clear: erase,
+    pause(): void {
+      if (!active) return;
+      disarm();
+      erase();
+    },
+    resume(): void {
+      if (!active) return;
+      arm();
+    },
+    stop(): void {
+      active = false;
+      disarm();
+      erase();
+    },
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Last tool result (`/last`) — full, untruncated expansion of the collapsed line
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * State `/last` expands: the most recent `tool_result` event of the session.
+ * Tracked session-wide, not per-turn — the `⎿` line the human wants to see in
+ * full rarely gets revisited in the same turn it printed on, and "the last
+ * one, whenever it happened" is the useful notion, not "the last one this
+ * turn". A `/model` switch does not clear it either: switching engines starts
+ * a fresh engine session, but the human's "what did that tool actually
+ * print" question spans the switch, and nothing about picking a new model
+ * invalidates a still-true answer.
+ */
+export interface LastToolResult {
+  name: string;
+  output: string;
+  isError: boolean;
+}
+
+/**
+ * The header `/last` prints above the raw output, e.g. `⎿ Bash result — 42
+ * lines, error` or `⎿ Bash result — 3 lines`. Reuses the `⎿` marker of the
+ * collapsed line so the two visibly correspond, but names the SIZE rather
+ * than a preview — the preview is exactly what `/last` exists to get past.
+ * Dim on a TTY, like the collapsed line; the body that follows is never
+ * dimmed, truncated, or markdown-rendered, because it must be exactly what
+ * the tool returned.
+ */
+export function formatLastResultHeader(result: LastToolResult, ansi: boolean): string {
+  const lines = result.output.split(/\r?\n/).length;
+  const size = `${lines} line${lines === 1 ? "" : "s"}${result.isError ? ", error" : ""}`;
+  const header = `⎿ ${result.name} result — ${size}`;
+  return ansi ? `${MD_DIM}${header}${MD_RESET_EM}` : header;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Line input — ONE reader, shared by the main prompt and by approval questions
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -759,6 +980,10 @@ interface SlashRuntime {
   live: () => ReplSession;
   /** `/model <alias>`: end the current session and start a new one on it. */
   switchCoordinator: (selector: string) => Promise<boolean>;
+  /** Captured once for the whole REPL — see `startRepl`'s `tty` for why. */
+  tty: boolean;
+  /** `/last`: the most recent `tool_result` of the session, if any has run yet. */
+  lastToolResult: () => LastToolResult | undefined;
 }
 
 async function handleSlashCommand(
@@ -812,6 +1037,18 @@ async function handleSlashCommand(
       return "continue";
     }
 
+    case "/last": {
+      const result = runtime.lastToolResult();
+      if (!result) {
+        process.stdout.write("braid: no tool result recorded yet in this session.\n");
+        return "continue";
+      }
+      // Header then the FULL raw body — untruncated, un-markdown-rendered,
+      // exactly what the collapsed `⎿` line folded away.
+      process.stdout.write(`${formatLastResultHeader(result, runtime.tty)}\n${result.output}\n`);
+      return "continue";
+    }
+
     default:
       process.stderr.write(`braid: unknown command "${cmd}". Type /help for a list of commands.\n`);
       return "continue";
@@ -840,6 +1077,39 @@ export async function startRepl(options: ReplOptions): Promise<number> {
   const reader = createLineReader(rl);
 
   /**
+   * Proof of life for the silent stretches of a turn (see `createHeartbeat`).
+   * Off a TTY this object is inert in every method, so nothing below needs to
+   * re-check `tty` before touching it. The writer is a closure rather than a
+   * captured `process.stderr.write` so it resolves at call time — the same
+   * reason every other write in this file goes through `process.stderr`
+   * directly.
+   */
+  const heartbeat = createHeartbeat({
+    tty,
+    write: (chunk) => void process.stderr.write(chunk),
+  });
+
+  /**
+   * The single choke point that keeps the heartbeat's invariant true: erase
+   * the frame, then write. EVERY write in this function goes through one of
+   * these two — segment flushes, tool lines, thinking, notices, errors,
+   * interrupt messages, the status footer — because the invariant is not
+   * "most writes clear first" but "all of them do", and a wrapper is the only
+   * form of that which survives someone adding a new `case` to the event
+   * switch. Off a TTY (or with no frame on screen) `clear()` writes nothing,
+   * so piped output is byte-identical to what it was before the heartbeat
+   * existed.
+   */
+  const writeOut = (chunk: string): void => {
+    heartbeat.clear();
+    process.stdout.write(chunk);
+  };
+  const writeErr = (chunk: string): void => {
+    heartbeat.clear();
+    process.stderr.write(chunk);
+  };
+
+  /**
    * Re-style the line the user just submitted. readline has already echoed it
    * unstyled — indistinguishable in scrollback from the model's reply — so on
    * a TTY the cursor steps back over the echoed row(s) and reprints the line
@@ -851,7 +1121,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
     if (!tty) return;
     const columns = process.stdout.columns ?? 80;
     const rows = Math.max(1, Math.ceil((rawLine.length + 2) / columns));
-    process.stdout.write(`\x1b[${rows}A\x1b[0J${MD_DIM}${FG_CYAN}> ${rawLine}\x1b[0m\n`);
+    writeOut(`\x1b[${rows}A\x1b[0J${MD_DIM}${FG_CYAN}> ${rawLine}\x1b[0m\n`);
   };
 
   let turnActive = false;
@@ -875,6 +1145,13 @@ export async function startRepl(options: ReplOptions): Promise<number> {
    */
   let inThinkingRun = false;
   let thinkingAtLineStart = true;
+  /**
+   * The most recent `tool_result` of the session, for `/last`. Survives
+   * across turns and across a `/model` switch — see `LastToolResult`'s doc
+   * comment for why neither event clears it. `undefined` until the first
+   * tool call of the session resolves.
+   */
+  let lastToolResult: LastToolResult | undefined;
 
   /**
    * The interactive half of SPEC §6.5's `ask`. This is the only reason an
@@ -883,16 +1160,30 @@ export async function startRepl(options: ReplOptions): Promise<number> {
    * Runs *during* a turn — the engine is blocked inside a tool call waiting on
    * this promise. Delegates to `resolveApproval`, which reads through the same
    * single `reader` the prompt uses and never reads from a non-TTY stdin.
+   *
+   * The heartbeat is paused for the whole question rather than merely cleared
+   * before it. `clear()` is enough for a write, which completes before the
+   * next frame can be scheduled; a question is different — it lasts as long as
+   * the human takes to answer, and a redraw landing mid-answer would erase the
+   * y/n/a they were halfway through typing on the shared readline. Resumed in
+   * a `finally` so a cancelled or throwing prompt cannot leave the rest of the
+   * turn without its indicator.
    */
-  const requestApproval: ApprovalFn = (request) =>
-    resolveApproval({
-      request,
-      scope: approvalScopeFor(request.toolName, request.input, request.decision),
-      reader,
-      setCancel: (fn) => {
-        cancelApproval = fn;
-      },
-    });
+  const requestApproval: ApprovalFn = async (request) => {
+    heartbeat.pause();
+    try {
+      return await resolveApproval({
+        request,
+        scope: approvalScopeFor(request.toolName, request.input, request.decision),
+        reader,
+        setCancel: (fn) => {
+          cancelApproval = fn;
+        },
+      });
+    } finally {
+      heartbeat.resume();
+    }
+  };
 
   /**
    * Register the approver — and the broker, if there is one — under the
@@ -996,7 +1287,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
   const switchCoordinator = async (selector: string): Promise<boolean> => {
     const current = live;
     if (!current) {
-      process.stderr.write("braid: no session to switch.\n");
+      writeErr("braid: no session to switch.\n");
       return false;
     }
     let nextModel: ResolvedModel;
@@ -1004,7 +1295,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
       nextModel = harness.models.resolve(selector);
     } catch {
       const aliases = harness.models.list().map((m) => m.alias).sort().join(", ");
-      process.stderr.write(`braid: unknown model "${selector}". Available models: ${aliases}\n`);
+      writeErr(`braid: unknown model "${selector}". Available models: ${aliases}\n`);
       return false;
     }
 
@@ -1018,9 +1309,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
 
     // One line, the way `resume` announces itself: name the new session and
     // the model that now drives it.
-    process.stdout.write(
-      `\nbraid — new session ${nextId} on ${nextModel.alias}, continued from ${previousId}\n\n`,
-    );
+    writeOut(`\nbraid — new session ${nextId} on ${nextModel.alias}, continued from ${previousId}\n\n`);
     return true;
   };
 
@@ -1031,18 +1320,18 @@ export async function startRepl(options: ReplOptions): Promise<number> {
       // interrupt has nothing to interrupt.
       const cancel = cancelApproval;
       cancelApproval = undefined;
-      process.stdout.write("\n^C — approval cancelled; interrupting…\n");
+      writeOut("\n^C — approval cancelled; interrupting…\n");
       cancel();
       void live?.session.interrupt();
       return;
     }
     if (turnActive) {
-      process.stdout.write("\n^C — interrupting…\n");
+      writeOut("\n^C — interrupting…\n");
       void live?.session.interrupt();
       return;
     }
     exiting = true;
-    process.stdout.write("\n");
+    writeOut("\n");
     rl.close();
   };
   rl.on("SIGINT", onSigint);
@@ -1050,6 +1339,8 @@ export async function startRepl(options: ReplOptions): Promise<number> {
   const slashRuntime: SlashRuntime = {
     live: () => live as ReplSession,
     switchCoordinator,
+    tty,
+    lastToolResult: () => lastToolResult,
   };
 
   /**
@@ -1180,6 +1471,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
               process.stderr.write(`\n${formatToolCallLine(ev.name, ev.input, tty)}\n`);
               break;
             case "tool_result":
+              lastToolResult = { name: ev.name, output: ev.output, isError: ev.isError };
               process.stderr.write(`${formatToolResultLine(ev.output, ev.isError, tty)}\n`);
               break;
             case "notice":
