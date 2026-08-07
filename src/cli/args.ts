@@ -11,7 +11,7 @@ export interface ParsedArgs {
   prompt?: string;
   /** Coordinator model selector (-m/--model). */
   model?: string;
-  /** Start a security-domain session (--security): security coordinator + worker. */
+  /** Start a security session (--security): routes to models without cyber classifiers. */
   security: boolean;
   /** Run as a named agent from the registry (--agent). */
   agent?: string;
@@ -64,7 +64,7 @@ Usage:
   braid                          Interactive REPL (default coordinator)
   braid -p "<prompt>"            Headless run, prints the result
   braid -m <alias> -p "<...>"    Run with a specific coordinator model
-  braid --security -p "<...>"    Security session (security coordinator + worker)
+  braid --security -p "<...>"    Security session (kimi + flash: no cyber classifiers)
   braid --agent <name> -p "..."  Run as a named agent
   braid -c | braid resume <id>   Continue / resume a session
 
