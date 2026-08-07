@@ -1116,7 +1116,7 @@ describe("heartbeat turn flow", () => {
           { type: "text_delta", text: "some reply text" },
           { type: "tool_call", id: "t1", name: "Bash", input: { command: "echo hi" } },
           { type: "tool_result", id: "t1", name: "Bash", output: "hi", isError: false },
-          { type: "notice", message: "a notice" },
+          { type: "notice", level: "info", message: "a notice" },
           { type: "done", stopReason: "end_turn", text: "" },
         ]),
     });
