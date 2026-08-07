@@ -1363,7 +1363,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
     if (pendingText.length === 0) return;
     const rendered = tty ? renderMarkdown(pendingText, { ansi: true }) : pendingText;
     pendingText = "";
-    process.stdout.write(rendered);
+    writeOut(rendered);
   };
 
   /**
@@ -1380,13 +1380,13 @@ export async function startRepl(options: ReplOptions): Promise<number> {
   const endThinkingRun = (): void => {
     if (!inThinkingRun) return;
     inThinkingRun = false;
-    if (!thinkingAtLineStart) process.stderr.write("\n");
+    if (!thinkingAtLineStart) writeErr("\n");
   };
 
   try {
     live = await openSession(options.model, options.sessionId, options.resumeFrom);
 
-    process.stdout.write(
+    writeOut(
       `braid — ${formatModelLine(live.model)}\n` +
         `cwd: ${cwd}\n` +
         `session: ${live.sessionId}${live.resumeFrom ? " (resumed)" : ""}\n` +
@@ -1421,8 +1421,12 @@ export async function startRepl(options: ReplOptions): Promise<number> {
       // that actually serves it.
       const session = live!;
       turnActive = true;
+      // Armed for the whole turn, before the first byte of it is written: the
+      // silence this covers can start immediately (a turn whose first event is
+      // a slow tool call), not just after some output has appeared.
+      heartbeat.start();
       syncSession(session);
-      process.stdout.write("\n");
+      writeOut("\n");
 
       const userInput = { type: "text" as const, text: line };
       await appendTurnStart(projectHash, session.sessionId, userInput, home);
@@ -1445,7 +1449,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
               // segment renders whole and formatted. Non-TTY: stream raw now —
               // piped output must stay byte-identical to the model's emission.
               if (tty) pendingText += ev.text;
-              else process.stdout.write(ev.text);
+              else writeOut(ev.text);
               break;
             case "thinking_delta":
               if (!inThinkingRun) {
@@ -1457,9 +1461,9 @@ export async function startRepl(options: ReplOptions): Promise<number> {
                 flushTextSegment();
                 inThinkingRun = true;
                 thinkingAtLineStart = true;
-                process.stderr.write(`${formatThinkingHeader(tty)}\n`);
+                writeErr(`${formatThinkingHeader(tty)}\n`);
               }
-              process.stderr.write(formatThinkingText(ev.text, tty));
+              writeErr(formatThinkingText(ev.text, tty));
               if (ev.text.length > 0) thinkingAtLineStart = ev.text.endsWith("\n");
               break;
             case "tool_call":
@@ -1468,16 +1472,14 @@ export async function startRepl(options: ReplOptions): Promise<number> {
               // engine may have settled mid-turn.
               syncSession(session);
               flushTextSegment();
-              process.stderr.write(`\n${formatToolCallLine(ev.name, ev.input, tty)}\n`);
+              writeErr(`\n${formatToolCallLine(ev.name, ev.input, tty)}\n`);
               break;
             case "tool_result":
               lastToolResult = { name: ev.name, output: ev.output, isError: ev.isError };
-              process.stderr.write(`${formatToolResultLine(ev.output, ev.isError, tty)}\n`);
+              writeErr(`${formatToolResultLine(ev.output, ev.isError, tty)}\n`);
               break;
             case "notice":
-              process.stderr.write(
-                tty ? `${FG_YELLOW}braid: ${ev.message}${FG_RESET}\n` : `braid: ${ev.message}\n`,
-              );
+              writeErr(tty ? `${FG_YELLOW}braid: ${ev.message}${FG_RESET}\n` : `braid: ${ev.message}\n`);
               break;
             case "usage":
               totals.tokensIn += ev.usage.tokensIn;
@@ -1489,7 +1491,7 @@ export async function startRepl(options: ReplOptions): Promise<number> {
               }
               break;
             case "error":
-              process.stderr.write(
+              writeErr(
                 tty
                   ? `\n${FG_RED}braid: ${ev.error.code}: ${ev.error.message}${FG_RESET}\n`
                   : `\nbraid: ${ev.error.code}: ${ev.error.message}\n`,
@@ -1502,6 +1504,12 @@ export async function startRepl(options: ReplOptions): Promise<number> {
         }
       } finally {
         turnActive = false;
+        // The turn is over however it ended — normally, interrupted, or by a
+        // throw — so the indicator goes first, before anything below writes
+        // the trailing newline and the footer. Ordered ahead of
+        // `endThinkingRun` only because there is no reason to leave a live
+        // interval armed across the writes that close the turn out.
+        heartbeat.stop();
         // A turn that ends mid-run — interrupted, or a stream that threw
         // before its `done` — still owes the closing newline.
         endThinkingRun();
@@ -1527,20 +1535,24 @@ export async function startRepl(options: ReplOptions): Promise<number> {
         home,
       );
 
-      process.stdout.write("\n");
+      writeOut("\n");
       if (stop) {
         const why = describeStopReason(stop);
-        if (why) process.stderr.write(tty ? `${FG_YELLOW}${why}${FG_RESET}\n` : `${why}\n`);
+        if (why) writeErr(tty ? `${FG_YELLOW}${why}${FG_RESET}\n` : `${why}\n`);
       }
       // Dimmed: the footer is bookkeeping, and bookkeeping should recede next
       // to the reply it follows.
       const status = formatStatusLine(session.model, totals, sawCost, budget);
-      process.stderr.write(tty ? `${MD_DIM}${status}${MD_RESET_EM}\n` : `${status}\n`);
+      writeErr(tty ? `${MD_DIM}${status}${MD_RESET_EM}\n` : `${status}\n`);
 
       if (exiting) break;
       rl.prompt();
     }
   } finally {
+    // Covers the paths the per-turn `finally` cannot: a throw from
+    // `openSession` before any turn ran, or any future early exit. Stopping an
+    // already-stopped heartbeat writes nothing.
+    heartbeat.stop();
     rl.off("SIGINT", onSigint);
     rl.close();
     await live?.session.dispose();

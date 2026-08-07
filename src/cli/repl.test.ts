@@ -19,6 +19,10 @@
  *  - the thinking display: the `✱ thinking` header that opens each contiguous
  *    run, the flush that keeps on-screen order equal to emission order despite
  *    assistant text being buffered, and the TTY gate on its dim styling.
+ *  - the turn heartbeat: the pure frame formatter, the heartbeat object driven
+ *    by an injected clock and timer (no real time passes, nothing to hang on),
+ *    and the flow-level guarantee that a piped run never sees a frame, a
+ *    carriage return, or an erase sequence.
  */
 
 import { mkdtempSync, rmSync } from "node:fs";
@@ -45,7 +49,9 @@ import { createEvaluator } from "../permissions/evaluator.js";
 import type { SessionBudget } from "../usage/budget.js";
 import { ToolContextStore, type Harness } from "./wire.js";
 import {
+  createHeartbeat,
   createLineReader,
+  formatHeartbeatFrame,
   formatLastResultHeader,
   formatStatusLine,
   formatThinkingHeader,
@@ -868,6 +874,261 @@ describe("thinking display", () => {
 
     expect(stderr).toContain("✱ thinking\nreasoning quietly and some more\n");
     expect(stderr).not.toContain("\x1b[");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Heartbeat — the turn's proof of life (Item C)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("formatHeartbeatFrame", () => {
+  it("counts whole elapsed seconds below a minute", () => {
+    expect(formatHeartbeatFrame(0)).toBe("✻ 0s");
+    expect(formatHeartbeatFrame(999)).toBe("✻ 0s");
+    expect(formatHeartbeatFrame(1000)).toBe("✻ 1s");
+    expect(formatHeartbeatFrame(12_400)).toBe("✻ 12s");
+    expect(formatHeartbeatFrame(59_999)).toBe("✻ 59s");
+  });
+
+  it("switches to `Nm SSs` at a minute, zero-padding the seconds so the field stops jittering", () => {
+    expect(formatHeartbeatFrame(60_000)).toBe("✻ 1m 00s");
+    expect(formatHeartbeatFrame(65_000)).toBe("✻ 1m 05s");
+    expect(formatHeartbeatFrame(125_500)).toBe("✻ 2m 05s");
+    // Minutes are never rolled up into hours: a turn this long is a pathology
+    // the human should see stated plainly.
+    expect(formatHeartbeatFrame(3_600_000)).toBe("✻ 60m 00s");
+  });
+
+  it("clamps a negative or non-finite elapsed value instead of rendering NaN", () => {
+    expect(formatHeartbeatFrame(-5000)).toBe("✻ 0s");
+    expect(formatHeartbeatFrame(Number.NaN)).toBe("✻ 0s");
+    expect(formatHeartbeatFrame(Number.POSITIVE_INFINITY)).toBe("✻ 0s");
+  });
+});
+
+/**
+ * A heartbeat wired to an injected clock and timer: no real time passes and no
+ * real interval is ever armed, so the on-TTY behaviour is asserted exactly and
+ * a forgotten `clearInterval` cannot hang the suite.
+ */
+function heartbeatHarness(tty: boolean) {
+  const chunks: string[] = [];
+  let ms = 0;
+  let tick: (() => void) | undefined;
+  let armCount = 0;
+  let disarmCount = 0;
+  let unrefCount = 0;
+
+  const heartbeat = createHeartbeat({
+    tty,
+    write: (chunk) => {
+      chunks.push(chunk);
+    },
+    now: () => ms,
+    intervalMs: 1000,
+    setIntervalImpl: (fn) => {
+      tick = fn;
+      armCount += 1;
+      return {
+        unref: () => {
+          unrefCount += 1;
+        },
+      };
+    },
+    clearIntervalImpl: () => {
+      tick = undefined;
+      disarmCount += 1;
+    },
+  });
+
+  return {
+    heartbeat,
+    chunks,
+    /** One real second: advance the clock, then fire the interval if armed. */
+    tickSecond(): void {
+      ms += 1000;
+      tick?.();
+    },
+    /** Time passing with no interval firing — a pause, or a slow tool. */
+    advance(by: number): void {
+      ms += by;
+    },
+    get armed(): boolean {
+      return tick !== undefined;
+    },
+    get armCount(): number {
+      return armCount;
+    },
+    get disarmCount(): number {
+      return disarmCount;
+    },
+    get unrefCount(): number {
+      return unrefCount;
+    },
+    get out(): string {
+      return chunks.join("");
+    },
+  };
+}
+
+const ERASE = "\r\x1b[2K";
+
+describe("createHeartbeat", () => {
+  it("is completely inert off a TTY — not a frame, a carriage return, or an erase", () => {
+    const h = heartbeatHarness(false);
+
+    h.heartbeat.start();
+    h.tickSecond();
+    h.tickSecond();
+    h.heartbeat.clear();
+    h.heartbeat.pause();
+    h.heartbeat.resume();
+    h.heartbeat.stop();
+
+    expect(h.chunks).toEqual([]);
+    expect(h.armCount).toBe(0);
+  });
+
+  it("draws no frame until the first interval fires, then redraws in place with no newline", () => {
+    const h = heartbeatHarness(true);
+
+    h.heartbeat.start();
+    // A turn that finishes inside the first second prints nothing at all.
+    expect(h.chunks).toEqual([]);
+
+    h.tickSecond();
+    expect(h.chunks).toEqual([`${ERASE}\x1b[2m✻ 1s\x1b[22m`]);
+
+    h.tickSecond();
+    expect(h.chunks[1]).toBe(`${ERASE}\x1b[2m✻ 2s\x1b[22m`);
+    // In place: every frame is prefixed by the erase and ends without a newline.
+    expect(h.out).not.toContain("\n");
+  });
+
+  it("clear() erases a drawn frame exactly once and writes nothing into a clean line", () => {
+    const h = heartbeatHarness(true);
+
+    h.heartbeat.start();
+    h.tickSecond();
+    h.heartbeat.clear();
+    expect(h.chunks[1]).toBe(ERASE);
+
+    // Idempotent: the second call has no frame to erase, so it emits nothing —
+    // which is what makes `writeOut`/`writeErr` free to call it on every write.
+    h.heartbeat.clear();
+    expect(h.chunks).toHaveLength(2);
+  });
+
+  it("pause() disarms and erases; resume() re-arms on the same turn clock", () => {
+    const h = heartbeatHarness(true);
+
+    h.heartbeat.start();
+    h.tickSecond();
+    h.heartbeat.pause();
+
+    expect(h.armed).toBe(false);
+    expect(h.disarmCount).toBe(1);
+    expect(h.chunks[1]).toBe(ERASE);
+
+    // The human spends five seconds at the approval prompt: no redraw can land
+    // on the line they are typing, because nothing is armed to fire.
+    h.advance(5000);
+    expect(h.chunks).toHaveLength(2);
+
+    h.heartbeat.resume();
+    expect(h.armed).toBe(true);
+    expect(h.armCount).toBe(2);
+
+    // Elapsed is the TURN's, not the un-paused portion of it: the wait was
+    // part of how long this turn has been running.
+    h.tickSecond();
+    expect(h.chunks[2]).toBe(`${ERASE}\x1b[2m✻ 7s\x1b[22m`);
+  });
+
+  it("stop() disarms, unrefs, erases, and makes resume() a no-op", () => {
+    const h = heartbeatHarness(true);
+
+    h.heartbeat.start();
+    // Unref'd the moment it is armed, so a heartbeat can never be the reason
+    // the process stays alive.
+    expect(h.unrefCount).toBe(1);
+
+    h.tickSecond();
+    h.heartbeat.stop();
+    expect(h.armed).toBe(false);
+    expect(h.disarmCount).toBe(1);
+    expect(h.chunks[1]).toBe(ERASE);
+
+    // The turn is over: a stray resume (a late approval `finally`) must not
+    // restart it, and a second stop must not write another erase.
+    h.heartbeat.resume();
+    h.heartbeat.stop();
+    expect(h.armed).toBe(false);
+    expect(h.chunks).toHaveLength(2);
+  });
+});
+
+describe("heartbeat turn flow", () => {
+  const PERMS = createEvaluator({ allow: [], deny: [], ask: [] });
+  let originalTTY: boolean | undefined;
+  /** stdout and stderr together: the heartbeat must be absent from BOTH. */
+  let combined = "";
+  let home: string;
+
+  beforeEach(() => {
+    combined = "";
+    home = mkdtempSync(join(tmpdir(), "braid-repl-"));
+    originalTTY = (process.stdout as unknown as { isTTY?: boolean }).isTTY;
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+      combined += String(chunk);
+      return true;
+    });
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+      combined += String(chunk);
+      return true;
+    });
+  });
+
+  afterEach(() => {
+    rmSync(home, { recursive: true, force: true });
+    (process.stdout as unknown as { isTTY?: boolean }).isTTY = originalTTY;
+  });
+
+  it("never emits a frame, a carriage return, or an erase sequence off a TTY", async () => {
+    (process.stdout as unknown as { isTTY?: boolean }).isTTY = false;
+    const input = new PassThrough();
+    input.write("go\n");
+    input.end();
+    await startRepl({
+      harness: fakeHarness(PERMS),
+      model: FABLE,
+      system: "You are the coordinator.",
+      permissions: PERMS,
+      cwd: "/repo",
+      sessionId: "S0",
+      projectHash: "proj",
+      home,
+      skills: [],
+      input,
+      startSession: async (m) =>
+        eventSession(m, [
+          { type: "thinking_delta", text: "weighing options" },
+          { type: "text_delta", text: "some reply text" },
+          { type: "tool_call", id: "t1", name: "Bash", input: { command: "echo hi" } },
+          { type: "tool_result", id: "t1", name: "Bash", output: "hi", isError: false },
+          { type: "notice", message: "a notice" },
+          { type: "done", stopReason: "end_turn", text: "" },
+        ]),
+    });
+
+    // The turn really ran — this is not vacuously clean output.
+    expect(combined).toContain("some reply text");
+    expect(combined).toContain("● Bash(command: echo hi)");
+    // ...and carries no cursor control of any kind.
+    expect(combined).not.toContain("\r");
+    expect(combined).not.toContain("✻");
+    expect(combined).not.toContain("\x1b[2K");
+    expect(combined).not.toContain("\x1b[");
   });
 });
 
