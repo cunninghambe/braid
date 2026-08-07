@@ -554,7 +554,7 @@ Sequencing rationale: the OpenRouter loop comes first because it's the only genu
 
 1. **REPL framework** — Ink vs. plain readline for v1 (decide at M4; zero upstream impact).
 2. **Structured `expect` on Delegate** — v1 as documented, or defer to v1.5? (Cheap on OpenRouter via response_format — both target models list `structured_outputs` support; needs a wrapper convention on the Claude side.)
-3. **Name** — `braid` is a placeholder. Check npm/binary collisions before M0.
+3. **Name** — resolved: the package is `@braid/cli`; the binary, config directory, and docs keep `braid`. (The unscoped npm name is in unpublished-reclaim limbo; the scope avoids the collision entirely.)
 
 *Resolved in v0.3:* prompt caching → on by default from M0 (§6.3); OpenRouter slugs → verified live, handled permanently by the dynamic resolver (§6.10); budget exhaustion → fallback to subscription models with in-band rerouting notices (§6.9).
 

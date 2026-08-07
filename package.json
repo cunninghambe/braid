@@ -1,5 +1,5 @@
 {
-  "name": "braid",
+  "name": "@braid/cli",
   "version": "0.1.0",
   "private": true,
   "description": "One coding harness for Claude (subscription) and OpenRouter models, with shared skills, knowledge, tools, and delegation.",
@@ -36,5 +36,18 @@
     "tsx": "^4.19.0",
     "typescript": "^5.7.0",
     "vitest": "^2.1.0"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cunninghambe/braid.git"
+  },
+  "keywords": [
+    "claude",
+    "openrouter",
+    "coding-agent",
+    "harness",
+    "mcp",
+    "kimi",
+    "deepseek"
+  ]
 }
